@@ -1,0 +1,351 @@
+"""Central configuration, constants, environment loader, and fallback universe definitions."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+
+# ---------------------------------------------------------------------------
+# Paths & Environment Loading (.env + Streamlit st.secrets compatible)
+# ---------------------------------------------------------------------------
+BASE_DIR: Path = Path(__file__).resolve().parent
+ENV_PATH: Path = BASE_DIR / ".env"
+CACHE_DB_PATH: Path = BASE_DIR / "screener_cache.db"
+
+if ENV_PATH.exists():
+    load_dotenv(dotenv_path=ENV_PATH, override=False)
+
+
+def get_secret(key: str, default: str | None = None) -> str | None:
+    """Retrieve secret from environment variables (.env) first, then Streamlit st.secrets (top-level or nested)."""
+    env_val = os.getenv(key)
+    if env_val is not None and env_val.strip():
+        return env_val.strip()
+
+    try:
+        import streamlit as st
+
+        secrets = getattr(st, "secrets", None)
+        if secrets is not None:
+            # 1) Top-level key in Streamlit Cloud Secrets (recommended)
+            if key in secrets:
+                secret_val = secrets[key]
+                if secret_val is not None and not isinstance(secret_val, Mapping) and str(secret_val).strip():
+                    return str(secret_val).strip()
+            # 2) Nested TOML section fallback (e.g., [api_keys] / [secrets])
+            for section_val in secrets.values():
+                if isinstance(section_val, Mapping) and key in section_val:
+                    nested_val = section_val[key]
+                    if nested_val is not None and str(nested_val).strip():
+                        return str(nested_val).strip()
+    except Exception:
+        # Outside `streamlit run` or when secrets.toml does not exist
+        pass
+
+    return default
+
+
+def get_fred_api_key() -> str | None:
+    return get_secret("FRED_API_KEY")
+
+
+def get_gemini_api_key() -> str | None:
+    return get_secret("GEMINI_API_KEY")
+
+
+def get_edgar_identity() -> str | None:
+    return get_secret("EDGAR_IDENTITY")
+
+
+# ---------------------------------------------------------------------------
+# SQLite Cache TTLs (in seconds)
+# ---------------------------------------------------------------------------
+TTL_QUARTERLY_FINANCIALS: int = 7 * 24 * 3600  # 7 days (SEC EDGAR / yfinance quarterly statements)
+TTL_DAILY_DATA: int = 12 * 3600                # 12 hours (Prices, Finviz snapshots, Universe, Macro)
+TTL_AI_REPORT: int = 24 * 3600                 # 24 hours (On-demand Gemini qualitative diagnosis)
+
+# ---------------------------------------------------------------------------
+# Ticker Normalization & Track Classification Rules
+# ---------------------------------------------------------------------------
+# Consolidate dual-class shares of the same company into a single liquid primary ticker
+DUAL_CLASS_TICKER_MAP: dict[str, str] = {
+    "GOOG": "GOOGL",
+}
+
+# Payment networks sit in Financial/Credit Services in Finviz/GICS,
+# but SPEC.md explicitly forces them into the Standard Track.
+STANDARD_TRACK_EXCEPTIONS: set[str] = {
+    "V",
+    "MA",
+}
+
+PURE_FINANCIAL_TICKERS: set[str] = {
+    "JPM",
+    "BAC",
+    "WFC",
+    "BRK-B",
+    "MS",
+    "GS",
+    "AXP",
+    "BLK",
+    "SPGI",
+    "C",
+    "SCHW",
+    "CB",
+    "PGR",
+    "MMC",
+    "ICE",
+    "CME",
+    "BX",
+    "KKR",
+    "USB",
+    "PNC",
+    "MCO",
+    "AON",
+    "AJG",
+}
+
+PURE_FINANCIAL_SECTORS: set[str] = {
+    "Financial",
+    "Financial Services",
+    "Financials",
+}
+
+PURE_FINANCIAL_INDUSTRY_KEYWORDS: tuple[str, ...] = (
+    "bank",
+    "insurance",
+    "asset management",
+    "capital markets",
+    "credit services",
+    "diversified financial",
+    "financial conglomerates",
+    "financial data",
+    "brokerage",
+)
+
+# Common ADR / foreign filers that may lack standard US 10-Q/10-K XBRL rows in edgartools
+ADR_FOREIGN_FALLBACK_TICKERS: set[str] = {
+    "ASML",
+    "AZN",
+    "ARM",
+    "PDD",
+    "LIN",
+    "TSM",
+    "NVO",
+    "SAP",
+    "SHEL",
+    "SHOP",
+    "MELI",
+    "SPOT",
+}
+
+
+def normalize_ticker(ticker: str) -> str:
+    """Normalize ticker symbol across Finviz, SEC EDGAR, and yfinance (e.g. BRK.B -> BRK-B, GOOG -> GOOGL)."""
+    if not ticker:
+        return ""
+    cleaned = str(ticker).strip().upper().replace(".", "-").replace("/", "-")
+    return DUAL_CLASS_TICKER_MAP.get(cleaned, cleaned)
+
+
+def is_financial_track(ticker: str, sector: str | None = None, industry: str | None = None) -> bool:
+    """Determine whether a stock belongs to the Pure Financial Track (False -> Standard Track)."""
+    norm_ticker = normalize_ticker(ticker)
+    if norm_ticker in STANDARD_TRACK_EXCEPTIONS:
+        return False
+    if norm_ticker in PURE_FINANCIAL_TICKERS:
+        return True
+
+    sec = (sector or "").strip()
+    ind = (industry or "").strip().lower()
+    if sec in PURE_FINANCIAL_SECTORS:
+        if not ind:
+            return True
+        return any(keyword in ind for keyword in PURE_FINANCIAL_INDUSTRY_KEYWORDS)
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 100-Point Two-Track Scoring Weights & Thresholds (SPEC.md Section 4)
+# ---------------------------------------------------------------------------
+DEFAULT_CATEGORY_WEIGHTS: dict[str, int] = {
+    "quality": 40,
+    "valuation": 40,
+    "timing": 20,
+}
+
+# 1. Quality & Earnings Trend (40 pts total)
+STANDARD_QUALITY_WEIGHTS: dict[str, int] = {
+    "sector_margin_advantage": 6,   # Sector-relative Gross & Operating Margin advantage
+    "roic_roe": 6,                  # ROIC >= 12% & ROE >= 15%
+    "revenue_yoy": 4,               # TTM Revenue YoY > 0
+    "margin_expansion": 4,          # Gross/Operating Margin YoY stable or expanding
+    "fcf_ebitda_growth": 4,         # FCF > 0 & EBITDA/FCF YoY growing
+    "eps_next_5y": 5,               # Next 5Y EPS Est Growth >= 10%
+    "fwd_eps_trend": 5,             # Forward EPS estimate trend / Fwd EPS > TTM EPS
+    "debt_liquidity": 3,            # LT Debt/Eq <= 0.5, Total Debt/Eq <= 1.0, Quick >= 1.0
+    "share_reduction_3y": 3,        # 3-Year Shares Outstanding net reduction
+}
+
+FINANCIAL_QUALITY_WEIGHTS: dict[str, int] = {
+    "roe": 8,                       # ROE >= 12~15%
+    "roa_net_margin": 6,            # ROA >= 1.0% & Net Margin
+    "rev_ni_yoy": 10,               # TTM Revenue & Net Income YoY growth
+    "eps_next_5y": 5,               # Next 5Y EPS Growth
+    "fwd_eps_trend": 5,             # Forward EPS growth
+    "buyback_dividend_3y": 6,       # 3-Year Share Buyback & Dividend stability
+}
+
+# 2. Historical Undervaluation (40 pts total)
+STANDARD_VALUATION_WEIGHTS: dict[str, int] = {
+    "per_5y_discount": 8,           # Discount vs 5Y Median PER
+    "per_1y_discount": 4,           # Discount vs 1Y Median PER
+    "ev_ebitda_5y_discount": 10,    # Discount vs 5Y Median EV/EBITDA
+    "pfcf_and_ebitda_bonus": 6,     # P/FCF attractiveness & bonus when PER > 5Y Med but EV/EBITDA < 5Y Med
+    "fwd_per_vs_ttm": 4,            # Fwd PER < TTM PER
+    "fwd_peg": 8,                   # Fwd PEG <= 1.5 ~ 2.0
+}
+
+FINANCIAL_VALUATION_WEIGHTS: dict[str, int] = {
+    "per_5y_1y_discount": 12,       # Discount vs 5Y / 1Y Median PER
+    "pbr_5y_discount": 16,          # Discount vs 5Y Median PBR
+    "fwd_per_peg": 12,              # Fwd PER & Fwd PEG
+}
+
+# 3. Technical Entry Timing (20 pts total)
+TIMING_WEIGHTS: dict[str, int] = {
+    "sma_200_proximity": 10,
+    "bb40_pct_b": 10,
+}
+
+# Technical Indicator Parameters
+SMA_WINDOW: int = 200
+BB_WINDOW: int = 40
+BB_NUM_STD: float = 2.0
+SEC_FILING_LAG_DAYS: int = 45
+
+# Fundamental & Signal Classification Thresholds
+QUALITY_THRESHOLDS: dict[str, float] = {
+    "std_roic_min": 12.0,
+    "std_roe_min": 15.0,
+    "fin_roe_good": 12.0,
+    "fin_roe_great": 15.0,
+    "fin_roa_min": 1.0,
+    "eps_next_5y_min": 10.0,
+    "lt_debt_eq_max": 0.5,
+    "total_debt_eq_max": 1.0,
+    "quick_ratio_min": 1.0,
+    "fwd_peg_great": 1.5,
+    "fwd_peg_ok": 2.0,
+}
+
+SIGNAL_THRESHOLDS: dict[str, float] = {
+    "strong_buy_min_fundamental": 55.0,  # Out of 80 (Quality + Valuation)
+    "strong_buy_max_pct_b": 0.15,        # BB(40, 2) %B <= 0.15 and Close < SMA_200
+    "watchlist_top_n": 5,
+}
+
+ACTION_SIGNAL_LABELS: dict[str, str] = {
+    "WARNING": "⚠️ 실적 하향 주의",
+    "STRONG_BUY": "🟢 강력 분할매수 (타점 도달)",
+    "WATCHLIST_TOP5": "👀 저평가 우량 Top 5 (타점 대기)",
+    "HOLD": "⚪ 보유/관망",
+}
+
+# ---------------------------------------------------------------------------
+# Macro Risk Dashboard Constants (SPEC.md Section 3.5 & Section 5)
+# ---------------------------------------------------------------------------
+MACRO_YF_TICKERS: list[str] = ["^GSPC", "^VIX", "^MOVE", "^SKEW"]
+
+FRED_SERIES_IDS: dict[str, str] = {
+    "term_premium_10y": "THREEFYTP10",
+    "hy_spread": "BAMLH0A0HYM2",
+    "umich_sentiment": "UMCSENT",
+    "oecd_consumer_conf": "CSCICP03USM665S",
+    "ppi_all": "PPIACO",
+    "ppi_final_demand": "PPIFIS",
+    "cpi_all": "CPIAUCSL",
+}
+
+BOFA_SSI_DEFAULT: float = 55.0
+BOFA_SSI_WARNING: float = 57.5
+
+CASH_ALERT_VIX_THRESHOLD: float = 20.0
+CASH_ALERT_HY_SPREAD_THRESHOLD: float = 3.5
+VIX_SPLIT_BUY_STAGES: list[int] = [20, 25, 30, 40]
+
+# ---------------------------------------------------------------------------
+# Finviz Rate-Limit / Outage Fallback Universe (Top 30 S&P 500 + Top 30 Nasdaq-100)
+# ---------------------------------------------------------------------------
+FALLBACK_SP500_TOP30: list[str] = [
+    "AAPL", "NVDA", "MSFT", "AMZN", "GOOGL",
+    "META", "TSLA", "BRK-B", "AVGO", "LLY",
+    "WMT", "JPM", "V", "XOM", "MA",
+    "ORCL", "UNH", "COST", "NFLX", "PG",
+    "JNJ", "HD", "ABBV", "BAC", "KO",
+    "CRM", "CVX", "TMUS", "CSCO", "AMD",
+]
+
+FALLBACK_NDX100_TOP30: list[str] = [
+    "AAPL", "NVDA", "MSFT", "AMZN", "AVGO",
+    "GOOGL", "META", "TSLA", "COST", "NFLX",
+    "TMUS", "ASML", "CSCO", "AMD", "LIN",
+    "AZN", "PEP", "ISRG", "QCOM", "INTU",
+    "TXN", "AMGN", "BKNG", "ADBE", "AMAT",
+    "HON", "PDD", "PANW", "CMCSA", "GILD",
+]
+
+# Metadata map (Company, Sector, Industry) used if Finviz is completely unreachable
+FALLBACK_TICKER_METADATA: dict[str, dict[str, Any]] = {
+    "AAPL": {"Company": "Apple Inc", "Sector": "Technology", "Industry": "Consumer Electronics"},
+    "NVDA": {"Company": "NVIDIA Corp", "Sector": "Technology", "Industry": "Semiconductors"},
+    "MSFT": {"Company": "Microsoft Corp", "Sector": "Technology", "Industry": "Software - Infrastructure"},
+    "AMZN": {"Company": "Amazon.com Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail"},
+    "GOOGL": {"Company": "Alphabet Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information"},
+    "META": {"Company": "Meta Platforms Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information"},
+    "TSLA": {"Company": "Tesla Inc", "Sector": "Consumer Cyclical", "Industry": "Auto Manufacturers"},
+    "BRK-B": {"Company": "Berkshire Hathaway Inc", "Sector": "Financial", "Industry": "Insurance - Diversified"},
+    "AVGO": {"Company": "Broadcom Inc", "Sector": "Technology", "Industry": "Semiconductors"},
+    "LLY": {"Company": "Eli Lilly and Co", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    "WMT": {"Company": "Walmart Inc", "Sector": "Consumer Defensive", "Industry": "Discount Stores"},
+    "JPM": {"Company": "JPMorgan Chase & Co", "Sector": "Financial", "Industry": "Banks - Diversified"},
+    "V": {"Company": "Visa Inc", "Sector": "Financial", "Industry": "Credit Services"},
+    "XOM": {"Company": "Exxon Mobil Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated"},
+    "MA": {"Company": "Mastercard Inc", "Sector": "Financial", "Industry": "Credit Services"},
+    "ORCL": {"Company": "Oracle Corp", "Sector": "Technology", "Industry": "Software - Infrastructure"},
+    "UNH": {"Company": "UnitedHealth Group Inc", "Sector": "Healthcare", "Industry": "Healthcare Plans"},
+    "COST": {"Company": "Costco Wholesale Corp", "Sector": "Consumer Defensive", "Industry": "Discount Stores"},
+    "NFLX": {"Company": "Netflix Inc", "Sector": "Communication Services", "Industry": "Entertainment"},
+    "PG": {"Company": "Procter & Gamble Co", "Sector": "Consumer Defensive", "Industry": "Household & Personal Products"},
+    "JNJ": {"Company": "Johnson & Johnson", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    "HD": {"Company": "Home Depot Inc", "Sector": "Consumer Cyclical", "Industry": "Home Improvement Retail"},
+    "ABBV": {"Company": "AbbVie Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    "BAC": {"Company": "Bank of America Corp", "Sector": "Financial", "Industry": "Banks - Diversified"},
+    "KO": {"Company": "Coca-Cola Co", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic"},
+    "CRM": {"Company": "Salesforce Inc", "Sector": "Technology", "Industry": "Software - Application"},
+    "CVX": {"Company": "Chevron Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated"},
+    "TMUS": {"Company": "T-Mobile US Inc", "Sector": "Communication Services", "Industry": "Telecom Services"},
+    "CSCO": {"Company": "Cisco Systems Inc", "Sector": "Technology", "Industry": "Communication Equipment"},
+    "AMD": {"Company": "Advanced Micro Devices Inc", "Sector": "Technology", "Industry": "Semiconductors"},
+    "ASML": {"Company": "ASML Holding NV", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials"},
+    "LIN": {"Company": "Linde Plc", "Sector": "Basic Materials", "Industry": "Specialty Chemicals"},
+    "AZN": {"Company": "AstraZeneca Plc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    "PEP": {"Company": "PepsiCo Inc", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic"},
+    "ISRG": {"Company": "Intuitive Surgical Inc", "Sector": "Healthcare", "Industry": "Medical Instruments & Supplies"},
+    "QCOM": {"Company": "Qualcomm Inc", "Sector": "Technology", "Industry": "Semiconductors"},
+    "INTU": {"Company": "Intuit Inc", "Sector": "Technology", "Industry": "Software - Application"},
+    "TXN": {"Company": "Texas Instruments Inc", "Sector": "Technology", "Industry": "Semiconductors"},
+    "AMGN": {"Company": "Amgen Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    "BKNG": {"Company": "Booking Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Travel Services"},
+    "ADBE": {"Company": "Adobe Inc", "Sector": "Technology", "Industry": "Software - Application"},
+    "AMAT": {"Company": "Applied Materials Inc", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials"},
+    "HON": {"Company": "Honeywell International Inc", "Sector": "Industrials", "Industry": "Conglomerates"},
+    "PDD": {"Company": "PDD Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail"},
+    "PANW": {"Company": "Palo Alto Networks Inc", "Sector": "Technology", "Industry": "Software - Infrastructure"},
+    "CMCSA": {"Company": "Comcast Corp", "Sector": "Communication Services", "Industry": "Telecom Services"},
+    "GILD": {"Company": "Gilead Sciences Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+}

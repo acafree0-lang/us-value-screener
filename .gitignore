@@ -1,0 +1,34 @@
+# Secrets & local environment files (NEVER commit)
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+
+# Local SQLite cache & WAL sidecar files
+screener_cache.db
+screener_cache.db-wal
+screener_cache.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Python virtual environments & bytecode caches
+.venv/
+venv/
+env/
+ENV/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# OS & IDE metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log

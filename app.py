@@ -1,0 +1,1405 @@
+"""Streamlit main dashboard for US Mega-Cap Quality & Value Screener."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import streamlit as st
+
+from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
+from config import (
+    ACTION_SIGNAL_LABELS,
+    BOFA_SSI_DEFAULT,
+    BOFA_SSI_WARNING,
+    DEFAULT_CATEGORY_WEIGHTS,
+)
+from db_cache import clear_all_cache, default_cache
+from macro_engine import STATUS_BOTTOM, STATUS_CAUTION, STATUS_DANGER, STATUS_SAFE, get_macro_dashboard
+from scorer import score_universe
+from stock_engine import build_universe_dataset
+from universe import build_universe, parse_custom_tickers
+
+# ---------------------------------------------------------------------------
+# Page Configuration & Custom CSS
+# ---------------------------------------------------------------------------
+st.set_page_config(
+    page_title="US Mega-Cap Quality & Value Screener",
+    page_icon="📊",
+    layout="wide",
+    initial_sidebar_state="expanded",
+)
+
+CUSTOM_CSS = """
+<style>
+    .block-container {
+        padding-top: 1.3rem;
+        padding-bottom: 2.5rem;
+    }
+    .macro-card {
+        background: rgba(248, 250, 252, 0.85);
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 11px 13px;
+        margin-bottom: 10px;
+        min-height: 118px;
+    }
+    .macro-card-danger { border-left: 4px solid #dc2626; background: #fef2f2; }
+    .macro-card-caution { border-left: 4px solid #d97706; background: #fffbeb; }
+    .macro-card-safe { border-left: 4px solid #16a34a; background: #f0fdf4; }
+    .macro-card-bottom { border-left: 4px solid #2563eb; background: #eff6ff; }
+    .macro-title {
+        font-size: 0.82rem;
+        font-weight: 600;
+        color: #475569;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+    .macro-val {
+        font-size: 1.18rem;
+        font-weight: 700;
+        color: #0f172a;
+        margin: 4px 0 2px 0;
+    }
+    .macro-sub {
+        font-size: 0.74rem;
+        color: #64748b;
+        line-height: 1.3;
+    }
+    .action-banner {
+        border-radius: 12px;
+        padding: 14px 18px;
+        margin-bottom: 14px;
+        border: 1px solid #cbd5e1;
+    }
+    .banner-alert {
+        background: linear-gradient(135deg, #fef2f2 0%, #fff7ed 100%);
+        border-left: 5px solid #dc2626;
+    }
+    .banner-ok {
+        background: linear-gradient(135deg, #f0fdf4 0%, #eff6ff 100%);
+        border-left: 5px solid #16a34a;
+    }
+    .stage-pill {
+        display: inline-block;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.76rem;
+        font-weight: 600;
+        margin-right: 6px;
+        margin-top: 4px;
+        background: #e2e8f0;
+        color: #475569;
+    }
+    .stage-pill-active {
+        background: #1d4ed8;
+        color: #ffffff;
+        box-shadow: 0 1px 4px rgba(29, 78, 216, 0.35);
+    }
+    .pick-card {
+        border: 1px solid #cbd5e1;
+        border-radius: 12px;
+        padding: 15px 17px;
+        margin-bottom: 14px;
+        background: #ffffff;
+    }
+    .pick-card-buy {
+        border-top: 4px solid #16a34a;
+        background: #fcfdfc;
+    }
+    .pick-card-watch {
+        border-top: 4px solid #2563eb;
+        background: #fafcff;
+    }
+    .pick-card-custom {
+        border-top: 4px solid #f59e0b;
+        background: #fffdf7;
+    }
+    .target-box {
+        background: #f8fafc;
+        border: 1px dashed #94a3b8;
+        border-radius: 8px;
+        padding: 8px 11px;
+        margin: 8px 0;
+        font-size: 0.85rem;
+        color: #1e293b;
+    }
+</style>
+"""
+st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+
+
+# ---------------------------------------------------------------------------
+# Session-Cached Core Data Pipeline Loader
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=1800, show_spinner=False)
+def load_core_screener_data(
+    custom_tickers_str: str,
+    force_flag: int,
+) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
+    """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
+    do_force = force_flag > 0 and st.session_state.get("_trigger_hard_refresh", False)
+    _, universe_df = build_universe(
+        custom_tickers=custom_tickers_str,
+        top_n=30,
+        force_refresh=do_force,
+    )
+    metrics_df, histories = build_universe_dataset(
+        universe_df=universe_df,
+        force_refresh=do_force,
+    )
+    return metrics_df, histories
+
+
+def _fmt_num(val: Any, prefix: str = "", suffix: str = "", decimals: int = 2) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    try:
+        return f"{prefix}{float(val):,.{decimals}f}{suffix}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _fmt_signed_pct(val: Any, decimals: int = 1) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    try:
+        return f"{float(val):+.{decimals}f}%"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+# ---------------------------------------------------------------------------
+# Plotly Chart Builders for Tab 3 (3 Institutional Deep-Dive Charts)
+# ---------------------------------------------------------------------------
+def build_earnings_trend_chart(
+    ticker: str,
+    ttm_df: pd.DataFrame,
+    price_df: pd.DataFrame,
+    track: str,
+) -> go.Figure:
+    """Chart ①: 3-Stage Quarterly TTM Earnings Trend (Revenue, Margins %, EBITDA/FCF) overlaid with Stock Price."""
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        row_heights=[0.36, 0.28, 0.36],
+        specs=[
+            [{"secondary_y": True}],
+            [{"secondary_y": False}],
+            [{"secondary_y": True}],
+        ],
+        subplot_titles=(
+            f"{ticker} 분기 TTM 매출액 ($B) & 주가 추이",
+            "수익성 마진율 추세 (매출총이익률 · 영업이익률 · 순이익률 %)",
+            "현금창출력 TTM EBITDA · FCF ($B) & 주가 오버레이",
+        ),
+    )
+
+    has_q = ttm_df is not None and not ttm_df.empty and "period_end" in ttm_df.columns
+    has_p = price_df is not None and not price_df.empty and "Close" in price_df.columns
+
+    # Filter price series to 5Y range matching quarterly chart
+    if has_p:
+        p_weekly = price_df["Close"].resample("W-FRI").last().dropna()
+    else:
+        p_weekly = pd.Series(dtype="float64")
+
+    if has_q:
+        q = ttm_df.copy().sort_values("period_end")
+        q["period_end"] = pd.to_datetime(q["period_end"])
+        # Keep up to last 22 quarters (~5.5 years)
+        q = q.tail(22)
+        x_q = q["period_end"]
+
+        # Row 1: TTM Revenue ($B) + Stock Price
+        if q["ttm_revenue"].notna().any():
+            fig.add_trace(
+                go.Bar(
+                    x=x_q,
+                    y=(q["ttm_revenue"] / 1e9).round(2),
+                    name="TTM 매출 ($B)",
+                    marker_color="rgba(37, 99, 235, 0.72)",
+                ),
+                row=1,
+                col=1,
+                secondary_y=False,
+            )
+
+        # Row 2: Margin % lines
+        if track != "Financial" and q["ttm_gross_margin_pct"].notna().any():
+            fig.add_trace(
+                go.Scatter(
+                    x=x_q,
+                    y=q["ttm_gross_margin_pct"].round(2),
+                    name="매출총이익률 (%)",
+                    mode="lines+markers",
+                    line=dict(color="#0ea5e9", width=2.2),
+                ),
+                row=2,
+                col=1,
+            )
+        if q["ttm_op_margin_pct"].notna().any():
+            fig.add_trace(
+                go.Scatter(
+                    x=x_q,
+                    y=q["ttm_op_margin_pct"].round(2),
+                    name="영업이익률 (%)",
+                    mode="lines+markers",
+                    line=dict(color="#16a34a", width=2.4),
+                ),
+                row=2,
+                col=1,
+            )
+        if q["ttm_net_margin_pct"].notna().any():
+            fig.add_trace(
+                go.Scatter(
+                    x=x_q,
+                    y=q["ttm_net_margin_pct"].round(2),
+                    name="순이익률 (%)",
+                    mode="lines+markers",
+                    line=dict(color="#7c3aed", width=2.0, dash="dot"),
+                ),
+                row=2,
+                col=1,
+            )
+
+        # Row 3: TTM EBITDA & TTM FCF ($B)
+        if track == "Financial" and q["ttm_net_income"].notna().any():
+            fig.add_trace(
+                go.Bar(
+                    x=x_q,
+                    y=(q["ttm_net_income"] / 1e9).round(2),
+                    name="TTM 순이익 ($B)",
+                    marker_color="rgba(16, 185, 129, 0.72)",
+                ),
+                row=3,
+                col=1,
+                secondary_y=False,
+            )
+        else:
+            if q["ttm_ebitda"].notna().any():
+                fig.add_trace(
+                    go.Bar(
+                        x=x_q,
+                        y=(q["ttm_ebitda"] / 1e9).round(2),
+                        name="TTM EBITDA ($B)",
+                        marker_color="rgba(14, 165, 233, 0.65)",
+                    ),
+                    row=3,
+                    col=1,
+                    secondary_y=False,
+                )
+            if q["ttm_fcf"].notna().any():
+                fig.add_trace(
+                    go.Bar(
+                        x=x_q,
+                        y=(q["ttm_fcf"] / 1e9).round(2),
+                        name="TTM FCF ($B)",
+                        marker_color="rgba(22, 163, 74, 0.78)",
+                    ),
+                    row=3,
+                    col=1,
+                    secondary_y=False,
+                )
+
+    if not p_weekly.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=p_weekly.index,
+                y=p_weekly.values.round(2),
+                name="주가 ($)",
+                mode="lines",
+                line=dict(color="#0f172a", width=2.0),
+            ),
+            row=1,
+            col=1,
+            secondary_y=True,
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=p_weekly.index,
+                y=p_weekly.values.round(2),
+                name="주가 ($, 하단)",
+                mode="lines",
+                line=dict(color="#334155", width=1.6, dash="dot"),
+                showlegend=False,
+            ),
+            row=3,
+            col=1,
+            secondary_y=True,
+        )
+
+    fig.update_yaxes(title_text="매출 ($B)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="주가 ($)", row=1, col=1, secondary_y=True, showgrid=False)
+    fig.update_yaxes(title_text="이익률 (%)", row=2, col=1)
+    fig.update_yaxes(title_text="EBITDA / FCF ($B)" if track != "Financial" else "순이익 ($B)", row=3, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="주가 ($)", row=3, col=1, secondary_y=True, showgrid=False)
+
+    fig.update_layout(
+        height=740,
+        template="plotly_white",
+        barmode="group",
+        hovermode="x unified",
+        margin=dict(l=50, r=50, t=55, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def build_valuation_band_chart(
+    ticker: str,
+    val_ts_df: pd.DataFrame,
+    stock_row: dict[str, Any],
+) -> go.Figure:
+    """Chart ②: 5-Year & 1-Year Historical Valuation Median Band Chart (PER & EV/EBITDA or PBR for Financial Track)."""
+    track = str(stock_row.get("Track", "Standard"))
+    second_col = "PBR" if track == "Financial" else "EV_EBITDA"
+    second_label = "PBR (배)" if track == "Financial" else "EV/EBITDA (배)"
+    second_5y_med = stock_row.get("PBR_5Y_Median") if track == "Financial" else stock_row.get("EV_EBITDA_5Y_Median")
+    second_1y_med = stock_row.get("PBR_1Y_Median") if track == "Financial" else stock_row.get("EV_EBITDA_1Y_Median")
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.09,
+        specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
+        subplot_titles=(
+            f"{ticker} 5년 PER 밸류에이션 밴드 (5년 중앙값 vs 1년 중앙값)",
+            f"{ticker} 5년 {second_label} 밸류에이션 밴드 (5년 중앙값 vs 1년 중앙값)",
+        ),
+    )
+
+    if val_ts_df is None or val_ts_df.empty:
+        fig.add_annotation(text="밸류에이션 시계열 데이터가 부족합니다.", showarrow=False, font=dict(size=14))
+        fig.update_layout(height=580, template="plotly_white")
+        return fig
+
+    ts = val_ts_df.copy().sort_values("Date")
+    ts["Date"] = pd.to_datetime(ts["Date"])
+
+    def _clip_series_for_plot(s: pd.Series, med_ref: Any) -> pd.Series:
+        clean = pd.to_numeric(s, errors="coerce")
+        clean = clean.where(clean > 0, np.nan)
+        valid = clean.dropna()
+        if valid.empty:
+            return clean
+        q97 = float(valid.quantile(0.97))
+        ref = float(med_ref) if (med_ref is not None and pd.notna(med_ref) and float(med_ref) > 0) else q97
+        upper_cap = max(q97 * 1.25, ref * 2.5, 15.0)
+        return clean.clip(upper=upper_cap)
+
+    per_plot = _clip_series_for_plot(ts["PER"], stock_row.get("PER_5Y_Median"))
+    sec_plot = _clip_series_for_plot(ts[second_col], second_5y_med) if second_col in ts.columns else pd.Series(np.nan, index=ts.index)
+
+    # Panel 1: PER + 5Y/1Y Median horizontal lines + Price overlay
+    fig.add_trace(
+        go.Scatter(
+            x=ts["Date"],
+            y=per_plot.round(2),
+            name="TTM PER (x)",
+            mode="lines",
+            line=dict(color="#2563eb", width=2.2),
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=ts["Date"],
+            y=ts["Close"].round(2),
+            name="주가 ($)",
+            mode="lines",
+            line=dict(color="rgba(100, 116, 139, 0.55)", width=1.5),
+        ),
+        row=1,
+        col=1,
+        secondary_y=True,
+    )
+
+    per_5y = stock_row.get("PER_5Y_Median")
+    per_1y = stock_row.get("PER_1Y_Median")
+    if per_5y is not None and pd.notna(per_5y):
+        fig.add_hline(
+            y=float(per_5y),
+            line_dash="dash",
+            line_color="#dc2626",
+            line_width=2.0,
+            annotation_text=f"5Y 중앙 PER {float(per_5y):.1f}x",
+            annotation_position="top left",
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+    if per_1y is not None and pd.notna(per_1y):
+        fig.add_hline(
+            y=float(per_1y),
+            line_dash="dot",
+            line_color="#d97706",
+            line_width=1.8,
+            annotation_text=f"1Y 중앙 PER {float(per_1y):.1f}x",
+            annotation_position="bottom left",
+            row=1,
+            col=1,
+            secondary_y=False,
+        )
+
+    # Panel 2: EV/EBITDA (or PBR) + 5Y/1Y Median horizontal lines + Price overlay
+    fig.add_trace(
+        go.Scatter(
+            x=ts["Date"],
+            y=sec_plot.round(2),
+            name=second_label,
+            mode="lines",
+            line=dict(color="#059669", width=2.2),
+        ),
+        row=2,
+        col=1,
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=ts["Date"],
+            y=ts["Close"].round(2),
+            name="주가 ($, 하단)",
+            mode="lines",
+            line=dict(color="rgba(100, 116, 139, 0.55)", width=1.5),
+            showlegend=False,
+        ),
+        row=2,
+        col=1,
+        secondary_y=True,
+    )
+
+    if second_5y_med is not None and pd.notna(second_5y_med):
+        fig.add_hline(
+            y=float(second_5y_med),
+            line_dash="dash",
+            line_color="#dc2626",
+            line_width=2.0,
+            annotation_text=f"5Y 중앙 {float(second_5y_med):.1f}x",
+            annotation_position="top left",
+            row=2,
+            col=1,
+            secondary_y=False,
+        )
+    if second_1y_med is not None and pd.notna(second_1y_med):
+        fig.add_hline(
+            y=float(second_1y_med),
+            line_dash="dot",
+            line_color="#d97706",
+            line_width=1.8,
+            annotation_text=f"1Y 중앙 {float(second_1y_med):.1f}x",
+            annotation_position="bottom left",
+            row=2,
+            col=1,
+            secondary_y=False,
+        )
+
+    fig.update_yaxes(title_text="PER (배)", row=1, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="주가 ($)", row=1, col=1, secondary_y=True, showgrid=False)
+    fig.update_yaxes(title_text=second_label, row=2, col=1, secondary_y=False)
+    fig.update_yaxes(title_text="주가 ($)", row=2, col=1, secondary_y=True, showgrid=False)
+
+    fig.update_layout(
+        height=650,
+        template="plotly_white",
+        hovermode="x unified",
+        margin=dict(l=50, r=50, t=55, b=40),
+        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0.0),
+    )
+    return fig
+
+
+def build_technical_entry_chart(
+    ticker: str,
+    price_df: pd.DataFrame,
+    lookback_years: int = 3,
+) -> go.Figure:
+    """Chart ③: Daily Candlestick + Blue 200-Day SMA + Red BB(40,2) Lower Band + Historical Touch Markers."""
+    fig = go.Figure()
+    if price_df is None or price_df.empty:
+        fig.add_annotation(text="주가 데이터가 없습니다.", showarrow=False)
+        fig.update_layout(height=560, template="plotly_white")
+        return fig
+
+    df = price_df.copy().sort_index()
+    cutoff = df.index.max() - pd.DateOffset(years=lookback_years)
+    df = df[df.index >= cutoff]
+
+    has_ohlc = {"Open", "High", "Low", "Close"}.issubset(df.columns)
+    if has_ohlc:
+        fig.add_trace(
+            go.Candlestick(
+                x=df.index,
+                open=df["Open"].round(2),
+                high=df["High"].round(2),
+                low=df["Low"].round(2),
+                close=df["Close"].round(2),
+                name="일봉 캔들",
+                increasing_line_color="#16a34a",
+                decreasing_line_color="#64748b",
+            )
+        )
+    else:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["Close"].round(2),
+                mode="lines",
+                name="종가 ($)",
+                line=dict(color="#0f172a", width=1.8),
+            )
+        )
+
+    # Upper & Mid Bollinger Bands (40, 2)
+    if "BB40_upper" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["BB40_upper"].round(2),
+                mode="lines",
+                name="BB(40,2) 상단",
+                line=dict(color="rgba(148, 163, 184, 0.65)", width=1.2, dash="dot"),
+            )
+        )
+    if "BB40_mid" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["BB40_mid"].round(2),
+                mode="lines",
+                name="BB(40,2) 중심선(40MA)",
+                line=dict(color="rgba(100, 116, 139, 0.65)", width=1.2, dash="dash"),
+            )
+        )
+
+    # Blue 200-Day SMA (SPEC.md: 200-Day SMA Blue)
+    if "SMA_200" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["SMA_200"].round(2),
+                mode="lines",
+                name="200일 이동평균선 (파란선)",
+                line=dict(color="#2563eb", width=2.6),
+            )
+        )
+
+    # Red Bollinger Band (40, 2) Lower Band (SPEC.md: BB(40,2) Lower Band Red)
+    if "BB40_lower" in df.columns:
+        fig.add_trace(
+            go.Scatter(
+                x=df.index,
+                y=df["BB40_lower"].round(2),
+                mode="lines",
+                name="볼린저밴드(40,2) 하단 (빨간선)",
+                line=dict(color="#dc2626", width=2.4),
+            )
+        )
+
+    # Historical Mechanical Buy Touch Markers: Close < SMA_200 AND Low <= BB40_lower
+    if {"SMA_200", "BB40_lower", "Close"}.issubset(df.columns):
+        low_series = df["Low"] if "Low" in df.columns else df["Close"]
+        touch_mask = (df["Close"] < df["SMA_200"]) & (low_series <= df["BB40_lower"])
+        touches = df[touch_mask]
+        if not touches.empty:
+            y_pos = (touches["Low"] if "Low" in touches.columns else touches["Close"]) * 0.975
+            fig.add_trace(
+                go.Scatter(
+                    x=touches.index,
+                    y=y_pos.round(2),
+                    mode="markers",
+                    name=f"과거 기계적 타점 도달 ({len(touches)}일)",
+                    marker=dict(
+                        symbol="triangle-up",
+                        size=10,
+                        color="#f59e0b",
+                        line=dict(color="#78350f", width=1.0),
+                    ),
+                    hovertemplate="<b>기계적 타점 도달</b><br>날짜: %{x|%Y-%m-%d}<br>타점 하단 마커: $%{y:.2f}<extra></extra>",
+                )
+            )
+
+    fig.update_layout(
+        title=dict(
+            text=f"{ticker} 기술적 매수 타점 차트 — 일봉 캔들 + 200일선(파란선) + 볼린저밴드(40,2) 하단(빨간선)",
+            y=0.97,
+        ),
+        height=620,
+        template="plotly_white",
+        xaxis_rangeslider_visible=False,
+        hovermode="x unified",
+        margin=dict(l=50, r=40, t=80, b=65),
+        legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="left", x=0.0),
+        xaxis=dict(
+            rangeselector=dict(
+                buttons=[
+                    dict(count=6, label="6개월", step="month", stepmode="backward"),
+                    dict(count=1, label="1년", step="year", stepmode="backward"),
+                    dict(count=2, label="2년", step="year", stepmode="backward"),
+                    dict(step="all", label="전체"),
+                ]
+            )
+        ),
+        yaxis_title="주가 ($)",
+    )
+    return fig
+
+
+# ---------------------------------------------------------------------------
+# Sidebar UI
+# ---------------------------------------------------------------------------
+if "ai_reports" not in st.session_state:
+    st.session_state["ai_reports"] = {}
+if "_force_counter" not in st.session_state:
+    st.session_state["_force_counter"] = 0
+
+def _clear_custom_tickers() -> None:
+    st.session_state["custom_tickers_raw"] = ""
+    st.session_state["_last_watchlist_tuple"] = ()
+
+
+with st.sidebar:
+    st.markdown("## ⚙️ 스크리너 제어판")
+    if st.button("🔄 실시간 데이터 강제 새로고침", type="primary", width="stretch"):
+        clear_all_cache()
+        st.cache_data.clear()
+        st.session_state["ai_reports"] = {}
+        st.session_state["_force_counter"] += 1
+        st.session_state["_trigger_hard_refresh"] = True
+        st.rerun()
+
+    st.divider()
+    st.markdown("### ➕ 관심 티커 수동 추가")
+    custom_tickers_input = st.text_input(
+        "티커 입력 (쉼표 구분, Enter 또는 적용 클릭)",
+        key="custom_tickers_raw",
+        placeholder="예: AVGO, AZN, WFC, NKE",
+        help="기본 45개 유니버스 포함 종목(예: AVGO)이나 외부 미국 주식(예: NKE)을 입력하면 탭 1 최상단에 전용 진단 카드가 즉시 표시되고 탭 3 차트 기본 종목으로 선택됩니다.",
+    )
+    btn_apply_col, btn_clear_col = st.columns(2)
+    with btn_apply_col:
+        st.button("🔍 티커 적용", width="stretch")
+    with btn_clear_col:
+        st.button("✖ 초기화", on_click=_clear_custom_tickers, width="stretch")
+    sidebar_watchlist_box = st.container()
+
+    st.divider()
+    st.markdown("### ⚖️ 채점 가중치 미세조정")
+    w_quality = st.slider("우량도 & 실적 추세", min_value=0, max_value=80, value=DEFAULT_CATEGORY_WEIGHTS["quality"], step=5)
+    w_valuation = st.slider("역사적 저평가", min_value=0, max_value=80, value=DEFAULT_CATEGORY_WEIGHTS["valuation"], step=5)
+    w_timing = st.slider("차트 타점 근접도", min_value=0, max_value=60, value=DEFAULT_CATEGORY_WEIGHTS["timing"], step=5)
+    w_total_raw = max(1, w_quality + w_valuation + w_timing)
+    st.caption(
+        f"실효 반영 비율 (100점 환산): **우량도 {w_quality/w_total_raw*100:.0f}%** · "
+        f"**저평가 {w_valuation/w_total_raw*100:.0f}%** · **타점 {w_timing/w_total_raw*100:.0f}%**"
+    )
+
+    st.divider()
+    st.markdown("### 🏦 월간 수동 매크로 지표")
+    bofa_ssi_val = st.number_input(
+        "BofA Sell Side Indicator (%)",
+        min_value=35.0,
+        max_value=75.0,
+        value=float(BOFA_SSI_DEFAULT),
+        step=0.1,
+        help=f"월가 셀사이드 평균 주식 권고 비중 (기본 {BOFA_SSI_DEFAULT}%, 과열 경고 >= {BOFA_SSI_WARNING}%)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Load Macro + Stock Universe Data
+# ---------------------------------------------------------------------------
+hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
+
+with st.spinner("매크로 위험 신호등 및 S&P 500 / Nasdaq-100 우량주 데이터를 분석 중입니다..."):
+    macro_dash = get_macro_dashboard(bofa_ssi=bofa_ssi_val, force_refresh=hard_refresh_now)
+    metrics_df, histories_map = load_core_screener_data(
+        custom_tickers_str=custom_tickers_input,
+        force_flag=st.session_state["_force_counter"],
+    )
+    scored_df = score_universe(
+        metrics_df,
+        custom_weights={"quality": w_quality, "valuation": w_valuation, "timing": w_timing},
+    )
+
+if hard_refresh_now:
+    st.session_state["_trigger_hard_refresh"] = False
+
+user_watchlist = parse_custom_tickers(custom_tickers_input)
+user_watchlist_set = set(user_watchlist)
+
+# Auto-focus Tab 3 Deep-Dive selector onto newly added user watchlist ticker
+prev_wl = st.session_state.get("_last_watchlist_tuple", ())
+if tuple(user_watchlist) != prev_wl:
+    new_added = [t for t in user_watchlist if t not in prev_wl]
+    target_focus = new_added[0] if new_added else (user_watchlist[0] if user_watchlist else None)
+    if target_focus and target_focus in set(scored_df["Ticker"]):
+        st.session_state["deep_dive_ticker_select"] = target_focus
+    st.session_state["_last_watchlist_tuple"] = tuple(user_watchlist)
+
+if user_watchlist:
+    with sidebar_watchlist_box:
+        matched_lines: list[str] = []
+        invalid_syms: list[str] = []
+        for sym in user_watchlist:
+            sub_r = scored_df[scored_df["Ticker"] == sym]
+            if sub_r.empty or pd.isna(sub_r.iloc[0].get("Close")):
+                invalid_syms.append(sym)
+            else:
+                r0 = sub_r.iloc[0]
+                origin = "신규 추가" if r0["Index_Tag"] == "CUSTOM" else f"기본 유니버스({r0['Index_Tag']})"
+                matched_lines.append(f"- **{sym}**: {origin} · **{int(r0['Rank'])}위** ({r0['Total_Score']:.1f}점)")
+        if matched_lines:
+            st.success("⭐ **관심 티커 반영됨 (탭 1 상단 표시)**\n" + "\n".join(matched_lines))
+        if invalid_syms:
+            st.warning(f"⚠️ 시세 미확인 티커: `{', '.join(invalid_syms)}`")
+
+with st.sidebar:
+    st.divider()
+    cache_stats = default_cache.stats()
+    st.caption(
+        f"📦 유니버스: **{len(scored_df)}개 종목** | SQLite 활성 캐시: **{cache_stats['active_entries']}건**\n\n"
+        f"🕒 매크로 기준시각(UTC): `{str(macro_dash.get('fetched_at', ''))[:19].replace('T', ' ')}`"
+    )
+
+
+# ---------------------------------------------------------------------------
+# Header & Top Macro Traffic-Light Banner
+# ---------------------------------------------------------------------------
+st.markdown("# 🇺🇸 US Mega-Cap Quality & Historical Value Screener")
+st.caption("S&P 500 Top 30 + Nasdaq-100 Top 30 | 5년 SEC XBRL & yfinance 밸류에이션 밴드 | 200일선 & 볼린저밴드(40,2) 기계적 분할매수 타점")
+
+macro_summary = macro_dash["summary"]
+cash_alert = macro_summary["cash_50_50_alert"]
+split_guide = macro_summary["split_buy_guide"]
+
+banner_cls = "banner-alert" if cash_alert["active"] else "banner-ok"
+stage_labels = [
+    (0, "대기 (VIX < 20)"),
+    (1, "1차 분할매수 (VIX 20+)"),
+    (2, "2차 분할매수 (VIX 25+)"),
+    (3, "3차 분할매수 (VIX 30+)"),
+    (4, "4차 패닉매수 (VIX 40+)"),
+]
+pills_html = "".join(
+    f'<span class="stage-pill {"stage-pill-active" if idx == split_guide["stage"] else ""}">{lbl}</span>'
+    for idx, lbl in stage_labels
+)
+
+st.markdown(
+    f"""
+    <div class="action-banner {banner_cls}">
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
+            <div style="font-size:1.05rem; font-weight:700; color:#0f172a;">
+                🧭 시장 국면: {macro_summary['overall_regime']}
+            </div>
+            <div style="font-size:0.95rem; font-weight:700; color:{'#b91c1c' if cash_alert['active'] else '#15803d'};">
+                {cash_alert['title']}
+            </div>
+        </div>
+        <div style="font-size:0.86rem; color:#334155; margin-top:6px;">
+            {cash_alert['message']}
+        </div>
+        <div style="margin-top:9px;">{pills_html}</div>
+        <div style="font-size:0.86rem; color:#1e293b; margin-top:7px; font-weight:500;">
+            📌 <b>행동 지침:</b> {split_guide['guide_text']}
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+# Render Macro Indicator Traffic-Light Grid (4 columns)
+indicators = macro_dash["indicators"]
+status_css_map = {
+    STATUS_DANGER: "macro-card-danger",
+    STATUS_CAUTION: "macro-card-caution",
+    STATUS_SAFE: "macro-card-safe",
+    STATUS_BOTTOM: "macro-card-bottom",
+}
+
+macro_cols = st.columns(4)
+for idx, card in enumerate(indicators):
+    col = macro_cols[idx % 4]
+    cls = status_css_map.get(card["status"], "")
+    with col:
+        st.markdown(
+            f"""
+            <div class="macro-card {cls}">
+                <div class="macro-title">
+                    <span>{card['name']}</span>
+                    <span>{card['status']}</span>
+                </div>
+                <div class="macro-val">{card['display_value']}</div>
+                <div class="macro-sub"><b>{card['trend']}</b> · 기준 {card['as_of']}</div>
+                <div class="macro-sub" style="margin-top:3px;">{card['interpretation']}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Main 3-Tab Interface
+# ---------------------------------------------------------------------------
+tab1, tab2, tab3 = st.tabs(
+    [
+        "🎯 핵심 추천 & 관심 Top 5",
+        f"📋 전체 유니버스 스코어보드 ({len(scored_df)}개)",
+        "📈 종목 딥다이브 차트 3종 & AI 분석",
+    ]
+)
+
+
+def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
+    """Render an actionable pick, watchlist, or user-added custom ticker card with mechanical buy triggers and AI button."""
+    sym = str(row["Ticker"])
+    track = str(row["Track"])
+    if card_kind == "buy":
+        card_cls = "pick-card-buy"
+    elif card_kind == "custom":
+        card_cls = "pick-card-custom"
+    else:
+        card_cls = "pick-card-watch"
+
+    if track == "Financial":
+        sec_val_text = (
+            f"PBR {_fmt_num(row.get('Current_PBR'), suffix='x')} "
+            f"(5Y 중앙 {_fmt_num(row.get('PBR_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('PBR_5Y_Discount_Pct'))})"
+        )
+    else:
+        sec_val_text = (
+            f"EV/EBITDA {_fmt_num(row.get('Current_EV_EBITDA'), suffix='x')} "
+            f"(5Y 중앙 {_fmt_num(row.get('EV_EBITDA_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('EV_EBITDA_5Y_Discount_Pct'))})"
+        )
+
+    rank_badge = f"전체 {int(row['Rank'])}위 · {row.get('Action_Signal', '')}" if "Rank" in row else str(row.get("Action_Signal", ""))
+
+    st.markdown(
+        f"""
+        <div class="pick-card {card_cls}">
+            <div style="display:flex; justify-content:space-between; align-items:flex-start;">
+                <div>
+                    <span style="font-size:1.22rem; font-weight:800; color:#0f172a;">{sym}</span>
+                    <span style="font-size:0.92rem; color:#475569; margin-left:6px;">{row.get('Company', '')}</span>
+                    <div style="font-size:0.78rem; color:#64748b; margin-top:2px;">
+                        {row.get('Sector', '')} · {track} Track · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
+                    </div>
+                </div>
+                <div style="text-align:right;">
+                    <div style="font-size:1.25rem; font-weight:800; color:#1d4ed8;">{row['Total_Score']:.1f}점</div>
+                    <div style="font-size:0.75rem; color:#475569;">
+                        우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 타점 {row['Timing_Score']:.1f}/20
+                    </div>
+                </div>
+            </div>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-top:10px; font-size:0.84rem; color:#1e293b;">
+                <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(row.get('Perf_YTD_Pct'))})</div>
+                <div>📉 <b>차트 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | %B {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
+                <div>📊 <b>5Y PER 비교:</b> {_fmt_num(row.get('Current_PER'), suffix='x')} (5Y 중앙 {_fmt_num(row.get('PER_5Y_Median'), suffix='x')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
+                <div>🏢 <b>보조 멀티플:</b> {sec_val_text}</div>
+            </div>
+            <div class="target-box">
+                🎯 <b>기계적 매수 대기 타점:</b>
+                ① 200일 이동평균선 <b>{_fmt_num(row.get('Target_SMA200'), prefix='$')}</b> &nbsp;|&nbsp;
+                ② 볼린저밴드(40,2) 하단 <b>{_fmt_num(row.get('Target_BB40_Lower'), prefix='$')}</b>
+                &nbsp;(엄격 동시충족 타점: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    btn_col, status_col = st.columns([1, 2])
+    with btn_col:
+        run_ai = st.button(
+            f"🤖 {sym} AI 하락 원인 & 리스크 진단",
+            key=f"ai_btn_{key_prefix}_{sym}",
+            width="stretch",
+        )
+    if run_ai:
+        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 밸류에이션 할인 원인을 분석 중입니다..."):
+            st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(row)
+
+    if sym in st.session_state["ai_reports"]:
+        rep = st.session_state["ai_reports"][sym]
+        with status_col:
+            cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
+            st.caption(f"모델: `{rep.get('model_used') or 'N/A'}` ({cache_tag})")
+        with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 보기", expanded=True):
+            st.markdown(rep["markdown"])
+
+
+# ===========================================================================
+# TAB 1: Actionable Strong Buys (🟢) & Top 5 Undervalued Watchlist (👀)
+# ===========================================================================
+with tab1:
+    if user_watchlist:
+        user_cards_df = scored_df[
+            scored_df["Ticker"].isin(user_watchlist_set) & scored_df["Close"].notna()
+        ].copy()
+        # Preserve the order in which the user typed tickers
+        order_map = {sym: i for i, sym in enumerate(user_watchlist)}
+        user_cards_df["_wl_order"] = user_cards_df["Ticker"].map(order_map)
+        user_cards_df = user_cards_df.sort_values("_wl_order")
+
+        st.markdown(f"### ⭐ 내 관심 티커 실시간 진단 ({len(user_cards_df)}종목)")
+        st.caption(
+            "사이드바에 직접 입력하신 관심 종목의 실시간 채점·5년 밸류에이션 할인율·기계적 대기 타점입니다. "
+            "(기본 45개 유니버스에 이미 포함된 종목도 이곳에 즉시 고정 표시됩니다.)"
+        )
+        if user_cards_df.empty:
+            st.warning("입력하신 티커의 시세 데이터를 찾을 수 없습니다. 미국 상장 티커 심볼(예: AVGO, NKE, BRK-B)을 확인해 주세요.")
+        else:
+            u_cols = st.columns(2)
+            for idx, (_, u_row) in enumerate(user_cards_df.iterrows()):
+                with u_cols[idx % 2]:
+                    _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="usr")
+        st.divider()
+
+    strong_buys_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["STRONG_BUY"]].copy()
+    watchlist_df = (
+        scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]]
+        .sort_values(by=["Fundamental_Score", "Total_Score"], ascending=[False, False])
+        .copy()
+    )
+    warnings_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WARNING"]].copy()
+
+    st.markdown(f"### 🟢 Section A. 강력 분할매수 — 기술적 과매도 타점 도달 ({len(strong_buys_df)}종목)")
+    st.caption("선정 조건: 실적 하향 경고 없음 + 기본 펀더멘털(우량도+저평가) ≥ 55/80점 + 현재가 < 200일선 + 볼린저밴드(40,2) %B ≤ 0.15")
+
+    if strong_buys_df.empty:
+        st.info(
+            "현재 시장이 기술적 과매도 임계치(200일선 하회 & 볼린저밴드 %B ≤ 0.15) 위에 있어 오늘 즉시 타점에 도달한 종목이 없습니다. "
+            "아래 **Section B (상시 저평가 우량주 Top 5)**의 기계적 대기 타점 가격에 알람을 설정해 두세요."
+        )
+    else:
+        sb_cols = st.columns(2)
+        for idx, (_, sb_row) in enumerate(strong_buys_df.iterrows()):
+            with sb_cols[idx % 2]:
+                _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="sb")
+
+    st.divider()
+    st.markdown(f"### 👀 Section B. 상시 저평가 우량주 Top 5 — 예비 관심종목 (타점 대기)")
+    st.caption("선정 조건: 아직 `🟢 강력 분할매수`에 진입하지 않은 비경고 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목 및 기계적 매수 대기 가격")
+
+    if watchlist_df.empty:
+        st.warning("표시할 예비 관심종목이 없습니다.")
+    else:
+        wl_cols = st.columns(2)
+        for idx, (_, wl_row) in enumerate(watchlist_df.iterrows()):
+            with wl_cols[idx % 2]:
+                _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="wl")
+
+    # Section C: All remaining companies after Section A & Section B, ordered by Total_Score descending
+    remaining_df = (
+        scored_df[
+            ~scored_df["Action_Signal"].isin(
+                [ACTION_SIGNAL_LABELS["STRONG_BUY"], ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]]
+            )
+        ]
+        .sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False])
+        .copy()
+    )
+
+    st.divider()
+    st.markdown(f"### ⚪ Section C. 나머지 유니버스 종목 리스트 — 점수순 ({len(remaining_df)}종목)")
+    st.caption("Section A(강력 분할매수) 및 Section B(저평가 우량 Top 5)를 제외한 나머지 종목들의 종합 점수 내림차순 리스트입니다.")
+
+    if remaining_df.empty:
+        st.caption("나머지 종목이 없습니다.")
+    else:
+        rem_list_df = pd.DataFrame(
+            {
+                "전체순위": remaining_df["Rank"].map(lambda r: f"{int(r)}위"),
+                "티커": remaining_df["Ticker"],
+                "기업명": remaining_df["Company"],
+                "섹터": remaining_df["Sector"],
+                "지수": remaining_df["Index_Tag"],
+                "총점": remaining_df["Total_Score"],
+                "우량(40)": remaining_df["Quality_Score"],
+                "저평가(40)": remaining_df["Valuation_Score"],
+                "타점(20)": remaining_df["Timing_Score"],
+                "현재가": remaining_df["Close"],
+                "200일선 타점": remaining_df["Target_SMA200"],
+                "BB(40,2) 하단": remaining_df["Target_BB40_Lower"],
+                "현재 PER": remaining_df["Current_PER"],
+                "5Y PER 할인율": remaining_df["PER_5Y_Discount_Pct"],
+                "시그널": remaining_df["Action_Signal"],
+            }
+        )
+
+        def _style_rem_score(val: Any) -> str:
+            if pd.isna(val):
+                return ""
+            v = float(val)
+            if v >= 75:
+                return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
+            if v >= 60:
+                return "background-color: #f0fdf4; color: #166534; font-weight: 600;"
+            if v < 45:
+                return "color: #991b1b;"
+            return "font-weight: 600;"
+
+        def _style_rem_sig(val: Any) -> str:
+            if "주의" in str(val):
+                return "background-color: #fee2e2; color: #7f1d1d; font-weight: 700;"
+            return "color: #475569;"
+
+        styled_rem = (
+            rem_list_df.style.map(_style_rem_score, subset=["총점"])
+            .map(_style_rem_sig, subset=["시그널"])
+            .format(
+                {
+                    "총점": "{:.1f}점",
+                    "우량(40)": "{:.1f}",
+                    "저평가(40)": "{:.1f}",
+                    "타점(20)": "{:.1f}",
+                    "현재가": "${:,.2f}",
+                    "200일선 타점": "${:,.2f}",
+                    "BB(40,2) 하단": "${:,.2f}",
+                    "현재 PER": "{:.1f}x",
+                    "5Y PER 할인율": "{:+.1f}%",
+                },
+                na_rep="-",
+            )
+        )
+        list_height = min(36 * (len(rem_list_df) + 1) + 12, 1380)
+        st.dataframe(styled_rem, width="stretch", height=list_height, hide_index=True)
+
+    if not warnings_df.empty:
+        st.divider()
+        with st.expander(f"⚠️ 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
+            st.dataframe(
+                warnings_df[
+                    ["Ticker", "Company", "Sector", "Total_Score", "Rev_YoY_Pct", "OM_YoY_Diff_Pct", "EPS_Next_Y_Pct", "Warning_Reason"]
+                ],
+                width="stretch",
+                hide_index=True,
+            )
+
+
+# ===========================================================================
+# TAB 2: Full ~45-Stock Universe Scoreboard
+# ===========================================================================
+with tab2:
+    st.markdown("### 📋 전체 유니버스 멀티팩터 스코어보드")
+
+    f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.4, 2.2, 1.2])
+    all_sectors = sorted(scored_df["Sector"].dropna().unique().tolist())
+    all_signals = [
+        ACTION_SIGNAL_LABELS["STRONG_BUY"],
+        ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"],
+        ACTION_SIGNAL_LABELS["HOLD"],
+        ACTION_SIGNAL_LABELS["WARNING"],
+    ]
+    present_signals = [s for s in all_signals if s in set(scored_df["Action_Signal"])]
+
+    with f_col1:
+        sel_sectors = st.multiselect("섹터 필터", options=all_sectors, default=all_sectors)
+    with f_col2:
+        idx_filter_opts = ["전체", "⭐ 내 관심 티커", "BOTH", "SP500", "NDX100", "CUSTOM"] if user_watchlist else ["전체", "BOTH", "SP500", "NDX100", "CUSTOM"]
+        sel_index = st.selectbox("소속 지수 필터", options=idx_filter_opts)
+    with f_col3:
+        sel_signals = st.multiselect("액션 시그널 필터", options=present_signals, default=present_signals)
+    with f_col4:
+        sel_track = st.selectbox("채점 트랙", options=["전체", "Standard", "Financial"])
+
+    filtered_df = scored_df[
+        scored_df["Sector"].isin(sel_sectors) & scored_df["Action_Signal"].isin(sel_signals)
+    ].copy()
+    if sel_index == "⭐ 내 관심 티커":
+        filtered_df = filtered_df[filtered_df["Ticker"].isin(user_watchlist_set)]
+    elif sel_index != "전체":
+        filtered_df = filtered_df[filtered_df["Index_Tag"] == sel_index]
+    if sel_track != "전체":
+        filtered_df = filtered_df[filtered_df["Track"] == sel_track]
+
+    board_cols = [
+        "Rank",
+        "Ticker",
+        "Company",
+        "Index_Tag",
+        "Sector",
+        "Track",
+        "Action_Signal",
+        "Total_Score",
+        "Quality_Score",
+        "Valuation_Score",
+        "Timing_Score",
+        "Close",
+        "Target_SMA200",
+        "Target_BB40_Lower",
+        "SMA_200_diff_pct",
+        "BB40_pct_b",
+        "Current_PER",
+        "PER_5Y_Median",
+        "PER_5Y_Discount_Pct",
+        "Current_EV_EBITDA",
+        "EV_EBITDA_5Y_Median",
+        "EV_EBITDA_5Y_Discount_Pct",
+        "Current_PBR",
+        "PBR_5Y_Median",
+        "Fwd_PER",
+        "Fwd_PEG",
+        "ROE_Pct",
+        "ROIC_Pct",
+        "Oper_Margin_Pct",
+        "Rev_YoY_Pct",
+    ]
+    view_df = filtered_df[[c for c in board_cols if c in filtered_df.columns]].copy()
+
+    def _style_signal(val: Any) -> str:
+        s = str(val)
+        if "강력 분할매수" in s:
+            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
+        if "Top 5" in s:
+            return "background-color: #dbeafe; color: #1e3a8a; font-weight: 700;"
+        if "주의" in s:
+            return "background-color: #fee2e2; color: #7f1d1d; font-weight: 700;"
+        return ""
+
+    def _style_total_score(val: Any) -> str:
+        if pd.isna(val):
+            return ""
+        v = float(val)
+        if v >= 80:
+            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
+        if v >= 65:
+            return "background-color: #f0fdf4; color: #166534; font-weight: 600;"
+        if v < 45:
+            return "background-color: #fef2f2; color: #991b1b;"
+        return ""
+
+    def _style_discount(val: Any) -> str:
+        if pd.isna(val):
+            return ""
+        v = float(val)
+        if v >= 15:
+            return "color: #15803d; font-weight: 700;"
+        if v <= -15:
+            return "color: #b91c1c;"
+        return ""
+
+    def _style_sma_diff(val: Any) -> str:
+        if pd.isna(val):
+            return ""
+        v = float(val)
+        if v < 0:
+            return "background-color: #eff6ff; color: #1d4ed8; font-weight: 600;"
+        return ""
+
+    styled_board = (
+        view_df.style.map(_style_signal, subset=["Action_Signal"])
+        .map(_style_total_score, subset=["Total_Score"])
+        .map(
+            _style_discount,
+            subset=[c for c in ["PER_5Y_Discount_Pct", "EV_EBITDA_5Y_Discount_Pct"] if c in view_df.columns],
+        )
+        .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
+        .format(
+            {
+                "Total_Score": "{:.1f}",
+                "Quality_Score": "{:.1f}",
+                "Valuation_Score": "{:.1f}",
+                "Timing_Score": "{:.1f}",
+                "Close": "${:,.2f}",
+                "Target_SMA200": "${:,.2f}",
+                "Target_BB40_Lower": "${:,.2f}",
+                "SMA_200_diff_pct": "{:+.1f}%",
+                "BB40_pct_b": "{:.2f}",
+                "Current_PER": "{:.1f}x",
+                "PER_5Y_Median": "{:.1f}x",
+                "PER_5Y_Discount_Pct": "{:+.1f}%",
+                "Current_EV_EBITDA": "{:.1f}x",
+                "EV_EBITDA_5Y_Median": "{:.1f}x",
+                "EV_EBITDA_5Y_Discount_Pct": "{:+.1f}%",
+                "Current_PBR": "{:.2f}x",
+                "PBR_5Y_Median": "{:.2f}x",
+                "Fwd_PER": "{:.1f}x",
+                "Fwd_PEG": "{:.2f}",
+                "ROE_Pct": "{:.1f}%",
+                "ROIC_Pct": "{:.1f}%",
+                "Oper_Margin_Pct": "{:.1f}%",
+                "Rev_YoY_Pct": "{:+.1f}%",
+            },
+            na_rep="-",
+        )
+    )
+
+    st.dataframe(styled_board, width="stretch", height=560, hide_index=True)
+
+    csv_bytes = filtered_df.drop(columns=["Score_Details"], errors="ignore").to_csv(index=False).encode("utf-8-sig")
+    dl_col, info_col = st.columns([1, 3])
+    with dl_col:
+        st.download_button(
+            label=f"📥 필터 결과 CSV 다운로드 ({len(filtered_df)}종목)",
+            data=csv_bytes,
+            file_name="us_value_screener_scoreboard.csv",
+            mime="text/csv",
+            width="stretch",
+        )
+    with info_col:
+        st.caption("💡 `PER_5Y_Discount_Pct` 양수(+)는 5년 역사적 중앙값 대비 할인(저평가) 비율을, 음수(-)는 할증(프리미엄)을 의미합니다.")
+
+
+# ===========================================================================
+# TAB 3: Stock Deep-Dive 3 Institutional Charts & Gemini AI Analysis
+# ===========================================================================
+with tab3:
+    base_ticker_options = scored_df["Ticker"].tolist()
+    pinned_first = [t for t in user_watchlist if t in set(base_ticker_options)]
+    remaining_opts = [t for t in base_ticker_options if t not in set(pinned_first)]
+    ticker_options = pinned_first + remaining_opts
+
+    if st.session_state.get("deep_dive_ticker_select") not in set(ticker_options):
+        st.session_state["deep_dive_ticker_select"] = ticker_options[0]
+
+    option_labels = {
+        r["Ticker"]: (
+            f"{'⭐ ' if r['Ticker'] in user_watchlist_set else ''}"
+            f"{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 | {r['Action_Signal']})"
+        )
+        for _, r in scored_df.iterrows()
+    }
+
+    sel_col1, sel_col2 = st.columns([3, 1])
+    with sel_col1:
+        selected_ticker = st.selectbox(
+            "딥다이브 분석 종목 선택",
+            options=ticker_options,
+            key="deep_dive_ticker_select",
+            format_func=lambda t: option_labels.get(t, t),
+        )
+    with sel_col2:
+        candle_years = st.selectbox("타점 차트 표시 기간", options=[2, 3, 5, 1], index=1, format_func=lambda y: f"최근 {y}년 일봉")
+
+    sel_row = scored_df[scored_df["Ticker"] == selected_ticker].iloc[0]
+    sel_dict = sel_row.to_dict()
+    sel_hist = histories_map.get(selected_ticker, {})
+    sel_track = str(sel_row["Track"])
+
+    # Summary KPI strip
+    m1, m2, m3, m4, m5, m6 = st.columns(6)
+    m1.metric("현재 주가", _fmt_num(sel_row.get("Close"), prefix="$"), f"YTD {_fmt_signed_pct(sel_row.get('Perf_YTD_Pct'))}")
+    m2.metric(
+        "종합 점수",
+        f"{sel_row['Total_Score']:.1f} / 100",
+        f"Q {sel_row['Quality_Score']:.0f} · V {sel_row['Valuation_Score']:.0f} · T {sel_row['Timing_Score']:.0f}",
+    )
+    m3.metric(
+        "현재 PER (5Y 중앙)",
+        f"{_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} ({_fmt_num(sel_row.get('PER_5Y_Median'), suffix='x', decimals=1)})",
+        f"할인율 {_fmt_signed_pct(sel_row.get('PER_5Y_Discount_Pct'))}",
+    )
+    if sel_track == "Financial":
+        m4.metric(
+            "현재 PBR (5Y 중앙)",
+            f"{_fmt_num(sel_row.get('Current_PBR'), suffix='x')} ({_fmt_num(sel_row.get('PBR_5Y_Median'), suffix='x')})",
+            f"할인율 {_fmt_signed_pct(sel_row.get('PBR_5Y_Discount_Pct'))}",
+        )
+    else:
+        m4.metric(
+            "EV/EBITDA (5Y 중앙)",
+            f"{_fmt_num(sel_row.get('Current_EV_EBITDA'), suffix='x', decimals=1)} ({_fmt_num(sel_row.get('EV_EBITDA_5Y_Median'), suffix='x', decimals=1)})",
+            f"할인율 {_fmt_signed_pct(sel_row.get('EV_EBITDA_5Y_Discount_Pct'))}",
+        )
+    m5.metric(
+        "200일선 타점",
+        _fmt_num(sel_row.get("Target_SMA200"), prefix="$"),
+        f"이격 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))}",
+    )
+    m6.metric(
+        "BB(40,2) 하단 타점",
+        _fmt_num(sel_row.get("Target_BB40_Lower"), prefix="$"),
+        f"%B {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)}",
+    )
+
+    st.markdown("#### ① 실적 3단계 추세 차트 (주가 + 분기 TTM 매출 · 마진율 · EBITDA/FCF)")
+    fig_earnings = build_earnings_trend_chart(
+        ticker=selected_ticker,
+        ttm_df=sel_hist.get("quarterly_ttm_df", pd.DataFrame()),
+        price_df=sel_hist.get("price_df", pd.DataFrame()),
+        track=sel_track,
+    )
+    st.plotly_chart(fig_earnings, width="stretch", key=f"chart_earn_{selected_ticker}")
+
+    st.markdown("#### ② 5년 / 1년 평균 밸류에이션 밴드 차트")
+    fig_valuation = build_valuation_band_chart(
+        ticker=selected_ticker,
+        val_ts_df=sel_hist.get("valuation_ts_df", pd.DataFrame()),
+        stock_row=sel_dict,
+    )
+    st.plotly_chart(fig_valuation, width="stretch", key=f"chart_val_{selected_ticker}")
+
+    st.markdown("#### ③ 기계적 매수 타점 차트 (일봉 캔들 + 파란색 200일선 + 빨간색 볼린저밴드 40,2 하단)")
+    fig_tech = build_technical_entry_chart(
+        ticker=selected_ticker,
+        price_df=sel_hist.get("price_df", pd.DataFrame()),
+        lookback_years=int(candle_years),
+    )
+    st.plotly_chart(fig_tech, width="stretch", key=f"chart_tech_{selected_ticker}_{candle_years}")
+
+    st.divider()
+    news_col, ai_col = st.columns([1.05, 1.35])
+
+    news_items = fetch_ticker_news(selected_ticker, max_items=7)
+    with news_col:
+        st.markdown(f"#### 📰 {selected_ticker} 최신 뉴스 헤드라인")
+        if not news_items:
+            st.caption("최근 수집된 뉴스 헤드라인이 없습니다.")
+        else:
+            for item in news_items:
+                title_txt = item["title"].replace("[", "(").replace("]", ")")
+                if item.get("url"):
+                    st.markdown(f"- **[{title_txt}]({item['url']})**  \n  <span style='font-size:0.78rem;color:#64748b;'>{item.get('publisher', '')} · {item.get('published_at', '')}</span>", unsafe_allow_html=True)
+                else:
+                    st.markdown(f"- **{title_txt}** ({item.get('publisher', '')} · {item.get('published_at', '')})")
+
+    with ai_col:
+        st.markdown(f"#### 🤖 {selected_ticker} Gemini AI 심층 정성 분석")
+        b_col1, b_col2 = st.columns([2, 1])
+        with b_col1:
+            trigger_deep_ai = st.button(
+                f"🤖 Gemini AI 심층 진단 실행 ({selected_ticker})",
+                type="primary",
+                key=f"deep_ai_run_{selected_ticker}",
+                width="stretch",
+            )
+        with b_col2:
+            force_deep_ai = st.button(
+                "🔄 캐시 무시 재생성",
+                key=f"deep_ai_force_{selected_ticker}",
+                width="stretch",
+            )
+
+        if trigger_deep_ai or force_deep_ai:
+            with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션 데이터를 심층 진단 중입니다..."):
+                st.session_state["ai_reports"][selected_ticker] = analyze_stock_with_gemini(
+                    sel_row,
+                    news_items=news_items,
+                    force_refresh=bool(force_deep_ai),
+                )
+
+        if selected_ticker in st.session_state["ai_reports"]:
+            rep_deep = st.session_state["ai_reports"][selected_ticker]
+            badge = "24시간 SQLite 캐시" if rep_deep.get("from_cache") else "실시간 생성"
+            st.caption(
+                f"✅ 분석 모델: `{rep_deep.get('model_used') or 'N/A'}` · `{badge}` · "
+                f"생성시각(UTC): `{str(rep_deep.get('generated_at', ''))[:19].replace('T', ' ')}`"
+            )
+            st.markdown(rep_deep["markdown"])
+        else:
+            st.info(
+                "위 **[🤖 Gemini AI 심층 진단 실행]** 버튼을 클릭하면 최신 뉴스 헤드라인과 5년 밸류에이션 지표를 결합해 "
+                "① 주가 조정/할인 핵심 원인, ② 일시적 노이즈 vs 본업 해자 훼손 판별, ③ 다음 실적 발표 체크포인트를 분석합니다."
+            )
