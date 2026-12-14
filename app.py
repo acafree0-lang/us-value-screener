@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import Any
 
 import numpy as np
@@ -10,13 +11,21 @@ import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 import streamlit as st
 
+import config as _config_mod
+import macro_engine as _macro_mod
+
+# Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
+if not hasattr(_config_mod, "RSI_PERIOD"):
+    _config_mod = importlib.reload(_config_mod)
+if not hasattr(_macro_mod, "evaluate_priority_tree"):
+    _macro_mod = importlib.reload(_macro_mod)
+
 from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
 )
 from db_cache import clear_all_cache, default_cache
-from macro_engine import get_macro_dashboard
 from scorer import score_universe
 from stock_engine import build_universe_dataset
 from universe import build_universe, parse_custom_tickers
@@ -780,7 +789,11 @@ with st.sidebar:
 hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
 
 with st.spinner("100% 공식 API 기반 매크로 게이트·시장 전술 및 우량주 데이터를 분석 중입니다..."):
-    macro_dash = get_macro_dashboard(force_refresh=hard_refresh_now)
+    macro_dash = _macro_mod.get_macro_dashboard(force_refresh=hard_refresh_now)
+    if not isinstance(macro_dash, dict) or "macro_status" not in macro_dash:
+        _config_mod = importlib.reload(_config_mod)
+        _macro_mod = importlib.reload(_macro_mod)
+        macro_dash = _macro_mod.get_macro_dashboard(force_refresh=True)
     metrics_df, histories_map = load_core_screener_data(
         custom_tickers_str=custom_tickers_input,
         force_flag=st.session_state["_force_counter"],
@@ -840,12 +853,12 @@ st.caption(
     "③ 3단계 S&P 500·Nasdaq-100 우량 저평가 스크리너"
 )
 
-macro_status = str(macro_dash["macro_status"])
-macro_bottom_turn = bool(macro_dash["macro_bottom_turn"])
-macro_details = macro_dash["macro_details"]
-tactical_action = str(macro_dash["tactical_action"])
-tactical_details = macro_dash["tactical_details"]
-position_scale = float(macro_dash["position_scale"])
+macro_status = str(macro_dash.get("macro_status", "GREEN"))
+macro_bottom_turn = bool(macro_dash.get("macro_bottom_turn", False))
+macro_details = macro_dash.get("macro_details", {})
+tactical_action = str(macro_dash.get("tactical_action", "NORMAL_HOLD"))
+tactical_details = macro_dash.get("tactical_details", {})
+position_scale = float(macro_dash.get("position_scale", 1.0))
 scale_label = str(tactical_details.get("position_scale_label", f"{int(position_scale * 100)}%"))
 active_warnings = macro_dash.get("active_warnings", [])
 active_bottom_signals = macro_dash.get("active_bottom_signals", [])
@@ -886,7 +899,7 @@ _render_html(
     <div class="action-banner {banner_cls}">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
             <div style="font-size:1.12rem; font-weight:800; color:#0f172a;">
-                🧭 종합 행동 판정: {tactical_details['action_badge']}
+                🧭 종합 행동 판정: {tactical_details.get('action_badge', '🟢 정상 구간')}
                 <span style="font-size:0.82rem; font-weight:600; color:#475569; margin-left:6px;">({tactical_action})</span>
             </div>
             <div style="font-size:0.95rem; font-weight:800; color:#1e293b; background:rgba(255,255,255,0.75); padding:4px 12px; border-radius:8px; border:1px solid #cbd5e1;">
@@ -894,7 +907,7 @@ _render_html(
             </div>
         </div>
         <div style="font-size:0.89rem; color:#1e293b; margin-top:8px; font-weight:500; line-height:1.45;">
-            📌 <b>행동 지침:</b> {tactical_details['one_line_guide']}
+            📌 <b>행동 지침:</b> {tactical_details.get('one_line_guide', '')}
         </div>
         {f'<div style="margin-top:7px;">{sub_tags_html}</div>' if sub_tags_html else ''}
         <div style="margin-top:8px; font-size:0.78rem; color:#475569;">
@@ -1003,7 +1016,7 @@ _render_html(
     </div>
     """
 )
-t_cards = tactical_details["cards"]
+t_cards = tactical_details.get("cards", tactical_details)
 t_cols = st.columns(4)
 for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
     if key in t_cards:
@@ -1126,7 +1139,7 @@ with tab1:
         st.warning("🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내")
     elif is_active_buy_mode:
         st.info(
-            f"🔵 **{tactical_details['action_badge']}** 작동 중 — 아래 추천 및 관심 Top 5 종목 진입 시 권장 투입 비중 배수 **`{scale_label}`**를 적용하세요."
+            f"🔵 **{tactical_details.get('action_badge', tactical_action)}** 작동 중 — 아래 추천 및 관심 Top 5 종목 진입 시 권장 투입 비중 배수 **`{scale_label}`**를 적용하세요."
         )
 
     if user_watchlist:
