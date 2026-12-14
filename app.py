@@ -17,7 +17,7 @@ import macro_engine as _macro_mod
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
 if not hasattr(_config_mod, "RSI_PERIOD"):
     _config_mod = importlib.reload(_config_mod)
-if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v3":
+if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
 
 from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
@@ -233,6 +233,19 @@ def load_core_screener_data(
         force_refresh=do_force,
     )
     return metrics_df, histories
+
+
+ACTION_SIGNAL_DISPLAY: dict[str, str] = {
+    ACTION_SIGNAL_LABELS["WARNING"]: "⚠️ 실적 하향 주의",
+    ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🟢 강력 분할매수 — 목표 매수가 도달",
+    ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]: "👀 저평가 우량 Top 5 — 목표 매수가 대기",
+    ACTION_SIGNAL_LABELS["HOLD"]: "⚪ 보유 · 관망",
+}
+
+
+def _display_signal(sig: Any) -> str:
+    s = str(sig or "")
+    return ACTION_SIGNAL_DISPLAY.get(s, s)
 
 
 def _fmt_num(val: Any, prefix: str = "", suffix: str = "", decimals: int = 2) -> str:
@@ -850,8 +863,8 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 st.markdown("# 🇺🇸 미국 우량 · 저평가 주식 스크리너")
 st.caption(
-    "3단계 투자 점검: 1단계: 거시경제 점검 (Macro) → 2단계: 시장 타이밍 (Market Timing) → "
-    "3단계: S&P 500 · Nasdaq-100 우량 저평가 종목 선별"
+    "3단계 투자 점검: 1단계 거시경제 점검 → 2단계 시장 타이밍 → "
+    "3단계 S&P 500 · Nasdaq-100 우량 저평가 종목 선별"
 )
 
 macro_status = str(macro_dash.get("macro_status", "GREEN"))
@@ -888,7 +901,7 @@ warn_chips_html = (
 btm_chips_html = (
     "".join(f'<span class="chip-btm">{b}</span>' for b in active_bottom_signals)
     if active_bottom_signals
-    else '<span class="chip-tag">현재 바닥·분할매수 신호 없음</span>'
+    else '<span class="chip-tag">현재 고점 통과·분할매수 신호 없음</span>'
 )
 
 def _render_html(raw_html: str) -> None:
@@ -916,7 +929,7 @@ _render_html(
             <b>주의·경고 지표:</b> {warn_chips_html}
         </div>
         <div style="margin-top:4px; font-size:0.78rem; color:#475569;">
-            <b>바닥·분할매수 신호:</b> {btm_chips_html}
+            <b>고점 통과·분할매수 신호:</b> {btm_chips_html}
         </div>
     </div>
     """
@@ -935,7 +948,7 @@ tone_css_map = {
 def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) -> None:
     tone = str(card.get("display_tone", card.get("risk_level", "GREEN")))
     cls = tone_css_map.get(tone, "macro-card-green")
-    btm_html = '<span class="bottom-pill">🔵 바닥 반전</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
+    btm_html = '<span class="bottom-pill">🔵 고점 통과 · 하락 전환</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
     lock_html = (
         '<div class="lock-pill">🔒 거시경제 위험으로 신규 매수 중단 중</div>'
         if lock_override
@@ -969,7 +982,7 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
     )
 
 
-# --- Section 1: 1단계: 거시경제 점검 (Macro) ---
+# --- Section 1: 1단계: 거시경제 점검 ---
 gate_badge_cls = {
     "GREEN": "gate-badge-green",
     "YELLOW": "gate-badge-yellow",
@@ -980,13 +993,13 @@ gate_status_kr = {
     "YELLOW": "🟡 경제 지표 주의 — 매수 금액 50% 축소",
     "RED": "🔴 거시경제 위험 — 신규 매수 중단",
 }.get(macro_status, "🟢 경제 여건 양호")
-turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 바닥 반전 신호</span>' if macro_bottom_turn else ""
+turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 고점 통과 · 완화 전환</span>' if macro_bottom_turn else ""
 
 _render_html(
     f"""
     <div class="tier-header">
         <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
-            🛡️ 1단계: 거시경제 점검 (Macro)
+            🛡️ 1단계: 거시경제 점검
         </div>
         <div>
             <span class="{gate_badge_cls}">{gate_status_kr}</span>
@@ -996,26 +1009,26 @@ _render_html(
     """
 )
 
-st.caption("**그룹 A — 채권 · 회사채 위험 (즉시 점검 3종)**")
+st.caption("**그룹 A — 채권 · 신용 위험 (High Yield Spread · MOVE · 10년물 Term Premium)**")
 ga_cols = st.columns(3)
 for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
     if key in macro_details:
         with ga_cols[idx]:
             _render_indicator_card(macro_details[key])
 
-st.caption("**그룹 B — 자금 여건 · 실업률 · 물가 추세 (중기 체력 3종)**")
+st.caption("**그룹 B — 금융 여건 · 고용 · 물가 추세 (NFCI · Sahm Rule · PPI vs CPI)**")
 gb_cols = st.columns(3)
 for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
     if key in macro_details:
         with gb_cols[idx]:
             _render_indicator_card(macro_details[key])
 
-# --- Section 2: 2단계: 시장 타이밍 (Market Timing) ---
+# --- Section 2: 2단계: 시장 타이밍 ---
 _render_html(
     """
     <div class="tier-header" style="margin-top:6px;">
         <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
-            🎯 2단계: 시장 타이밍 (Market Timing)
+            🎯 2단계: 시장 타이밍
         </div>
     </div>
     """
@@ -1067,7 +1080,11 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             f"(5Y 중앙 {_fmt_num(row.get('EV_EBITDA_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('EV_EBITDA_5Y_Discount_Pct'))})"
         )
 
-    rank_badge = f"전체 {int(row['Rank'])}위 · {row.get('Action_Signal', '')}" if "Rank" in row else str(row.get("Action_Signal", ""))
+    rank_badge = (
+        f"전체 {int(row['Rank'])}위 · {_display_signal(row.get('Action_Signal', ''))}"
+        if "Rank" in row
+        else _display_signal(row.get("Action_Signal", ""))
+    )
     track_kr = "금융주 평가" if track == "Financial" else "일반기업 평가"
 
     if is_buy_locked:
@@ -1238,7 +1255,7 @@ with tab1:
                 "볼린저하단 목표가": remaining_df["Target_BB40_Lower"],
                 "현재 PER": remaining_df["Current_PER"],
                 "5Y PER 할인율": remaining_df["PER_5Y_Discount_Pct"],
-                "시그널": remaining_df["Action_Signal"],
+                "시그널": remaining_df["Action_Signal"].map(_display_signal),
             }
         )
 
@@ -1319,9 +1336,15 @@ with tab2:
         idx_filter_opts = ["전체", "⭐ 내 관심 티커", "BOTH", "SP500", "NDX100", "CUSTOM"] if user_watchlist else ["전체", "BOTH", "SP500", "NDX100", "CUSTOM"]
         sel_index = st.selectbox("소속 지수 필터", options=idx_filter_opts)
     with f_col3:
-        sel_signals = st.multiselect("액션 시그널 필터", options=present_signals, default=present_signals)
+        sel_signals = st.multiselect(
+            "투자 신호 필터",
+            options=present_signals,
+            default=present_signals,
+            format_func=_display_signal,
+        )
     with f_col4:
-        sel_track = st.selectbox("채점 트랙", options=["전체", "Standard", "Financial"])
+        track_label_map = {"전체": "전체", "Standard": "일반기업 평가", "Financial": "금융주 평가"}
+        sel_track = st.selectbox("평가 기준", options=["전체", "Standard", "Financial"], format_func=lambda k: track_label_map.get(k, k))
 
     filtered_df = scored_df[
         scored_df["Sector"].isin(sel_sectors) & scored_df["Action_Signal"].isin(sel_signals)
@@ -1366,6 +1389,8 @@ with tab2:
         "Rev_YoY_Pct",
     ]
     view_df = filtered_df[[c for c in board_cols if c in filtered_df.columns]].copy()
+    if "Action_Signal" in view_df.columns:
+        view_df["Action_Signal"] = view_df["Action_Signal"].map(_display_signal)
 
     def _style_signal(val: Any) -> str:
         s = str(val)
@@ -1458,7 +1483,7 @@ with tab2:
             width="stretch",
         )
     with info_col:
-        st.caption("💡 `PER_5Y_Discount_Pct` 양수(+)는 5년 역사적 중앙값 대비 할인(저평가) 비율을, 음수(-)는 할증(프리미엄)을 의미합니다.")
+        st.caption("💡 5Y PER 할인율 양수(+)는 5년 역사적 중앙값 대비 저평가 할인율을, 음수(-)는 고평가 프리미엄을 의미합니다.")
 
 
 # ===========================================================================
@@ -1476,7 +1501,7 @@ with tab3:
     option_labels = {
         r["Ticker"]: (
             f"{'⭐ ' if r['Ticker'] in user_watchlist_set else ''}"
-            f"{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 | {r['Action_Signal']})"
+            f"{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 | {_display_signal(r['Action_Signal'])})"
         )
         for _, r in scored_df.iterrows()
     }
