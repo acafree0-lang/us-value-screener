@@ -1,7 +1,7 @@
 # Project Specification: US Mega-Cap Quality & Value Screener (`us-value-screener`)
 
 ## 1. Goal & Target Universe
-- Build an on-demand interactive **Streamlit** dashboard in Python that evaluates and recommends high-quality yet historically undervalued US stocks, combined with a Macro Market Risk traffic-light dashboard and on-demand Gemini AI qualitative diagnosis.
+- Build an on-demand interactive **Streamlit** dashboard in Python that evaluates and recommends high-quality yet historically undervalued US stocks, governed by a **zero-scraping, 100% official-API 3-Tier Top-Down Macro & Market Tactical framework** and on-demand Gemini AI qualitative diagnosis.
 - **Target Universe**: Top 30 S&P 500 stocks by Market Cap + Top 30 Nasdaq-100 stocks by Market Cap.
   - Deduplicate overlapping tickers.
   - Consolidate dual-class shares of the same company (`GOOGL` and `GOOG` -> keep `GOOGL` only).
@@ -15,11 +15,11 @@ us-value-screener/
 ├── .env                    # FRED_API_KEY, GEMINI_API_KEY, EDGAR_IDENTITY
 ├── .env.example
 ├── requirements.txt
-├── app.py                  # Streamlit main entry & 3-section UI
+├── app.py                  # Streamlit main entry & 3-tier top-down UI
 ├── config.py               # Thresholds, weights, ticker exceptions (V/MA vs Banks), env loader
 ├── db_cache.py             # SQLite local cache manager (TTL-based)
 ├── universe.py             # S&P 500 Top 30 + Nasdaq-100 Top 30 fetcher & deduplicator
-├── macro_engine.py         # 7 Macro risk indicators + bottom signals + VIX split-buy status
+├── macro_engine.py         # Tier-1 Macro Gate (6) + Tier-2 Tactical Timing (4) + Priority Tree
 ├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials & historical multiples
 ├── scorer.py               # 100-point 2-track scoring & signal classification engine
 └── ai_analyst.py           # On-demand Gemini API news & catalyst analyzer with dynamic model fallback
@@ -28,31 +28,50 @@ us-value-screener/
 ## 3. Critical Library & Technical Rules (2026 Standards)
 1. **SEC EDGAR (`edgartools` >= 6.0)**:
    - Install `edgartools`, import via `from edgar import Company, set_identity`.
-   - Always call `set_identity(os.getenv("EDGAR_IDENTITY"))` at startup.
-   - **Important v6+ API Rule**: Use `financials.cash_flow_statement()` (NOT `cashflow_statement()`).
+   - Always call `set_identity(os.getenv("EDGAR_IDENTITY"))` (or `st.secrets["EDGAR_IDENTITY"]`) at startup.
+   - **Important v6+ API Rule**: Use `cash_flow_statement()` (NOT `cashflow_statement()`).
    - **ADR / Foreign Filer Fallback**: If a ticker (e.g., `ASML`, `AZN`, `ARM`, `PDD`, `LIN`) lacks standardized quarterly 10-Q/10-K XBRL rows in `edgartools`, automatically fall back to `yfinance` (`Ticker.quarterly_income_stmt`, `quarterly_balance_sheet`, `quarterly_cashflow`, `income_stmt`) so no ticker crashes the pipeline.
 2. **Finviz Batching (`finvizfinance`)**:
-   - Use `finvizfinance.screener.overview.Overview()`, `Valuation()`, and `Financial()` with `filters_dict={'Index': 'S&P 500'}` and `{'Index': 'NASDAQ 100'}`, ordered by Market Cap descending, to dynamically extract Top 30 unique companies per index AND retrieve snapshot metrics (Gross/Oper/Profit Margin, ROE, ROA, ROIC, Debt/Eq, LT Debt/Eq, Current/Quick Ratio, P/E, Fwd P/E, PEG, P/S, P/B, P/FCF, EPS Next 5Y, Perf YTD) in minimal HTTP calls.
+   - Use `finvizfinance.screener.overview.Overview()`, `Valuation()`, `Financial()`, and `Performance()` with `filters_dict={'Index': 'S&P 500'}` and `{'Index': 'NASDAQ 100'}`, ordered by Market Cap descending, to dynamically extract Top 30 unique companies per index AND retrieve snapshot metrics in minimal HTTP calls.
    - Maintain a hardcoded fallback list of S&P 500 Top 30 + Nasdaq-100 Top 30 tickers in `config.py` in case Finviz rate-limits.
 3. **Price & Technical Batching (`yfinance`)**:
-   - Fetch 5-year daily OHLCV for all ~45 tickers + `^GSPC`, `^VIX`, `^MOVE`, `^SKEW` using batch `yf.download(..., period="5y", group_by="ticker", threads=True)`.
+   - Fetch 5-year daily OHLCV for all ~45 tickers using batch `yf.download(..., period="5y", group_by="ticker", threads=True)`.
    - Compute `SMA_200`, `SMA_200_diff_pct`, and **Bollinger Bands (window=40, num_std=2)**: `BB40_mid`, `BB40_upper`, `BB40_lower`, and `%B = (Close - BB40_lower) / (BB40_upper - BB40_lower)`.
 4. **5-Year & 1-Year Historical Valuation Medians (No Web Scraping)**:
-   - Combine quarterly TTM EPS, TTM EBITDA, TTM FCF, Book Value, Net Debt, and Shares Outstanding with 5-year weekly/daily Close prices using `pandas.merge_asof` (backward match by quarter end + 45-day filing lag or filing date to prevent look-ahead bias).
+   - Combine quarterly TTM EPS, TTM EBITDA, TTM FCF, Book Value, Net Debt, and Shares Outstanding with 5-year daily Close prices using `pandas.merge_asof` (backward match by quarter end + 45-day filing lag to prevent look-ahead bias).
    - Calculate 5-year Median and 1-year Median for `PER`, `EV/EBITDA`, `P/FCF`, and `PBR` (exclude negative multiples when computing medians).
-5. **Macro Indicators (`fredapi` + `fear-greed` + FINRA)**:
-   - FRED series: `THREEFYTP10` (10Y Term Premium), `BAMLH0A0HYM2` (High Yield Spread), `UMCSENT` & Michigan Current/Expected components (or `CSCICP03USM665S`), `PPIACO` / `WPSFD4` (PPI YoY) vs `CPIAUCSL` (CPI YoY).
-   - CNN Fear & Greed Index via `fear-greed` package (or CNN dataviz JSON endpoint `https://production.dataviz.cnn.io/index/fearandgreed/graphdata` with browser headers, cached 12h).
-   - FINRA Margin Debt: Download official FINRA margin statistics Excel (`https://www.finra.org/sites/default/files/2021-03/margin-statistics.xlsx` or dynamic link parse, with graceful fallback if unavailable) to compute YoY % change and 12-month moving Z-Score.
-   - Optional sidebar manual input for monthly `BofA Sell Side Indicator` (default 55.0%, warning >= 57.5%).
+5. **Zero-Scraping 3-Tier Macro & Market Tactical Engine (`fredapi` + `yfinance` ONLY)**:
+   - **No scraping, no unofficial JSON/CSV/Excel downloads, and no manual inputs**: Use strictly **6 official FRED series** (`BAMLH0A0HYM2`, `THREEFYTP10`, `NFCI`, `SAHMREALTIME`, `PPIFIS`, `CPIAUCSL`) and **4 standard `yfinance` indices** (`^MOVE`, `^VIX`, `^GSPC`, `^SKEW`).
+   - **Separate `risk_level` (`"GREEN"` | `"YELLOW"` | `"RED"` | `"ORANGE"`) and `is_bottom_signal` (`bool`)** on every indicator so bottom-turn signals never overwrite active risk warnings.
+   - **Fault Tolerance**: Apply `ffill().dropna()` on all time series and isolate each indicator with `try-except` (defaulting failed cards to `GREEN / 데이터 일시 지연`).
+   - **Tier-1 Macro Gate (6 Indicators)**:
+     - *Group A — Immediate Credit/Bond Risk (3)*:
+       1. **High Yield Spread** (`FRED: BAMLH0A0HYM2`, Daily, %): `<4.0` GREEN / `4.0~5.0` YELLOW / `>=5.0` RED. Bottom (`🔵`): 60D max `>=6.5` AND `curr <= max_60d - 0.5` AND `curr < MA20`.
+       2. **MOVE Index** (`yfinance: ^MOVE`, Daily): `<100` GREEN / `100~130` YELLOW (`120+` "경계 강화") / `>=130` RED. Bottom (`🔵`): 60D max `>=130` AND `curr < MA20`.
+       3. **10Y Term Premium** (`FRED: THREEFYTP10`, Daily, %): `<0.5` (with 21D change `<+0.30%p`) GREEN / `0.5~1.0` or 21D change `>=+0.30%p` YELLOW / `>=1.0` RED. Bottom (`🔵`): 60D max `>=1.0` AND `curr <= max_60d - 0.15` AND `curr < MA20`.
+     - *Group B — Medium-Term Macro Health (3, 100% FRED)*:
+       4. **Chicago Fed NFCI** (`FRED: NFCI`, Weekly): `<0.0` GREEN / `0.0~+0.50` YELLOW / `>=+0.50` RED. Bottom (`🔵`): 26W max `>=+0.50` AND `curr < MA4W`.
+       5. **Sahm Rule Recession Indicator** (`FRED: SAHMREALTIME`, Monthly, %p): `<0.30` GREEN / `0.30~0.50` YELLOW / `>=0.50` RED. Bottom (`🔵`): 12M max `>=0.50` AND `curr < prev_month`.
+       6. **Inflation Pressure Cross** (`FRED: PPIFIS` YoY % vs `FRED: CPIAUCSL` YoY %, Monthly via 3Y+ `pct_change(12)*100`): `CPI<3.0 & PPI<=CPI` GREEN / `CPI>=3.5 & PPI>prev_PPI` RED / else YELLOW. Bottom (`🔵`): 12M max `CPI>=3.0` AND `PPI<CPI` AND `curr_CPI < CPI_3m_ago`.
+     - *Composite `macro_status`*: `RED` if (Group A RED >= 1 OR Group B RED >= 2); `YELLOW` if not RED and (Group A YELLOW >= 1 OR Group B RED == 1 OR Group B YELLOW >= 2); else `GREEN`.
+     - *Composite `macro_bottom_turn`*: `(Group B bottoms >= 2) OR (Group B bottoms >= 1 AND Group A bottoms >= 2)`.
+   - **Tier-2 Market Tactical Timing (4 Indicators via `yfinance`)**:
+     7. **VIX** (`^VIX`, Daily): `<15` GREEN (자만 구간) / `15~20` GREEN (정상) / `>=20` BLUE split-buy candidate (`20+: 1단`, `25+: 2단`, `30+: 3단`, `40+: 4단`). `vix_peaked_out`: `<= -8%` from 5D high OR 2 consecutive daily declines (adds 1~2 week cooldown notice).
+     8. **S&P 500 52W Drawdown** (`^GSPC`, % vs 252D max close): `0~-5%` GREEN / `-5~-10%` YELLOW / `-10~-20%` BLUE / `<=-20%` RED/BLUE. Stages: `-10~-15%`(1단), `-15~-20%`(2단), `-20~-30%`(3단), `<=-30%`(4단).
+     9. **S&P 500 Wilder's RSI(14)** (`^GSPC` daily close): `<=30` BLUE (`<=25` 투매 극점) / `30~70` GREEN / `70~75` YELLOW / `>=75` ORANGE (추격매수 금지).
+     10. **SKEW** (`^SKEW`, VIX composite only): `VIX<15 & SKEW>=150` ORANGE / `VIX<15 & 140<=SKEW<150` YELLOW / all else GREEN.
+   - **Strict Priority Tree (`tactical_action`)**:
+     1. `BOTTOM_SCOUT` (`🟣`, `position_scale=0.35`): `macro_status=="RED"` & `macro_bottom_turn` & (`(VIX>=35 & vix_peaked_out)` OR `SP500<=-20%`).
+     2. `LOCK_DEFENSE` (`🔴`, `position_scale=0.0`): all other `macro_status=="RED"`.
+     3. `BUY_STEP_1~4` (`🔵`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): (`GREEN` & (`VIX>=20` or `SP500<=-10%`)) OR (`YELLOW` & (`VIX>=25` or `SP500<=-10%`)). Stage = `max(vix_stage, dd_stage)`.
+     4. `OVERHEATED_CAUTION` (`🟠`, `position_scale=0.0`): `macro_status!="RED"` & (`RSI14>=75` or `(VIX<15 & SKEW>=150)`).
+     5. `NORMAL_HOLD` (`🟢`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): all remaining states (with sub-tags for `YELLOW` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
 6. **Gemini API Resilience (`google-genai` SDK)**:
-   - Use `from google import genai` (`google-genai` package, NOT deprecated `google-generativeai`).
-   - Support both `.env` (`os.getenv`) and Streamlit Cloud `st.secrets`.
-   - Implement **dynamic model selection & retry fallback**: prefer flash models (`gemini-2.5-flash` / latest available flash model from `client.models.list()`), catch `404`, `429`, and `503` errors with exponential backoff and automatic fallback to the next available text-generation Gemini model.
-   - Only trigger Gemini AI analysis **on-demand** (for Top 5 cards when button clicked, or for a selected ticker in the Deep-Dive tab) and cache responses in SQLite for 24 hours.
+   - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
+   - Dynamic Flash model discovery (`client.models.list()`), exponential backoff, automatic fallback on `404`/`429`/`503`, on-demand execution, and 24-hour SQLite caching.
 7. **2-Tier SQLite Caching (`db_cache.py`)**:
    - Store serialized DataFrames/JSON in local `screener_cache.db`.
-   - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators = **12 hours** (with a `[🔄 데이터 강제 새로고침]` button in Streamlit sidebar).
+   - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators = **12 hours** (with `[🔄 실시간 데이터 강제 새로고침]` button in Streamlit sidebar).
 
 ## 4. Two-Track 100-Point Scoring System (`scorer.py`)
 - **Track Classification**:
@@ -73,16 +92,15 @@ us-value-screener/
   - `👀 저평가 우량 Top 5 (타점 대기)`: Top 5 non-warning stocks ranked by **(Quality + Valuation score)** when not yet in `🟢`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
   - `⚪ 보유/관망`: All remaining stocks.
 
-## 5. Streamlit UI Layout (`app.py`)
-- **Top Banner (Macro Traffic Light)**: Cards for MOVE, VIX, 10Y Term Premium, HY Spread, SKEW, Margin Debt YoY/Z-Score, Fear & Greed, S&P 500 Drawdown from 52W High, plus dynamic **Action Banner** (Cash:Stock 5:5 alert if VIX>=20 & HY>=3.5%, and VIX 20/25/30/40 split-buy stage indicator).
-- **Tab 1 — 핵심 추천 종목 (Actionable Picks & Watchlist Top 5)**:
-  - Section A: `🟢 강력 분할매수 (타점 도달)` cards (if 0 stocks today, clearly state market is above technical oversold threshold and highlight Section B).
-  - Section B: `👀 상시 저평가 우량주 Top 5 (예비 관심종목)` cards showing Total Score, Quality/Valuation/Timing breakdown, 5Y PER & EV/EBITDA discount %, and exact mechanical buy-trigger price (`SMA 200` & `BB(40,2) 하단`). Include `[🤖 AI 하락 원인 & 리스크 진단]` button.
-- **Tab 2 — 전체 유니버스 스코어보드 (~45개 종목 비교)**:
-  - Interactive filterable/sortable dataframe with color-coded columns, sector filter, custom weight sliders in sidebar, and CSV download.
-- **Tab 3 — 종목 딥다이브 3종 차트 & AI 리포트**:
-  - Select any ticker to view 3 Plotly interactive charts matching professional institutional layouts:
-    1. **실적 3단계 추세 차트**: Quarterly TTM Revenue, Gross Margin %, Operating Margin %, EBITDA, and FCF overlaid with Stock Price.
-    2. **5년/1년 평균 밸류에이션 밴드 차트**: 5Y Price vs PER & EV/EBITDA (or PBR for banks) with horizontal dashed lines for **5Y Median** and **1Y Median**.
-    3. **매수 타점 차트**: Daily Candlestick + **200-Day SMA (Blue)** + **Bollinger Bands (40, 2) Lower Band (Red)** & Upper/Mid Bands, highlighting historical touch points where `Price < SMA200` and `Low <= BB40_Lower`.
-  - Below charts: Recent news headlines + `[🤖 Gemini AI 정성 분석 실행]` generating: (1) 최근 주가 조정/할인 핵심 원인, (2) 일시적 노이즈 vs 본업 해자 훼손 판별, (3) 다음 실적 발표 체크포인트.
+## 5. Streamlit 3-Tier Top-Down UI Layout (`app.py`)
+- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, custom watchlist ticker input, and scoring category weight sliders (no manual macro inputs).
+- **Top Composite Action Banner**: Priority-tree verdict (`🔴` / `🟣` / `🔵` / `🟠` / `🟢`), 1-line tactical guidance, recommended deployment multiplier (`100%` / `50%` / `30~50%` / `0%`), and active warning & bottom-signal chips.
+- **Section 1 — 1단계 매크로 게이트 (6 Cards)**: `macro_status` badge + `🌟 매크로 바닥 전환` badge (when active) + Group A (3 columns: HY Spread, MOVE, 10Y Term Premium) & Group B (3 columns: NFCI, Sahm Rule, PPI vs CPI YoY) with release frequency `[일간]`/`[주간]`/`[월간]`, as-of date, current value, delta, risk light, and separate `🔵` bottom badge.
+- **Section 2 — 2단계 시장 전술·타이밍 (4 Cards)**: 4-column layout (`VIX`, `S&P 500 52W Drawdown`, `S&P 500 RSI(14)`, `SKEW`), visually displaying `🔒 매크로 경보로 매수 잠금 중` on VIX during `LOCK_DEFENSE`.
+- **Section 3 — 3단계 개별 종목 스크리너 (Tab 1~3 Auto-Linked to Macro Verdict)**:
+  - `LOCK_DEFENSE`: Pin `🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)` warning banner at the top of Tab 1.
+  - `BOTTOM_SCOUT` / `BUY_STEP_1~4`: Display recommended deployment scale (`100%` / `50%` / `30~50%`) directly on Tab 1 recommendation & Top 5 cards.
+  - `OVERHEATED_CAUTION`: Display `🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내` caution bar at the top of Tab 1 and Tab 2.
+  - **Tab 1**: User Custom Watchlist cards (if entered) + Section A (`🟢 강력 분할매수`) + Section B (`👀 상시 저평가 우량 Top 5`) + Section C (`⚪ 나머지 유니버스 점수순 리스트`).
+  - **Tab 2**: Filterable/sortable color-highlighted ~45-stock scoreboard + CSV download.
+  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 타점 차트) + recent news + `[🤖 Gemini AI 심층 진단 실행]`.

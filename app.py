@@ -13,12 +13,10 @@ import streamlit as st
 from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
 from config import (
     ACTION_SIGNAL_LABELS,
-    BOFA_SSI_DEFAULT,
-    BOFA_SSI_WARNING,
     DEFAULT_CATEGORY_WEIGHTS,
 )
 from db_cache import clear_all_cache, default_cache
-from macro_engine import STATUS_BOTTOM, STATUS_CAUTION, STATUS_DANGER, STATUS_SAFE, get_macro_dashboard
+from macro_engine import get_macro_dashboard
 from scorer import score_universe
 from stock_engine import build_universe_dataset
 from universe import build_universe, parse_custom_tickers
@@ -40,65 +38,137 @@ CUSTOM_CSS = """
         padding-bottom: 2.5rem;
     }
     .macro-card {
-        background: rgba(248, 250, 252, 0.85);
+        background: rgba(248, 250, 252, 0.9);
         border: 1px solid #e2e8f0;
         border-radius: 10px;
         padding: 11px 13px;
         margin-bottom: 10px;
-        min-height: 118px;
+        min-height: 126px;
     }
-    .macro-card-danger { border-left: 4px solid #dc2626; background: #fef2f2; }
-    .macro-card-caution { border-left: 4px solid #d97706; background: #fffbeb; }
-    .macro-card-safe { border-left: 4px solid #16a34a; background: #f0fdf4; }
-    .macro-card-bottom { border-left: 4px solid #2563eb; background: #eff6ff; }
+    .macro-card-red { border-left: 4px solid #dc2626; background: #fef2f2; }
+    .macro-card-yellow { border-left: 4px solid #d97706; background: #fffbeb; }
+    .macro-card-green { border-left: 4px solid #16a34a; background: #f0fdf4; }
+    .macro-card-blue { border-left: 4px solid #2563eb; background: #eff6ff; }
+    .macro-card-orange { border-left: 4px solid #ea580c; background: #fff7ed; }
+    .macro-card-redblue { border-left: 4px solid #dc2626; border-right: 4px solid #2563eb; background: linear-gradient(135deg, #fef2f2 0%, #eff6ff 100%); }
     .macro-title {
-        font-size: 0.82rem;
+        font-size: 0.81rem;
         font-weight: 600;
-        color: #475569;
+        color: #334155;
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 4px;
+        flex-wrap: wrap;
+    }
+    .freq-tag {
+        display: inline-block;
+        font-size: 0.70rem;
+        font-weight: 700;
+        color: #475569;
+        background: #e2e8f0;
+        border-radius: 4px;
+        padding: 1px 5px;
+        margin-right: 4px;
+    }
+    .bottom-pill {
+        display: inline-block;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: #1d4ed8;
+        background: #dbeafe;
+        border: 1px solid #93c5fd;
+        border-radius: 999px;
+        padding: 1px 7px;
+        margin-left: 4px;
+    }
+    .lock-pill {
+        display: inline-block;
+        font-size: 0.74rem;
+        font-weight: 700;
+        color: #991b1b;
+        background: #fee2e2;
+        border: 1px solid #fca5a5;
+        border-radius: 6px;
+        padding: 2px 7px;
+        margin-top: 4px;
     }
     .macro-val {
-        font-size: 1.18rem;
+        font-size: 1.16rem;
         font-weight: 700;
         color: #0f172a;
-        margin: 4px 0 2px 0;
+        margin: 5px 0 2px 0;
     }
     .macro-sub {
         font-size: 0.74rem;
         color: #64748b;
-        line-height: 1.3;
+        line-height: 1.35;
     }
     .action-banner {
         border-radius: 12px;
-        padding: 14px 18px;
-        margin-bottom: 14px;
+        padding: 15px 19px;
+        margin-bottom: 16px;
         border: 1px solid #cbd5e1;
     }
-    .banner-alert {
-        background: linear-gradient(135deg, #fef2f2 0%, #fff7ed 100%);
-        border-left: 5px solid #dc2626;
-    }
-    .banner-ok {
-        background: linear-gradient(135deg, #f0fdf4 0%, #eff6ff 100%);
-        border-left: 5px solid #16a34a;
-    }
-    .stage-pill {
+    .banner-red { background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%); border-left: 6px solid #dc2626; }
+    .banner-purple { background: linear-gradient(135deg, #faf5ff 0%, #eff6ff 100%); border-left: 6px solid #7c3aed; }
+    .banner-blue { background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%); border-left: 6px solid #2563eb; }
+    .banner-orange { background: linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%); border-left: 6px solid #ea580c; }
+    .banner-green { background: linear-gradient(135deg, #f0fdf4 0%, #f8fafc 100%); border-left: 6px solid #16a34a; }
+    .chip-warn {
         display: inline-block;
-        padding: 3px 10px;
+        padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         font-weight: 600;
-        margin-right: 6px;
-        margin-top: 4px;
-        background: #e2e8f0;
-        color: #475569;
+        margin: 3px 5px 0 0;
+        background: #fff1f2;
+        color: #9f1239;
+        border: 1px solid #fecdd3;
     }
-    .stage-pill-active {
-        background: #1d4ed8;
-        color: #ffffff;
-        box-shadow: 0 1px 4px rgba(29, 78, 216, 0.35);
+    .chip-btm {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        margin: 3px 5px 0 0;
+        background: #eff6ff;
+        color: #1e40af;
+        border: 1px solid #bfdbfe;
+    }
+    .chip-tag {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        margin: 3px 5px 0 0;
+        background: #f1f5f9;
+        color: #334155;
+        border: 1px solid #cbd5e1;
+    }
+    .tier-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 8px 0 8px 0;
+    }
+    .gate-badge-green { background: #dcfce7; color: #14532d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-yellow { background: #fef3c7; color: #78350f; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-red { background: #fee2e2; color: #7f1d1d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-turn { background: #ede9fe; color: #5b21b6; border: 1px solid #c4b5fd; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; margin-left: 6px; }
+    .scale-pill {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 6px;
+        font-size: 0.77rem;
+        font-weight: 700;
+        background: #dbeafe;
+        color: #1e3a8a;
+        margin-top: 5px;
     }
     .pick-card {
         border: 1px solid #cbd5e1;
@@ -703,25 +773,14 @@ with st.sidebar:
         f"**저평가 {w_valuation/w_total_raw*100:.0f}%** · **타점 {w_timing/w_total_raw*100:.0f}%**"
     )
 
-    st.divider()
-    st.markdown("### 🏦 월간 수동 매크로 지표")
-    bofa_ssi_val = st.number_input(
-        "BofA Sell Side Indicator (%)",
-        min_value=35.0,
-        max_value=75.0,
-        value=float(BOFA_SSI_DEFAULT),
-        step=0.1,
-        help=f"월가 셀사이드 평균 주식 권고 비중 (기본 {BOFA_SSI_DEFAULT}%, 과열 경고 >= {BOFA_SSI_WARNING}%)",
-    )
-
 
 # ---------------------------------------------------------------------------
 # Load Macro + Stock Universe Data
 # ---------------------------------------------------------------------------
 hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
 
-with st.spinner("매크로 위험 신호등 및 S&P 500 / Nasdaq-100 우량주 데이터를 분석 중입니다..."):
-    macro_dash = get_macro_dashboard(bofa_ssi=bofa_ssi_val, force_refresh=hard_refresh_now)
+with st.spinner("100% 공식 API 기반 매크로 게이트·시장 전술 및 우량주 데이터를 분석 중입니다..."):
+    macro_dash = get_macro_dashboard(force_refresh=hard_refresh_now)
     metrics_df, histories_map = load_core_screener_data(
         custom_tickers_str=custom_tickers_input,
         force_flag=st.session_state["_force_counter"],
@@ -773,80 +832,189 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Header & Top Macro Traffic-Light Banner
+# Header, Top Priority-Tree Action Banner, Section 1 (Macro Gate) & Section 2 (Tactical)
 # ---------------------------------------------------------------------------
 st.markdown("# 🇺🇸 US Mega-Cap Quality & Historical Value Screener")
-st.caption("S&P 500 Top 30 + Nasdaq-100 Top 30 | 5년 SEC XBRL & yfinance 밸류에이션 밴드 | 200일선 & 볼린저밴드(40,2) 기계적 분할매수 타점")
-
-macro_summary = macro_dash["summary"]
-cash_alert = macro_summary["cash_50_50_alert"]
-split_guide = macro_summary["split_buy_guide"]
-
-banner_cls = "banner-alert" if cash_alert["active"] else "banner-ok"
-stage_labels = [
-    (0, "대기 (VIX < 20)"),
-    (1, "1차 분할매수 (VIX 20+)"),
-    (2, "2차 분할매수 (VIX 25+)"),
-    (3, "3차 분할매수 (VIX 30+)"),
-    (4, "4차 패닉매수 (VIX 40+)"),
-]
-pills_html = "".join(
-    f'<span class="stage-pill {"stage-pill-active" if idx == split_guide["stage"] else ""}">{lbl}</span>'
-    for idx, lbl in stage_labels
+st.caption(
+    "3단계 탑다운 의사결정: ① 1단계 매크로 게이트(FRED 공식 6종+MOVE) → ② 2단계 시장 전술(VIX·낙폭·RSI14·SKEW) → "
+    "③ 3단계 S&P 500·Nasdaq-100 우량 저평가 스크리너"
 )
 
-st.markdown(
+macro_status = str(macro_dash["macro_status"])
+macro_bottom_turn = bool(macro_dash["macro_bottom_turn"])
+macro_details = macro_dash["macro_details"]
+tactical_action = str(macro_dash["tactical_action"])
+tactical_details = macro_dash["tactical_details"]
+position_scale = float(macro_dash["position_scale"])
+scale_label = str(tactical_details.get("position_scale_label", f"{int(position_scale * 100)}%"))
+active_warnings = macro_dash.get("active_warnings", [])
+active_bottom_signals = macro_dash.get("active_bottom_signals", [])
+sub_tags = tactical_details.get("sub_tags", [])
+is_buy_locked = tactical_action == "LOCK_DEFENSE"
+is_overheated = tactical_action == "OVERHEATED_CAUTION"
+is_active_buy_mode = tactical_action == "BOTTOM_SCOUT" or tactical_action.startswith("BUY_STEP_")
+
+banner_color_map = {
+    "RED": "banner-red",
+    "PURPLE": "banner-purple",
+    "BLUE": "banner-blue",
+    "ORANGE": "banner-orange",
+    "GREEN": "banner-green",
+}
+banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREEN")), "banner-green")
+
+sub_tags_html = "".join(f'<span class="chip-tag">🏷️ {t}</span>' for t in sub_tags)
+warn_chips_html = (
+    "".join(f'<span class="chip-warn">{w}</span>' for w in active_warnings)
+    if active_warnings
+    else '<span class="chip-tag">활성 위험/주의 경고 없음</span>'
+)
+btm_chips_html = (
+    "".join(f'<span class="chip-btm">{b}</span>' for b in active_bottom_signals)
+    if active_bottom_signals
+    else '<span class="chip-tag">활성 바닥/과매도 신호 없음</span>'
+)
+
+def _render_html(raw_html: str) -> None:
+    """Render compact HTML safely in Streamlit without blank-line / 4-space CommonMark code-block artifacts."""
+    compact = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
+    st.markdown(compact, unsafe_allow_html=True)
+
+
+_render_html(
     f"""
     <div class="action-banner {banner_cls}">
-        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:8px;">
-            <div style="font-size:1.05rem; font-weight:700; color:#0f172a;">
-                🧭 시장 국면: {macro_summary['overall_regime']}
+        <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+            <div style="font-size:1.12rem; font-weight:800; color:#0f172a;">
+                🧭 종합 행동 판정: {tactical_details['action_badge']}
+                <span style="font-size:0.82rem; font-weight:600; color:#475569; margin-left:6px;">({tactical_action})</span>
             </div>
-            <div style="font-size:0.95rem; font-weight:700; color:{'#b91c1c' if cash_alert['active'] else '#15803d'};">
-                {cash_alert['title']}
+            <div style="font-size:0.95rem; font-weight:800; color:#1e293b; background:rgba(255,255,255,0.75); padding:4px 12px; border-radius:8px; border:1px solid #cbd5e1;">
+                🎯 권장 투입 비중 배수: <span style="color:#1d4ed8;">{scale_label}</span>
             </div>
         </div>
-        <div style="font-size:0.86rem; color:#334155; margin-top:6px;">
-            {cash_alert['message']}
+        <div style="font-size:0.89rem; color:#1e293b; margin-top:8px; font-weight:500; line-height:1.45;">
+            📌 <b>행동 지침:</b> {tactical_details['one_line_guide']}
         </div>
-        <div style="margin-top:9px;">{pills_html}</div>
-        <div style="font-size:0.86rem; color:#1e293b; margin-top:7px; font-weight:500;">
-            📌 <b>행동 지침:</b> {split_guide['guide_text']}
+        {f'<div style="margin-top:7px;">{sub_tags_html}</div>' if sub_tags_html else ''}
+        <div style="margin-top:8px; font-size:0.78rem; color:#475569;">
+            <b>활성 경고:</b> {warn_chips_html}
+        </div>
+        <div style="margin-top:4px; font-size:0.78rem; color:#475569;">
+            <b>바닥·매수 신호:</b> {btm_chips_html}
         </div>
     </div>
-    """,
-    unsafe_allow_html=True,
+    """
 )
 
-# Render Macro Indicator Traffic-Light Grid (4 columns)
-indicators = macro_dash["indicators"]
-status_css_map = {
-    STATUS_DANGER: "macro-card-danger",
-    STATUS_CAUTION: "macro-card-caution",
-    STATUS_SAFE: "macro-card-safe",
-    STATUS_BOTTOM: "macro-card-bottom",
+tone_css_map = {
+    "RED": "macro-card-red",
+    "YELLOW": "macro-card-yellow",
+    "GREEN": "macro-card-green",
+    "BLUE": "macro-card-blue",
+    "ORANGE": "macro-card-orange",
+    "RED_BLUE": "macro-card-redblue",
 }
 
-macro_cols = st.columns(4)
-for idx, card in enumerate(indicators):
-    col = macro_cols[idx % 4]
-    cls = status_css_map.get(card["status"], "")
-    with col:
-        st.markdown(
-            f"""
-            <div class="macro-card {cls}">
-                <div class="macro-title">
-                    <span>{card['name']}</span>
-                    <span>{card['status']}</span>
-                </div>
-                <div class="macro-val">{card['display_value']}</div>
-                <div class="macro-sub"><b>{card['trend']}</b> · 기준 {card['as_of']}</div>
-                <div class="macro-sub" style="margin-top:3px;">{card['interpretation']}</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
 
+def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) -> None:
+    tone = str(card.get("display_tone", card.get("risk_level", "GREEN")))
+    cls = tone_css_map.get(tone, "macro-card-green")
+    btm_html = '<span class="bottom-pill">🔵 바닥신호</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
+    lock_html = (
+        '<div class="lock-pill">🔒 매크로 경보로 매수 잠금 중</div>'
+        if lock_override
+        else ""
+    )
+    cooldown_html = (
+        f'<div class="macro-sub" style="color:#b45309; font-weight:600; margin-top:2px;">⏱️ {card["cooldown_note"]}</div>'
+        if card.get("cooldown_note")
+        else ""
+    )
+    btm_note_html = (
+        f'<div class="macro-sub" style="color:#1d4ed8; font-weight:600; margin-top:2px;">🔵 {card["bottom_note"]}</div>'
+        if card.get("is_bottom_signal") and card.get("bottom_note") and card.get("group") in ("A", "B")
+        else ""
+    )
+    _render_html(
+        f"""
+        <div class="macro-card {cls}">
+            <div class="macro-title">
+                <span><span class="freq-tag">{card['frequency']}</span>{card['name']}</span>
+                <span>{card['status_label']}{btm_html}</span>
+            </div>
+            <div class="macro-val">{card['display_value']}</div>
+            <div class="macro-sub"><b>{card['delta_text']}</b> · 기준 {card['as_of']} · {card['source']}</div>
+            <div class="macro-sub" style="margin-top:3px;">{card['interpretation']}</div>
+            {btm_note_html}
+            {cooldown_html}
+            {lock_html}
+        </div>
+        """
+    )
+
+
+# --- Section 1: Tier-1 Macro Gate (6 Cards: Group A 3 cols + Group B 3 cols) ---
+gate_badge_cls = {
+    "GREEN": "gate-badge-green",
+    "YELLOW": "gate-badge-yellow",
+    "RED": "gate-badge-red",
+}.get(macro_status, "gate-badge-green")
+gate_status_kr = {"GREEN": "🟢 GREEN (구조적 안정)", "YELLOW": "🟡 YELLOW (매크로 주의 · 50% 감속)", "RED": "🔴 RED (위험 · 매수 잠금)"}.get(
+    macro_status, macro_status
+)
+turn_badge_html = '<span class="gate-badge-turn">🌟 매크로 바닥 전환 점등</span>' if macro_bottom_turn else ""
+
+_render_html(
+    f"""
+    <div class="tier-header">
+        <div style="font-size:1.05rem; font-weight:800; color:#0f172a;">
+            🛡️ Section 1. 1단계 매크로 게이트 (구조적 환경 6종 — 100% 공식 API)
+        </div>
+        <div>
+            <span class="{gate_badge_cls}">게이트 판정: {gate_status_kr}</span>
+            {turn_badge_html}
+        </div>
+    </div>
+    """
+)
+
+st.caption("**그룹 A — 즉시 위험 (채권·신용 스트레스 3종)**")
+ga_cols = st.columns(3)
+for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
+    if key in macro_details:
+        with ga_cols[idx]:
+            _render_indicator_card(macro_details[key])
+
+st.caption("**그룹 B — 중기 체력 (금융여건 · 실물고용 침체 · 물가 압력 교차 3종 — FRED 공식)**")
+gb_cols = st.columns(3)
+for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
+    if key in macro_details:
+        with gb_cols[idx]:
+            _render_indicator_card(macro_details[key])
+
+# --- Section 2: Tier-2 Market Tactical Timing (4 Cards in 4 Columns) ---
+_render_html(
+    """
+    <div class="tier-header" style="margin-top:6px;">
+        <div style="font-size:1.05rem; font-weight:800; color:#0f172a;">
+            🎯 Section 2. 2단계 시장 전술 · 타이밍 지표 (4종 — yfinance 일괄 산출)
+        </div>
+    </div>
+    """
+)
+t_cards = tactical_details["cards"]
+t_cols = st.columns(4)
+for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
+    if key in t_cards:
+        with t_cols[idx]:
+            _render_indicator_card(
+                t_cards[key],
+                lock_override=(key == "vix" and is_buy_locked),
+            )
+
+st.divider()
+st.markdown("### 💎 Section 3. 3단계 개별 종목 밸류·퀄리티 스크리너 (매크로 판정 자동 연동)")
 
 # ---------------------------------------------------------------------------
 # Main 3-Tab Interface
@@ -884,7 +1052,16 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
 
     rank_badge = f"전체 {int(row['Rank'])}위 · {row.get('Action_Signal', '')}" if "Rank" in row else str(row.get("Action_Signal", ""))
 
-    st.markdown(
+    if is_buy_locked:
+        macro_alloc_html = '<div class="lock-pill">🔒 매크로 RED 경보 — 신규 매수 잠금 (권장 투입 비중 0%)</div>'
+    elif is_active_buy_mode:
+        macro_alloc_html = f'<div class="scale-pill">📌 매크로 전술 연동 권장 투입 배수: {scale_label} ({tactical_action})</div>'
+    elif is_overheated:
+        macro_alloc_html = '<div class="lock-pill" style="background:#ffedd5;color:#9a3412;border-color:#fdba74;">🟠 단기 과열 경계 — 추격매수 금지 (기계적 타점 도달 시에만 관찰)</div>'
+    else:
+        macro_alloc_html = f'<div class="scale-pill" style="background:#f1f5f9;color:#334155;">📌 평시 개별 타점 선별 권장 배수: {scale_label}</div>'
+
+    _render_html(
         f"""
         <div class="pick-card {card_cls}">
             <div style="display:flex; justify-content:space-between; align-items:flex-start;">
@@ -894,6 +1071,7 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                     <div style="font-size:0.78rem; color:#64748b; margin-top:2px;">
                         {row.get('Sector', '')} · {track} Track · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
                     </div>
+                    {macro_alloc_html}
                 </div>
                 <div style="text-align:right;">
                     <div style="font-size:1.25rem; font-weight:800; color:#1d4ed8;">{row['Total_Score']:.1f}점</div>
@@ -915,8 +1093,7 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                 &nbsp;(엄격 동시충족 타점: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
             </div>
         </div>
-        """,
-        unsafe_allow_html=True,
+        """
     )
 
     btn_col, status_col = st.columns([1, 2])
@@ -943,6 +1120,15 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
 # TAB 1: Actionable Strong Buys (🟢) & Top 5 Undervalued Watchlist (👀)
 # ===========================================================================
 with tab1:
+    if is_buy_locked:
+        st.error("🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)")
+    elif is_overheated:
+        st.warning("🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내")
+    elif is_active_buy_mode:
+        st.info(
+            f"🔵 **{tactical_details['action_badge']}** 작동 중 — 아래 추천 및 관심 Top 5 종목 진입 시 권장 투입 비중 배수 **`{scale_label}`**를 적용하세요."
+        )
+
     if user_watchlist:
         user_cards_df = scored_df[
             scored_df["Ticker"].isin(user_watchlist_set) & scored_df["Close"].notna()
@@ -1092,6 +1278,11 @@ with tab1:
 # TAB 2: Full ~45-Stock Universe Scoreboard
 # ===========================================================================
 with tab2:
+    if is_overheated:
+        st.warning("🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내")
+    elif is_buy_locked:
+        st.error("🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)")
+
     st.markdown("### 📋 전체 유니버스 멀티팩터 스코어보드")
 
     f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.4, 2.2, 1.2])

@@ -257,26 +257,24 @@ ACTION_SIGNAL_LABELS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
-# Macro Risk Dashboard Constants (SPEC.md Section 3.5 & Section 5)
+# 3-Tier Official Macro & Market Tactical Constants (SPEC.md Section 3.5)
 # ---------------------------------------------------------------------------
-MACRO_YF_TICKERS: list[str] = ["^GSPC", "^VIX", "^MOVE", "^SKEW"]
+# Tier-2 + Group A yfinance standard indices (no scraping, no unofficial endpoints)
+MACRO_YF_TICKERS: list[str] = ["^MOVE", "^VIX", "^GSPC", "^SKEW"]
 
+# Tier-1 100% Official FRED API Series (6 series total across Group A & Group B)
 FRED_SERIES_IDS: dict[str, str] = {
-    "term_premium_10y": "THREEFYTP10",
-    "hy_spread": "BAMLH0A0HYM2",
-    "umich_sentiment": "UMCSENT",
-    "oecd_consumer_conf": "CSCICP03USM665S",
-    "ppi_all": "PPIACO",
-    "ppi_final_demand": "PPIFIS",
-    "cpi_all": "CPIAUCSL",
+    "hy_spread": "BAMLH0A0HYM2",        # Group A-1: ICE BofA US High Yield OAS (Daily, %)
+    "term_premium_10y": "THREEFYTP10",  # Group A-3: ACM 10-Year Treasury Term Premium (Daily, %)
+    "nfci": "NFCI",                     # Group B-4: Chicago Fed National Financial Conditions Index (Weekly)
+    "sahm_rule": "SAHMREALTIME",        # Group B-5: Real-time Sahm Rule Recession Indicator (Monthly, %p)
+    "ppi_final_demand": "PPIFIS",       # Group B-6a: Producer Price Index: Final Demand (Monthly Index)
+    "cpi_all": "CPIAUCSL",              # Group B-6b: Consumer Price Index: All Urban Consumers (Monthly Index)
 }
 
-BOFA_SSI_DEFAULT: float = 55.0
-BOFA_SSI_WARNING: float = 57.5
-
-CASH_ALERT_VIX_THRESHOLD: float = 20.0
-CASH_ALERT_HY_SPREAD_THRESHOLD: float = 3.5
 VIX_SPLIT_BUY_STAGES: list[int] = [20, 25, 30, 40]
+SP500_DRAWDOWN_BUY_STAGES: list[float] = [-10.0, -15.0, -20.0, -30.0]
+RSI_PERIOD: int = 14
 
 # ---------------------------------------------------------------------------
 # Finviz Rate-Limit / Outage Fallback Universe (Top 30 S&P 500 + Top 30 Nasdaq-100)
