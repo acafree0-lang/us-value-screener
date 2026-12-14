@@ -17,7 +17,7 @@ import macro_engine as _macro_mod
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
 if not hasattr(_config_mod, "RSI_PERIOD"):
     _config_mod = importlib.reload(_config_mod)
-if not hasattr(_macro_mod, "evaluate_priority_tree"):
+if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v3":
     _macro_mod = importlib.reload(_macro_mod)
 
 from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
@@ -123,6 +123,7 @@ CUSTOM_CSS = """
     .banner-purple { background: linear-gradient(135deg, #faf5ff 0%, #eff6ff 100%); border-left: 6px solid #7c3aed; }
     .banner-blue { background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%); border-left: 6px solid #2563eb; }
     .banner-orange { background: linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%); border-left: 6px solid #ea580c; }
+    .banner-yellow { background: linear-gradient(135deg, #fffbeb 0%, #fefce8 100%); border-left: 6px solid #d97706; }
     .banner-green { background: linear-gradient(135deg, #f0fdf4 0%, #f8fafc 100%); border-left: 6px solid #16a34a; }
     .chip-warn {
         display: inline-block;
@@ -696,20 +697,20 @@ def build_technical_entry_chart(
                     x=touches.index,
                     y=y_pos.round(2),
                     mode="markers",
-                    name=f"과거 기계적 타점 도달 ({len(touches)}일)",
+                    name=f"과거 목표 매수가 도달 ({len(touches)}일)",
                     marker=dict(
                         symbol="triangle-up",
                         size=10,
                         color="#f59e0b",
                         line=dict(color="#78350f", width=1.0),
                     ),
-                    hovertemplate="<b>기계적 타점 도달</b><br>날짜: %{x|%Y-%m-%d}<br>타점 하단 마커: $%{y:.2f}<extra></extra>",
+                    hovertemplate="<b>목표 매수가 도달</b><br>날짜: %{x|%Y-%m-%d}<br>하단 마커: $%{y:.2f}<extra></extra>",
                 )
             )
 
     fig.update_layout(
         title=dict(
-            text=f"{ticker} 기술적 매수 타점 차트 — 일봉 캔들 + 200일선(파란선) + 볼린저밴드(40,2) 하단(빨간선)",
+            text=f"{ticker} 목표 매수가 차트 — 일봉 캔들 + 200일선(파란선) + 볼린저밴드(40,2) 하단(빨간선)",
             y=0.97,
         ),
         height=620,
@@ -775,11 +776,11 @@ with st.sidebar:
     st.markdown("### ⚖️ 채점 가중치 미세조정")
     w_quality = st.slider("우량도 & 실적 추세", min_value=0, max_value=80, value=DEFAULT_CATEGORY_WEIGHTS["quality"], step=5)
     w_valuation = st.slider("역사적 저평가", min_value=0, max_value=80, value=DEFAULT_CATEGORY_WEIGHTS["valuation"], step=5)
-    w_timing = st.slider("차트 타점 근접도", min_value=0, max_value=60, value=DEFAULT_CATEGORY_WEIGHTS["timing"], step=5)
+    w_timing = st.slider("목표 매수가 근접도", min_value=0, max_value=60, value=DEFAULT_CATEGORY_WEIGHTS["timing"], step=5)
     w_total_raw = max(1, w_quality + w_valuation + w_timing)
     st.caption(
         f"실효 반영 비율 (100점 환산): **우량도 {w_quality/w_total_raw*100:.0f}%** · "
-        f"**저평가 {w_valuation/w_total_raw*100:.0f}%** · **타점 {w_timing/w_total_raw*100:.0f}%**"
+        f"**저평가 {w_valuation/w_total_raw*100:.0f}%** · **매수가 근접 {w_timing/w_total_raw*100:.0f}%**"
     )
 
 
@@ -788,7 +789,7 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
 
-with st.spinner("100% 공식 API 기반 매크로 게이트·시장 전술 및 우량주 데이터를 분석 중입니다..."):
+with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터를 분석 중입니다..."):
     macro_dash = _macro_mod.get_macro_dashboard(force_refresh=hard_refresh_now)
     if not isinstance(macro_dash, dict) or "macro_status" not in macro_dash:
         _config_mod = importlib.reload(_config_mod)
@@ -845,12 +846,12 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Header, Top Priority-Tree Action Banner, Section 1 (Macro Gate) & Section 2 (Tactical)
+# Header, Top Strategy Banner, Stage 1 (Macro) & Stage 2 (Market Timing)
 # ---------------------------------------------------------------------------
-st.markdown("# 🇺🇸 US Mega-Cap Quality & Historical Value Screener")
+st.markdown("# 🇺🇸 미국 우량 · 저평가 주식 스크리너")
 st.caption(
-    "3단계 탑다운 의사결정: ① 1단계 매크로 게이트(FRED 공식 6종+MOVE) → ② 2단계 시장 전술(VIX·낙폭·RSI14·SKEW) → "
-    "③ 3단계 S&P 500·Nasdaq-100 우량 저평가 스크리너"
+    "3단계 투자 점검: 1단계: 거시경제 점검 (Macro) → 2단계: 시장 타이밍 (Market Timing) → "
+    "3단계: S&P 500 · Nasdaq-100 우량 저평가 종목 선별"
 )
 
 macro_status = str(macro_dash.get("macro_status", "GREEN"))
@@ -859,7 +860,8 @@ macro_details = macro_dash.get("macro_details", {})
 tactical_action = str(macro_dash.get("tactical_action", "NORMAL_HOLD"))
 tactical_details = macro_dash.get("tactical_details", {})
 position_scale = float(macro_dash.get("position_scale", 1.0))
-scale_label = str(tactical_details.get("position_scale_label", f"{int(position_scale * 100)}%"))
+default_scale_map = {1.0: "평소 예산의 100%", 0.5: "평소 예산의 50%", 0.35: "평소 예산의 30~50%", 0.0: "신규 매수 보류 (0%)"}
+scale_label = str(tactical_details.get("position_scale_label", default_scale_map.get(position_scale, "평소 예산의 100%")))
 active_warnings = macro_dash.get("active_warnings", [])
 active_bottom_signals = macro_dash.get("active_bottom_signals", [])
 sub_tags = tactical_details.get("sub_tags", [])
@@ -872,6 +874,7 @@ banner_color_map = {
     "PURPLE": "banner-purple",
     "BLUE": "banner-blue",
     "ORANGE": "banner-orange",
+    "YELLOW": "banner-yellow",
     "GREEN": "banner-green",
 }
 banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREEN")), "banner-green")
@@ -880,12 +883,12 @@ sub_tags_html = "".join(f'<span class="chip-tag">🏷️ {t}</span>' for t in su
 warn_chips_html = (
     "".join(f'<span class="chip-warn">{w}</span>' for w in active_warnings)
     if active_warnings
-    else '<span class="chip-tag">활성 위험/주의 경고 없음</span>'
+    else '<span class="chip-tag">현재 주의·경고 지표 없음</span>'
 )
 btm_chips_html = (
     "".join(f'<span class="chip-btm">{b}</span>' for b in active_bottom_signals)
     if active_bottom_signals
-    else '<span class="chip-tag">활성 바닥/과매도 신호 없음</span>'
+    else '<span class="chip-tag">현재 바닥·분할매수 신호 없음</span>'
 )
 
 def _render_html(raw_html: str) -> None:
@@ -898,23 +901,22 @@ _render_html(
     f"""
     <div class="action-banner {banner_cls}">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
-            <div style="font-size:1.12rem; font-weight:800; color:#0f172a;">
-                🧭 종합 행동 판정: {tactical_details.get('action_badge', '🟢 정상 구간')}
-                <span style="font-size:0.82rem; font-weight:600; color:#475569; margin-left:6px;">({tactical_action})</span>
+            <div style="font-size:1.14rem; font-weight:800; color:#0f172a;">
+                🧭 오늘의 투자 전략: {tactical_details.get('action_badge', '🟢 정상 구간 — 기존 보유 및 적립 유지')}
             </div>
-            <div style="font-size:0.95rem; font-weight:800; color:#1e293b; background:rgba(255,255,255,0.75); padding:4px 12px; border-radius:8px; border:1px solid #cbd5e1;">
-                🎯 권장 투입 비중 배수: <span style="color:#1d4ed8;">{scale_label}</span>
+            <div style="font-size:0.95rem; font-weight:800; color:#1e293b; background:rgba(255,255,255,0.82); padding:4px 12px; border-radius:8px; border:1px solid #cbd5e1;">
+                💰 권장 매수 금액: <span style="color:#1d4ed8;">{scale_label}</span>
             </div>
         </div>
-        <div style="font-size:0.89rem; color:#1e293b; margin-top:8px; font-weight:500; line-height:1.45;">
-            📌 <b>행동 지침:</b> {tactical_details.get('one_line_guide', '')}
+        <div style="font-size:0.90rem; color:#1e293b; margin-top:8px; font-weight:500; line-height:1.48;">
+            📌 <b>전략 안내:</b> {tactical_details.get('one_line_guide', '')}
         </div>
         {f'<div style="margin-top:7px;">{sub_tags_html}</div>' if sub_tags_html else ''}
         <div style="margin-top:8px; font-size:0.78rem; color:#475569;">
-            <b>활성 경고:</b> {warn_chips_html}
+            <b>주의·경고 지표:</b> {warn_chips_html}
         </div>
         <div style="margin-top:4px; font-size:0.78rem; color:#475569;">
-            <b>바닥·매수 신호:</b> {btm_chips_html}
+            <b>바닥·분할매수 신호:</b> {btm_chips_html}
         </div>
     </div>
     """
@@ -933,9 +935,9 @@ tone_css_map = {
 def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) -> None:
     tone = str(card.get("display_tone", card.get("risk_level", "GREEN")))
     cls = tone_css_map.get(tone, "macro-card-green")
-    btm_html = '<span class="bottom-pill">🔵 바닥신호</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
+    btm_html = '<span class="bottom-pill">🔵 바닥 반전</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
     lock_html = (
-        '<div class="lock-pill">🔒 매크로 경보로 매수 잠금 중</div>'
+        '<div class="lock-pill">🔒 거시경제 위험으로 신규 매수 중단 중</div>'
         if lock_override
         else ""
     )
@@ -957,7 +959,7 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
                 <span>{card['status_label']}{btm_html}</span>
             </div>
             <div class="macro-val">{card['display_value']}</div>
-            <div class="macro-sub"><b>{card['delta_text']}</b> · 기준 {card['as_of']} · {card['source']}</div>
+            <div class="macro-sub"><b>{card['delta_text']}</b> · 기준일 {card['as_of']} · {card['source']}</div>
             <div class="macro-sub" style="margin-top:3px;">{card['interpretation']}</div>
             {btm_note_html}
             {cooldown_html}
@@ -967,51 +969,53 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
     )
 
 
-# --- Section 1: Tier-1 Macro Gate (6 Cards: Group A 3 cols + Group B 3 cols) ---
+# --- Section 1: 1단계: 거시경제 점검 (Macro) ---
 gate_badge_cls = {
     "GREEN": "gate-badge-green",
     "YELLOW": "gate-badge-yellow",
     "RED": "gate-badge-red",
 }.get(macro_status, "gate-badge-green")
-gate_status_kr = {"GREEN": "🟢 GREEN (구조적 안정)", "YELLOW": "🟡 YELLOW (매크로 주의 · 50% 감속)", "RED": "🔴 RED (위험 · 매수 잠금)"}.get(
-    macro_status, macro_status
-)
-turn_badge_html = '<span class="gate-badge-turn">🌟 매크로 바닥 전환 점등</span>' if macro_bottom_turn else ""
+gate_status_kr = {
+    "GREEN": "🟢 경제 여건 양호",
+    "YELLOW": "🟡 경제 지표 주의 — 매수 금액 50% 축소",
+    "RED": "🔴 거시경제 위험 — 신규 매수 중단",
+}.get(macro_status, "🟢 경제 여건 양호")
+turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 바닥 반전 신호</span>' if macro_bottom_turn else ""
 
 _render_html(
     f"""
     <div class="tier-header">
-        <div style="font-size:1.05rem; font-weight:800; color:#0f172a;">
-            🛡️ Section 1. 1단계 매크로 게이트 (구조적 환경 6종 — 100% 공식 API)
+        <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
+            🛡️ 1단계: 거시경제 점검 (Macro)
         </div>
         <div>
-            <span class="{gate_badge_cls}">게이트 판정: {gate_status_kr}</span>
+            <span class="{gate_badge_cls}">{gate_status_kr}</span>
             {turn_badge_html}
         </div>
     </div>
     """
 )
 
-st.caption("**그룹 A — 즉시 위험 (채권·신용 스트레스 3종)**")
+st.caption("**그룹 A — 채권 · 회사채 위험 (즉시 점검 3종)**")
 ga_cols = st.columns(3)
 for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
     if key in macro_details:
         with ga_cols[idx]:
             _render_indicator_card(macro_details[key])
 
-st.caption("**그룹 B — 중기 체력 (금융여건 · 실물고용 침체 · 물가 압력 교차 3종 — FRED 공식)**")
+st.caption("**그룹 B — 자금 여건 · 실업률 · 물가 추세 (중기 체력 3종)**")
 gb_cols = st.columns(3)
 for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
     if key in macro_details:
         with gb_cols[idx]:
             _render_indicator_card(macro_details[key])
 
-# --- Section 2: Tier-2 Market Tactical Timing (4 Cards in 4 Columns) ---
+# --- Section 2: 2단계: 시장 타이밍 (Market Timing) ---
 _render_html(
     """
     <div class="tier-header" style="margin-top:6px;">
-        <div style="font-size:1.05rem; font-weight:800; color:#0f172a;">
-            🎯 Section 2. 2단계 시장 전술 · 타이밍 지표 (4종 — yfinance 일괄 산출)
+        <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
+            🎯 2단계: 시장 타이밍 (Market Timing)
         </div>
     </div>
     """
@@ -1027,7 +1031,7 @@ for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
             )
 
 st.divider()
-st.markdown("### 💎 Section 3. 3단계 개별 종목 밸류·퀄리티 스크리너 (매크로 판정 자동 연동)")
+st.markdown("### 💎 3단계: 우량 저평가 종목 선별")
 
 # ---------------------------------------------------------------------------
 # Main 3-Tab Interface
@@ -1064,15 +1068,16 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
         )
 
     rank_badge = f"전체 {int(row['Rank'])}위 · {row.get('Action_Signal', '')}" if "Rank" in row else str(row.get("Action_Signal", ""))
+    track_kr = "금융주 평가" if track == "Financial" else "일반기업 평가"
 
     if is_buy_locked:
-        macro_alloc_html = '<div class="lock-pill">🔒 매크로 RED 경보 — 신규 매수 잠금 (권장 투입 비중 0%)</div>'
+        macro_alloc_html = '<div class="lock-pill">🔒 신규 매수 중단 구간 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
     elif is_active_buy_mode:
-        macro_alloc_html = f'<div class="scale-pill">📌 매크로 전술 연동 권장 투입 배수: {scale_label} ({tactical_action})</div>'
+        macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {scale_label}</div>'
     elif is_overheated:
-        macro_alloc_html = '<div class="lock-pill" style="background:#ffedd5;color:#9a3412;border-color:#fdba74;">🟠 단기 과열 경계 — 추격매수 금지 (기계적 타점 도달 시에만 관찰)</div>'
+        macro_alloc_html = '<div class="lock-pill" style="background:#ffedd5;color:#9a3412;border-color:#fdba74;">🟠 단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</div>'
     else:
-        macro_alloc_html = f'<div class="scale-pill" style="background:#f1f5f9;color:#334155;">📌 평시 개별 타점 선별 권장 배수: {scale_label}</div>'
+        macro_alloc_html = f'<div class="scale-pill" style="background:#f1f5f9;color:#334155;">💰 목표 매수가 도달 시 권장 매수 금액: {scale_label}</div>'
 
     _render_html(
         f"""
@@ -1082,28 +1087,28 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                     <span style="font-size:1.22rem; font-weight:800; color:#0f172a;">{sym}</span>
                     <span style="font-size:0.92rem; color:#475569; margin-left:6px;">{row.get('Company', '')}</span>
                     <div style="font-size:0.78rem; color:#64748b; margin-top:2px;">
-                        {row.get('Sector', '')} · {track} Track · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
+                        {row.get('Sector', '')} · {track_kr} · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
                     </div>
                     {macro_alloc_html}
                 </div>
                 <div style="text-align:right;">
                     <div style="font-size:1.25rem; font-weight:800; color:#1d4ed8;">{row['Total_Score']:.1f}점</div>
                     <div style="font-size:0.75rem; color:#475569;">
-                        우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 타점 {row['Timing_Score']:.1f}/20
+                        우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 매수가 근접 {row['Timing_Score']:.1f}/20
                     </div>
                 </div>
             </div>
             <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-top:10px; font-size:0.84rem; color:#1e293b;">
-                <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(row.get('Perf_YTD_Pct'))})</div>
-                <div>📉 <b>차트 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | %B {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
-                <div>📊 <b>5Y PER 비교:</b> {_fmt_num(row.get('Current_PER'), suffix='x')} (5Y 중앙 {_fmt_num(row.get('PER_5Y_Median'), suffix='x')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
-                <div>🏢 <b>보조 멀티플:</b> {sec_val_text}</div>
+                <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (올해 수익률 {_fmt_signed_pct(row.get('Perf_YTD_Pct'))})</div>
+                <div>📉 <b>현재 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | 밴드 위치(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
+                <div>📊 <b>5년 평균 PER 비교:</b> 현재 {_fmt_num(row.get('Current_PER'), suffix='배')} (5년 평균 {_fmt_num(row.get('PER_5Y_Median'), suffix='배')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
+                <div>🏢 <b>보조 가치지표:</b> {sec_val_text}</div>
             </div>
             <div class="target-box">
-                🎯 <b>기계적 매수 대기 타점:</b>
+                🎯 <b>목표 매수가:</b>
                 ① 200일 이동평균선 <b>{_fmt_num(row.get('Target_SMA200'), prefix='$')}</b> &nbsp;|&nbsp;
                 ② 볼린저밴드(40,2) 하단 <b>{_fmt_num(row.get('Target_BB40_Lower'), prefix='$')}</b>
-                &nbsp;(엄격 동시충족 타점: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
+                &nbsp;(두 기준 동시 충족 목표 매수가: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
             </div>
         </div>
         """
@@ -1134,12 +1139,12 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
 # ===========================================================================
 with tab1:
     if is_buy_locked:
-        st.error("🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)")
+        st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
     elif is_overheated:
-        st.warning("🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내")
+        st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
     elif is_active_buy_mode:
         st.info(
-            f"🔵 **{tactical_details.get('action_badge', tactical_action)}** 작동 중 — 아래 추천 및 관심 Top 5 종목 진입 시 권장 투입 비중 배수 **`{scale_label}`**를 적용하세요."
+            f"🔵 **{tactical_details.get('action_badge', '')}** — 아래 추천 및 관심 Top 5 종목 매수 시 **권장 매수 금액({scale_label})** 기준을 적용하세요."
         )
 
     if user_watchlist:
@@ -1153,7 +1158,7 @@ with tab1:
 
         st.markdown(f"### ⭐ 내 관심 티커 실시간 진단 ({len(user_cards_df)}종목)")
         st.caption(
-            "사이드바에 직접 입력하신 관심 종목의 실시간 채점·5년 밸류에이션 할인율·기계적 대기 타점입니다. "
+            "사이드바에 직접 입력하신 관심 종목의 실시간 점수·5년 평균 대비 할인율·목표 매수가입니다. "
             "(기본 45개 유니버스에 이미 포함된 종목도 이곳에 즉시 고정 표시됩니다.)"
         )
         if user_cards_df.empty:
@@ -1173,13 +1178,13 @@ with tab1:
     )
     warnings_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WARNING"]].copy()
 
-    st.markdown(f"### 🟢 Section A. 강력 분할매수 — 기술적 과매도 타점 도달 ({len(strong_buys_df)}종목)")
-    st.caption("선정 조건: 실적 하향 경고 없음 + 기본 펀더멘털(우량도+저평가) ≥ 55/80점 + 현재가 < 200일선 + 볼린저밴드(40,2) %B ≤ 0.15")
+    st.markdown(f"### 🟢 Section A. 강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)")
+    st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 현재 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단 부근(%B ≤ 0.15) 도달")
 
     if strong_buys_df.empty:
         st.info(
-            "현재 시장이 기술적 과매도 임계치(200일선 하회 & 볼린저밴드 %B ≤ 0.15) 위에 있어 오늘 즉시 타점에 도달한 종목이 없습니다. "
-            "아래 **Section B (상시 저평가 우량주 Top 5)**의 기계적 대기 타점 가격에 알람을 설정해 두세요."
+            "현재 목표 매수가(200일선 아래 & 볼린저밴드 하단 부근)까지 충분히 조정받은 종목이 없습니다. "
+            "아래 **Section B (상시 저평가 우량주 Top 5)**의 목표 매수가에 가격 알림을 설정해 두세요."
         )
     else:
         sb_cols = st.columns(2)
@@ -1188,8 +1193,8 @@ with tab1:
                 _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="sb")
 
     st.divider()
-    st.markdown(f"### 👀 Section B. 상시 저평가 우량주 Top 5 — 예비 관심종목 (타점 대기)")
-    st.caption("선정 조건: 아직 `🟢 강력 분할매수`에 진입하지 않은 비경고 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목 및 기계적 매수 대기 가격")
+    st.markdown("### 👀 Section B. 상시 저평가 우량주 Top 5 — 목표 매수가 대기")
+    st.caption("선정 기준: 아직 목표 매수가에 도달하지 않은 우량 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목과 목표 매수가입니다.")
 
     if watchlist_df.empty:
         st.warning("표시할 예비 관심종목이 없습니다.")
@@ -1227,10 +1232,10 @@ with tab1:
                 "총점": remaining_df["Total_Score"],
                 "우량(40)": remaining_df["Quality_Score"],
                 "저평가(40)": remaining_df["Valuation_Score"],
-                "타점(20)": remaining_df["Timing_Score"],
+                "매수가근접(20)": remaining_df["Timing_Score"],
                 "현재가": remaining_df["Close"],
-                "200일선 타점": remaining_df["Target_SMA200"],
-                "BB(40,2) 하단": remaining_df["Target_BB40_Lower"],
+                "200일선 목표가": remaining_df["Target_SMA200"],
+                "볼린저하단 목표가": remaining_df["Target_BB40_Lower"],
                 "현재 PER": remaining_df["Current_PER"],
                 "5Y PER 할인율": remaining_df["PER_5Y_Discount_Pct"],
                 "시그널": remaining_df["Action_Signal"],
@@ -1262,10 +1267,10 @@ with tab1:
                     "총점": "{:.1f}점",
                     "우량(40)": "{:.1f}",
                     "저평가(40)": "{:.1f}",
-                    "타점(20)": "{:.1f}",
+                    "매수가근접(20)": "{:.1f}",
                     "현재가": "${:,.2f}",
-                    "200일선 타점": "${:,.2f}",
-                    "BB(40,2) 하단": "${:,.2f}",
+                    "200일선 목표가": "${:,.2f}",
+                    "볼린저하단 목표가": "${:,.2f}",
                     "현재 PER": "{:.1f}x",
                     "5Y PER 할인율": "{:+.1f}%",
                 },
@@ -1292,9 +1297,9 @@ with tab1:
 # ===========================================================================
 with tab2:
     if is_overheated:
-        st.warning("🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내")
+        st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
     elif is_buy_locked:
-        st.error("🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)")
+        st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
 
     st.markdown("### 📋 전체 유니버스 멀티팩터 스코어보드")
 
@@ -1485,7 +1490,7 @@ with tab3:
             format_func=lambda t: option_labels.get(t, t),
         )
     with sel_col2:
-        candle_years = st.selectbox("타점 차트 표시 기간", options=[2, 3, 5, 1], index=1, format_func=lambda y: f"최근 {y}년 일봉")
+        candle_years = st.selectbox("목표 매수가 차트 기간", options=[2, 3, 5, 1], index=1, format_func=lambda y: f"최근 {y}년 일봉")
 
     sel_row = scored_df[scored_df["Ticker"] == selected_ticker].iloc[0]
     sel_dict = sel_row.to_dict()
@@ -1518,14 +1523,14 @@ with tab3:
             f"할인율 {_fmt_signed_pct(sel_row.get('EV_EBITDA_5Y_Discount_Pct'))}",
         )
     m5.metric(
-        "200일선 타점",
+        "200일선 목표 매수가",
         _fmt_num(sel_row.get("Target_SMA200"), prefix="$"),
-        f"이격 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))}",
+        f"현재가 대비 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))}",
     )
     m6.metric(
-        "BB(40,2) 하단 타점",
+        "볼린저 하단 목표 매수가",
         _fmt_num(sel_row.get("Target_BB40_Lower"), prefix="$"),
-        f"%B {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)}",
+        f"밴드 위치(%B) {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)}",
     )
 
     st.markdown("#### ① 실적 3단계 추세 차트 (주가 + 분기 TTM 매출 · 마진율 · EBITDA/FCF)")
@@ -1545,7 +1550,7 @@ with tab3:
     )
     st.plotly_chart(fig_valuation, width="stretch", key=f"chart_val_{selected_ticker}")
 
-    st.markdown("#### ③ 기계적 매수 타점 차트 (일봉 캔들 + 파란색 200일선 + 빨간색 볼린저밴드 40,2 하단)")
+    st.markdown("#### ③ 목표 매수가 차트 (일봉 캔들 + 파란색 200일선 + 빨간색 볼린저밴드 40,2 하단)")
     fig_tech = build_technical_entry_chart(
         ticker=selected_ticker,
         price_df=sel_hist.get("price_df", pd.DataFrame()),

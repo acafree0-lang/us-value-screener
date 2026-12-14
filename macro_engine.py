@@ -1,4 +1,4 @@
-"""Zero-scraping, 100% official-API 3-Tier Macro Gate & Market Tactical Engine.
+"""Zero-scraping, 100% official-API 3-Tier Macro & Market Timing Engine.
 
 Data Sources (10 Official Series Only):
   - FRED API (6): BAMLH0A0HYM2, THREEFYTP10, NFCI, SAHMREALTIME, PPIFIS, CPIAUCSL
@@ -28,13 +28,13 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MACRO_CACHE_KEY = "macro:official_3tier_v2"
+MACRO_CACHE_KEY = "macro:official_3tier_v3"
 
 RISK_BADGE_MAP: dict[str, str] = {
     "GREEN": "🟢 안정",
     "YELLOW": "🟡 주의",
     "RED": "🔴 위험",
-    "ORANGE": "🟠 과열경계",
+    "ORANGE": "🟠 과열주의",
 }
 
 
@@ -56,7 +56,6 @@ def compute_wilder_rsi(closes: pd.Series, period: int = RSI_PERIOD) -> pd.Series
 
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
     rsi = 100.0 - (100.0 / (1.0 + rs))
-    # Where avg_loss == 0 (all gains), RSI is 100; where both 0, 50
     rsi = np.where((avg_loss == 0.0) & (avg_gain > 0.0), 100.0, rsi)
     rsi = np.where((avg_loss == 0.0) & (avg_gain == 0.0), 50.0, rsi)
     return pd.Series(rsi, index=s.index, dtype="float64").dropna()
@@ -64,7 +63,7 @@ def compute_wilder_rsi(closes: pd.Series, period: int = RSI_PERIOD) -> pd.Series
 
 def _fmt_delta(delta: float | None, decimals: int = 2, unit: str = "") -> str:
     if delta is None or pd.isna(delta):
-        return "→ 보합"
+        return "→ 변동없음"
     eps = 0.5 * (10 ** (-decimals))
     if delta > eps:
         return f"▲ {delta:+.{decimals}f}{unit}"
@@ -79,7 +78,7 @@ def _delayed_card(
     frequency: str,
     source: str,
     group: str = "",
-    reason: str = "데이터 일시 지연",
+    reason: str = "데이터 수신이 일시 지연되고 있습니다",
 ) -> dict[str, Any]:
     """Fault-tolerant fallback card when a single external API series fails temporarily."""
     return {
@@ -217,12 +216,12 @@ def _fetch_fred_series_map() -> dict[str, pd.Series]:
 
 
 # ---------------------------------------------------------------------------
-# Tier-1 Macro Gate Evaluators (6 Official Indicators: Group A + Group B)
+# Stage 1: Macro Check Evaluators (6 Official Indicators: Group A + Group B)
 # ---------------------------------------------------------------------------
 def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
     """1. High Yield Spread (FRED: BAMLH0A0HYM2, Daily, %)."""
     if s is None or len(s) < 2:
-        return _delayed_card("hy_spread", "하이일드 스프레드", "[일간]", "FRED: BAMLH0A0HYM2", group="A")
+        return _delayed_card("hy_spread", "하이일드 스프레드 (회사채 위험)", "[일간]", "FRED: BAMLH0A0HYM2", group="A")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -232,22 +231,22 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
 
     if curr >= 5.0:
         risk = "RED"
-        note = "신용 경색 경보 (>= 5.0%)"
+        note = "기업 자금 조달 경색 경보 (5.0% 이상 위험)"
     elif curr >= 4.0:
         risk = "YELLOW"
-        note = "신용 스프레드 확대 주의 (4.0% ~ 5.0%)"
+        note = "회사채 금리차 확대 주의 (4.0% ~ 5.0%)"
     else:
         risk = "GREEN"
-        note = "회사채 신용 스프레드 안정 (< 4.0%)"
+        note = "기업 부도·신용 위험 낮음 (4.0% 미만 안정)"
 
     is_bottom = bool(max_60d >= 6.5 and curr <= (max_60d - 0.5) and curr < ma_20d)
-    bottom_note = f"60일 고점({max_60d:.2f}%) 대비 -0.5%p 이상 축소 & 20일선({ma_20d:.2f}%) 하회" if is_bottom else ""
+    bottom_note = f"60일 최고치({max_60d:.2f}%) 통과 후 0.5%p 이상 축소 및 20일 평균({ma_20d:.2f}%) 아래로 진정" if is_bottom else ""
 
     return {
         "id": "hy_spread",
         "group": "A",
         "frequency": "[일간]",
-        "name": "하이일드 스프레드",
+        "name": "하이일드 스프레드 (회사채 위험)",
         "source": "FRED: BAMLH0A0HYM2",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
@@ -259,7 +258,7 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
         "is_bottom_signal": is_bottom,
         "bottom_note": bottom_note,
         "status_label": RISK_BADGE_MAP[risk],
-        "interpretation": f"{note} | 20일평균 {ma_20d:.2f}%",
+        "interpretation": f"{note} · 20일 평균 {ma_20d:.2f}%",
         "is_delayed": False,
     }
 
@@ -267,7 +266,7 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
 def _eval_move(s: pd.Series | None) -> dict[str, Any]:
     """2. MOVE Index (yfinance: ^MOVE, Daily)."""
     if s is None or len(s) < 2:
-        return _delayed_card("move", "MOVE 국채변동성", "[일간]", "yfinance: ^MOVE", group="A")
+        return _delayed_card("move", "국채 금리 변동성 (MOVE)", "[일간]", "yfinance: ^MOVE", group="A")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -277,24 +276,24 @@ def _eval_move(s: pd.Series | None) -> dict[str, Any]:
 
     if curr >= 130.0:
         risk = "RED"
-        note = "국채 시장 발작·유동성 경색 (>= 130)"
+        note = "채권 시장 급변동 및 유동성 불안 (130 이상)"
     elif curr >= 100.0:
         risk = "YELLOW"
-        extra = " · 경계 강화(120+)" if curr >= 120.0 else ""
-        note = f"국채 변동성 주의 구간 (100~130{extra})"
+        extra = " · 경계 강화" if curr >= 120.0 else ""
+        note = f"국채 금리 흔들림 주의 구간 (100~130{extra})"
     else:
         risk = "GREEN"
-        note = "국채 금리 변동성 안정 (< 100)"
+        note = "미국 국채 금리 흐름 안정 (100 미만)"
 
     is_bottom = bool(max_60d >= 130.0 and curr < ma_20d)
-    bottom_note = f"60일 발작 고점({max_60d:.1f}) 이후 20일선({ma_20d:.1f}) 하향 진정" if is_bottom else ""
-    badge = "🟡 주의(경계강화)" if (risk == "YELLOW" and curr >= 120.0) else RISK_BADGE_MAP[risk]
+    bottom_note = f"최근 급등 고점({max_60d:.1f}) 통과 후 20일 평균({ma_20d:.1f}) 아래로 진정" if is_bottom else ""
+    badge = "🟡 주의 (경계 강화)" if (risk == "YELLOW" and curr >= 120.0) else RISK_BADGE_MAP[risk]
 
     return {
         "id": "move",
         "group": "A",
         "frequency": "[일간]",
-        "name": "MOVE 국채변동성",
+        "name": "국채 금리 변동성 (MOVE)",
         "source": "yfinance: ^MOVE",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
@@ -306,7 +305,7 @@ def _eval_move(s: pd.Series | None) -> dict[str, Any]:
         "is_bottom_signal": is_bottom,
         "bottom_note": bottom_note,
         "status_label": badge,
-        "interpretation": f"{note} | 20일평균 {ma_20d:.1f}",
+        "interpretation": f"{note} · 20일 평균 {ma_20d:.1f}",
         "is_delayed": False,
     }
 
@@ -314,7 +313,7 @@ def _eval_move(s: pd.Series | None) -> dict[str, Any]:
 def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
     """3. 10-Year Term Premium (FRED: THREEFYTP10, Daily, %)."""
     if s is None or len(s) < 2:
-        return _delayed_card("term_premium_10y", "10년물 기간 프리미엄", "[일간]", "FRED: THREEFYTP10", group="A")
+        return _delayed_card("term_premium_10y", "10년물 국채 기간 프리미엄", "[일간]", "FRED: THREEFYTP10", group="A")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -326,25 +325,25 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
 
     if curr >= 1.0:
         risk = "RED"
-        note = "장기 할인율 발작 위험 (>= 1.0%)"
+        note = "장기 금리 급등 — 주식 가치평가 부담 경고 (1.0% 이상)"
     elif curr >= 0.5 or chg_21d >= 0.30:
         risk = "YELLOW"
         if curr < 0.5 and chg_21d >= 0.30:
-            note = f"21거래일 급등 경계 ({chg_21d:+.2f}%p >= +0.30%p)"
+            note = f"최근 한 달 장기 금리 급등 주의 (21거래일 {chg_21d:+.2f}%p)"
         else:
-            note = f"기간 프리미엄 상승 주의 (0.5~1.0%, 21일 {chg_21d:+.2f}%p)"
+            note = f"장기 국채 웃돈 상승 주의 (0.5~1.0%, 최근 한 달 {chg_21d:+.2f}%p)"
     else:
         risk = "GREEN"
-        note = f"기간 프리미엄 안정 (< 0.5%, 21일 {chg_21d:+.2f}%p)"
+        note = f"장기 금리 부담 낮음 (0.5% 미만, 최근 한 달 {chg_21d:+.2f}%p)"
 
     is_bottom = bool(max_60d >= 1.0 and curr <= (max_60d - 0.15) and curr < ma_20d)
-    bottom_note = f"60일 고점({max_60d:.2f}%) 대비 -0.15%p 이상 하락 & 20일선({ma_20d:.2f}%) 하회" if is_bottom else ""
+    bottom_note = f"60일 고점({max_60d:.2f}%) 통과 후 0.15%p 이상 하락 및 20일 평균({ma_20d:.2f}%) 하회" if is_bottom else ""
 
     return {
         "id": "term_premium_10y",
         "group": "A",
         "frequency": "[일간]",
-        "name": "10년물 기간 프리미엄",
+        "name": "10년물 국채 기간 프리미엄",
         "source": "FRED: THREEFYTP10",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 3),
@@ -365,7 +364,7 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
 def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
     """4. Chicago Fed National Financial Conditions Index (FRED: NFCI, Weekly)."""
     if s is None or len(s) < 2:
-        return _delayed_card("nfci", "시카고연준 금융상황(NFCI)", "[주간]", "FRED: NFCI", group="B")
+        return _delayed_card("nfci", "금융 여건 지수 (시카고연준 NFCI)", "[주간]", "FRED: NFCI", group="B")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -375,25 +374,25 @@ def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
 
     if curr >= 0.50:
         risk = "RED"
-        badge = "🔴 위험 (금융경색)"
-        note = "레버리지·금융여건 경색 (>= +0.50)"
+        badge = "🔴 위험 (자금 경색)"
+        note = "시중 자금 조달 및 대출 여건 경색 (+0.50 이상)"
     elif curr >= 0.0:
         risk = "YELLOW"
-        badge = "🟡 주의 (긴축주의)"
-        note = "평균 대비 금융여건 긴축 (0.0 ~ +0.50)"
+        badge = "🟡 주의 (긴축 주의)"
+        note = "평소보다 시중 자금 여건이 빡빡해짐 (0.0 ~ +0.50)"
     else:
         risk = "GREEN"
         badge = "🟢 안정 (완화·양호)"
-        note = "금융·유동성 여건 완화 및 양호 (< 0.0)"
+        note = "시중 자금 흐름 원활 및 양호 (0.0 미만)"
 
     is_bottom = bool(max_26w >= 0.50 and curr < ma_4w)
-    bottom_note = f"26주 경색 고점({max_26w:+.2f}) 이후 4주 평균({ma_4w:+.2f}) 하향 완화" if is_bottom else ""
+    bottom_note = f"26주 경색 고점({max_26w:+.2f}) 통과 후 최근 4주 평균({ma_4w:+.2f}) 아래로 완화" if is_bottom else ""
 
     return {
         "id": "nfci",
         "group": "B",
         "frequency": "[주간]",
-        "name": "시카고연준 금융상황(NFCI)",
+        "name": "금융 여건 지수 (시카고연준 NFCI)",
         "source": "FRED: NFCI",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 3),
@@ -405,7 +404,7 @@ def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
         "is_bottom_signal": is_bottom,
         "bottom_note": bottom_note,
         "status_label": badge,
-        "interpretation": f"{note} | 4주평균 {ma_4w:+.2f}",
+        "interpretation": f"{note} · 4주 평균 {ma_4w:+.2f}",
         "is_delayed": False,
     }
 
@@ -413,7 +412,7 @@ def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
 def _eval_sahm_rule(s: pd.Series | None) -> dict[str, Any]:
     """5. Real-time Sahm Rule Recession Indicator (FRED: SAHMREALTIME, Monthly, %p)."""
     if s is None or len(s) < 2:
-        return _delayed_card("sahm", "삼의 법칙 경기침체(Sahm)", "[월간]", "FRED: SAHMREALTIME", group="B")
+        return _delayed_card("sahm", "실업률 경기침체 지표 (삼의 법칙)", "[월간]", "FRED: SAHMREALTIME", group="B")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -422,25 +421,25 @@ def _eval_sahm_rule(s: pd.Series | None) -> dict[str, Any]:
 
     if curr >= 0.50:
         risk = "RED"
-        badge = "🔴 위험 (침체경보)"
-        note = "삼의 법칙 경기침체 임계치 돌파 (>= 0.50%p)"
+        badge = "🔴 위험 (침체 경보)"
+        note = "실업률 급등 — 경기침체 기준선 돌파 (0.50%p 이상)"
     elif curr >= 0.30:
         risk = "YELLOW"
-        badge = "🟡 주의 (고용둔화)"
-        note = "실업률 이동평균 상승 — 고용 둔화 주의 (0.30~0.50%p)"
+        badge = "🟡 주의 (고용 둔화)"
+        note = "실업률이 서서히 오르는 고용 둔화 주의 구간 (0.30~0.50%p)"
     else:
         risk = "GREEN"
-        badge = "🟢 안정 (고용정상)"
-        note = "고용 시장 안정 (< 0.30%p)"
+        badge = "🟢 안정 (고용 정상)"
+        note = "고용 시장 탄탄 및 정상 유지 (0.30%p 미만)"
 
     is_bottom = bool(max_12m >= 0.50 and curr < prev)
-    bottom_note = f"12개월 최고({max_12m:.2f}%p) 침체권 도달 후 전월({prev:.2f}%p) 대비 하락 반전" if is_bottom else ""
+    bottom_note = f"최근 1년 최고치({max_12m:.2f}%p) 도달 후 전월({prev:.2f}%p) 대비 하락 전환" if is_bottom else ""
 
     return {
         "id": "sahm",
         "group": "B",
         "frequency": "[월간]",
-        "name": "삼의 법칙 경기침체(Sahm)",
+        "name": "실업률 경기침체 지표 (삼의 법칙)",
         "source": "FRED: SAHMREALTIME",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
@@ -452,23 +451,22 @@ def _eval_sahm_rule(s: pd.Series | None) -> dict[str, Any]:
         "is_bottom_signal": is_bottom,
         "bottom_note": bottom_note,
         "status_label": badge,
-        "interpretation": f"{note} | 12M 최고 {max_12m:.2f}%p",
+        "interpretation": f"{note} · 최근 1년 최고 {max_12m:.2f}%p",
         "is_delayed": False,
     }
 
 
 def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) -> dict[str, Any]:
-    """6. Inflation Pressure Cross (FRED: PPIFIS YoY % vs CPIAUCSL YoY %, Monthly)."""
+    """6. Inflation Trend (FRED: PPIFIS YoY % vs CPIAUCSL YoY %, Monthly)."""
     if ppi_raw is None or cpi_raw is None or len(ppi_raw) < 14 or len(cpi_raw) < 14:
         return _delayed_card(
             "inflation_cross",
-            "물가 압력 교차(PPI vs CPI)",
+            "물가 추세 (PPI vs CPI)",
             "[월간]",
             "FRED: PPIFIS / CPIAUCSL",
             group="B",
         )
 
-    # Align on strict calendar month-start grid with ffill().dropna() before 12-month YoY %
     cpi_ms = cpi_raw.resample("MS").last().ffill().dropna()
     ppi_ms = ppi_raw.resample("MS").last().ffill().dropna()
 
@@ -477,7 +475,7 @@ def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) 
     if len(cpi_yoy) < 4 or len(ppi_yoy) < 2:
         return _delayed_card(
             "inflation_cross",
-            "물가 압력 교차(PPI vs CPI)",
+            "물가 추세 (PPI vs CPI)",
             "[월간]",
             "FRED: PPIFIS / CPIAUCSL",
             group="B",
@@ -495,20 +493,20 @@ def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) 
 
     if curr_cpi < 3.0 and curr_ppi <= curr_cpi:
         risk = "GREEN"
-        note = "물가 안정 & 생산자원가 하회 (기업 마진 우호적)"
+        note = "소비자물가 안정(3% 미만) 및 기업 원가 부담 낮음"
     elif curr_cpi >= 3.5 and (curr_ppi > prev_ppi):
         risk = "RED"
-        note = "고물가(CPI>=3.5%) 속 PPI 재가속 — 인플레·마진 압박 경보"
+        note = "고물가(CPI 3.5%+) 속 생산자물가 재상승 — 기업 수익성 압박 경보"
     else:
         risk = "YELLOW"
         if curr_ppi > curr_cpi:
-            note = f"PPI > CPI 상회 ({spread:+.2f}%p) — 원가 부담 주의"
+            note = f"생산자물가가 소비자물가보다 높음 ({spread:+.2f}%p) — 기업 원가 부담 주의"
         else:
-            note = f"CPI {curr_cpi:.2f}% — 물가 둔화 관찰 구간"
+            note = f"소비자물가 {curr_cpi:.2f}% — 물가 안정화 추이 관찰 구간"
 
     is_bottom = bool(max_cpi_12m >= 3.0 and (curr_ppi < curr_cpi) and (curr_cpi < cpi_3m_ago))
     bottom_note = (
-        f"12M 고물가({max_cpi_12m:.1f}%) 이후 PPI<CPI 하향교차 & CPI 3개월 전({cpi_3m_ago:.2f}%) 대비 둔화"
+        f"고물가({max_cpi_12m:.1f}%) 통과 후 생산자물가가 소비자물가 아래로 안정 및 3개월 전({cpi_3m_ago:.2f}%) 대비 둔화"
         if is_bottom
         else ""
     )
@@ -517,7 +515,7 @@ def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) 
         "id": "inflation_cross",
         "group": "B",
         "frequency": "[월간]",
-        "name": "물가 압력 교차(PPI vs CPI)",
+        "name": "물가 추세 (PPI vs CPI)",
         "source": "FRED: PPIFIS / CPIAUCSL",
         "as_of": str(cpi_yoy.index[-1].date()),
         "value": round(spread, 2),
@@ -526,9 +524,9 @@ def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) 
         "cpi_yoy": round(curr_cpi, 2),
         "prev_cpi_yoy": round(prev_cpi, 2),
         "cpi_3m_ago": round(cpi_3m_ago, 2),
-        "display_value": f"PPI {curr_ppi:+.2f}% / CPI {curr_cpi:+.2f}%",
+        "display_value": f"생산자 {curr_ppi:+.2f}% / 소비자 {curr_cpi:+.2f}%",
         "delta": round(ppi_delta, 2),
-        "delta_text": f"PPI {_fmt_delta(ppi_delta, 2, '%p')}",
+        "delta_text": f"생산자 {_fmt_delta(ppi_delta, 2, '%p')}",
         "risk_level": risk,
         "display_tone": risk,
         "is_bottom_signal": is_bottom,
@@ -540,12 +538,12 @@ def _eval_inflation_cross(ppi_raw: pd.Series | None, cpi_raw: pd.Series | None) 
 
 
 # ---------------------------------------------------------------------------
-# Tier-2 Market Tactical Evaluators (4 yfinance Standard Indices)
+# Stage 2: Market Timing Evaluators (4 yfinance Standard Indices)
 # ---------------------------------------------------------------------------
 def _eval_vix(s: pd.Series | None) -> dict[str, Any]:
-    """7. VIX Index (^VIX, Daily) + split-buy stage (1~4) + peak-out detector."""
+    """7. VIX Index (^VIX, Daily) + split-buy stage (1~4) + high-passed-turn-down detector."""
     if s is None or len(s) < 3:
-        card = _delayed_card("vix", "VIX 공포지수", "[일간]", "yfinance: ^VIX", group="T")
+        card = _delayed_card("vix", "공포 지수 (VIX)", "[일간]", "yfinance: ^VIX", group="T")
         card["vix_stage"] = 0
         card["vix_peaked_out"] = False
         card["cooldown_note"] = ""
@@ -566,33 +564,33 @@ def _eval_vix(s: pd.Series | None) -> dict[str, Any]:
         risk = "GREEN"
         tone = "GREEN"
         is_bottom = False
-        badge = "🟢 자만 구간 (<15)"
-        note = "저변동성 안도·자만 구간 (SKEW 꼬리위험 복합 점검)"
+        badge = "🟢 과도한 낙관 (<15)"
+        note = "변동성이 매우 낮은 안도 구간 (옵션 급락 대비 지표와 함께 점검)"
     elif curr < 20.0:
         risk = "GREEN"
         tone = "GREEN"
         is_bottom = False
         badge = "🟢 정상 (15~20)"
-        note = "평시 변동성 구간 (분할매수 대기)"
+        note = "평소 수준의 안정적인 시장 변동성 (분할매수 대기)"
     else:
         risk = "RED" if curr >= 30.0 else "YELLOW"
         tone = "BLUE"
         is_bottom = True
-        badge = f"🔵 분할매수 {stage}단 후보 ({curr:.1f})"
-        note = f"공포 확산 구간 — VIX {stage}단(20/25/30/40) 분할매수 후보"
+        badge = f"🔵 분할매수 {stage}단계 후보"
+        note = f"시장 공포 확대 — VIX 기준 {stage}단계(20/25/30/40) 분할매수 후보"
 
-    cooldown_note = "직전 매수 후 최소 1~2주 쿨타임 권장" if peaked_out else ""
-    peak_reason = (
-        f"피크아웃 감지(5일 고점 {high_5d:.1f} 대비 {drop_5d_pct:+.1f}% / 2일연속하락={two_day_fall})"
-        if peaked_out
-        else f"5일 고점 {high_5d:.1f} ({drop_5d_pct:+.1f}%)"
-    )
+    cooldown_note = "직전 매수 후 매수 간격 1~2주 유지 권장" if peaked_out else ""
+    if peaked_out:
+        reason_detail = "2거래일 연속 하락" if two_day_fall and drop_5d_pct > -8.0 else f"5일 최고치 {high_5d:.1f} 대비 {drop_5d_pct:+.1f}%"
+        peak_reason = f"고점 통과 후 하락 전환 ({reason_detail})"
+    else:
+        peak_reason = f"최근 5일 최고치 {high_5d:.1f} ({drop_5d_pct:+.1f}%)"
 
     return {
         "id": "vix",
         "group": "T",
         "frequency": "[일간]",
-        "name": "VIX 변동성 지수",
+        "name": "공포 지수 (VIX)",
         "source": "yfinance: ^VIX",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
@@ -602,9 +600,9 @@ def _eval_vix(s: pd.Series | None) -> dict[str, Any]:
         "risk_level": risk,
         "display_tone": tone,
         "is_bottom_signal": is_bottom,
-        "bottom_note": f"VIX {stage}단 분할매수 구간" if is_bottom else "",
+        "bottom_note": f"VIX {stage}단계 분할매수 구간" if is_bottom else "",
         "status_label": badge,
-        "interpretation": f"{note} | {peak_reason}",
+        "interpretation": f"{note} · {peak_reason}",
         "vix_stage": stage,
         "vix_peaked_out": peaked_out,
         "drop_from_5d_high_pct": round(drop_5d_pct, 2),
@@ -616,7 +614,7 @@ def _eval_vix(s: pd.Series | None) -> dict[str, Any]:
 def _eval_sp500_drawdown(s: pd.Series | None) -> dict[str, Any]:
     """8. S&P 500 Drawdown from 252-Trading-Day Highest Close (^GSPC, Daily, %)."""
     if s is None or len(s) < 2:
-        card = _delayed_card("sp500_drawdown", "S&P 500 52주 낙폭", "[일간]", "yfinance: ^GSPC", group="T")
+        card = _delayed_card("sp500_drawdown", "S&P 500 고점 대비 하락률", "[일간]", "yfinance: ^GSPC", group="T")
         card["dd_stage"] = 0
         card["close"] = None
         card["high_252d"] = None
@@ -633,32 +631,32 @@ def _eval_sp500_drawdown(s: pd.Series | None) -> dict[str, Any]:
         risk = "RED"
         tone = "RED_BLUE"
         is_bottom = True
-        badge = f"🔴/🔵 약세장 ({dd_stage}단)"
-        note = f"52주 최고 종가({high_252:,.1f}) 대비 약세장 진입 (낙폭 {dd_stage}단)"
+        badge = f"🔴 약세장 진입 ({dd_stage}단계)"
+        note = f"52주 최고가({high_252:,.1f}) 대비 20% 이상 하락 (분할매수 {dd_stage}단계 구간)"
     elif dd_pct <= -10.0:
         risk = "YELLOW"
         tone = "BLUE"
         is_bottom = True
-        badge = f"🔵 공식 조정 ({dd_stage}단)"
-        note = f"52주 최고 종가({high_252:,.1f}) 대비 공식 조정 구간 (낙폭 {dd_stage}단)"
+        badge = f"🔵 공식 조정 ({dd_stage}단계)"
+        note = f"52주 최고가({high_252:,.1f}) 대비 본격 가격 조정 (분할매수 {dd_stage}단계 구간)"
     elif dd_pct <= -5.0:
         risk = "YELLOW"
         tone = "YELLOW"
         is_bottom = False
         badge = "🟡 조정 초입 (-5~-10%)"
-        note = f"52주 최고 종가({high_252:,.1f}) 대비 단기 조정 초입"
+        note = f"52주 최고가({high_252:,.1f}) 대비 단기 가격 조정 초입"
     else:
         risk = "GREEN"
         tone = "GREEN"
         is_bottom = False
         badge = "🟢 정상 (0~-5%)"
-        note = f"52주 최고 종가({high_252:,.1f}) 부근 순항"
+        note = f"52주 최고가({high_252:,.1f}) 부근의 완만한 흐름"
 
     return {
         "id": "sp500_drawdown",
         "group": "T",
         "frequency": "[일간]",
-        "name": "S&P 500 52주 고점 낙폭",
+        "name": "S&P 500 고점 대비 하락률",
         "source": "yfinance: ^GSPC",
         "as_of": str(s.index[-1].date()),
         "value": round(dd_pct, 2),
@@ -670,9 +668,9 @@ def _eval_sp500_drawdown(s: pd.Series | None) -> dict[str, Any]:
         "risk_level": risk,
         "display_tone": tone,
         "is_bottom_signal": is_bottom,
-        "bottom_note": f"S&P 500 낙폭 {dd_stage}단 ({dd_pct:+.1f}%)" if is_bottom else "",
+        "bottom_note": f"S&P 500 하락 {dd_stage}단계 ({dd_pct:+.1f}%)" if is_bottom else "",
         "status_label": badge,
-        "interpretation": f"현재 {curr:,.1f}pt | {note}",
+        "interpretation": f"현재 {curr:,.1f}pt · {note}",
         "dd_stage": dd_stage,
         "is_delayed": False,
     }
@@ -682,7 +680,7 @@ def _eval_sp500_rsi14(s: pd.Series | None) -> dict[str, Any]:
     """9. S&P 500 Short-Term Sentiment Wilder's RSI(14) (^GSPC Daily Close)."""
     rsi_series = compute_wilder_rsi(s, period=RSI_PERIOD) if s is not None else pd.Series(dtype="float64")
     if rsi_series.empty or len(rsi_series) < 2:
-        return _delayed_card("sp500_rsi14", "S&P 500 심리 RSI(14)", "[일간]", "yfinance: ^GSPC (Wilder RSI)", group="T")
+        return _delayed_card("sp500_rsi14", "S&P 500 단기 과열·침체 (RSI 14)", "[일간]", "yfinance: ^GSPC (Wilder RSI)", group="T")
 
     curr = float(rsi_series.iloc[-1])
     prev = float(rsi_series.iloc[-2])
@@ -692,33 +690,33 @@ def _eval_sp500_rsi14(s: pd.Series | None) -> dict[str, Any]:
         risk = "GREEN"
         tone = "BLUE"
         is_bottom = True
-        extreme_txt = " · 투매 극점(<=25)" if curr <= 25.0 else ""
-        badge = f"🔵 과매도·공포{extreme_txt}"
-        note = f"단기 투매 과매도 구간 (RSI <= 30{extreme_txt}) — 분할매수 확신 강화"
+        extreme_txt = " (투매 극점)" if curr <= 25.0 else ""
+        badge = f"🔵 과매도 공포{extreme_txt}"
+        note = f"단기 매도세가 과도한 공포 구간{extreme_txt} — 분할매수 유리"
     elif curr >= 75.0:
         risk = "ORANGE"
         tone = "ORANGE"
         is_bottom = False
-        badge = "🟠 극단적 과열 (>=75)"
-        note = "극단적 단기 과열 — 신규 추격매수 금지, 대기 타점까지 인내"
+        badge = "🟠 단기 과열 경보 (75+)"
+        note = "단기 급등 과열 — 추격 매수를 자제하고 목표 매수가까지 대기"
     elif curr >= 70.0:
         risk = "YELLOW"
         tone = "YELLOW"
         is_bottom = False
         badge = "🟡 단기 과열 주의 (70~75)"
-        note = "단기 매수 과열 주의 구간"
+        note = "단기 상승폭이 커 숨고르기 조정이 나올 수 있는 구간"
     else:
         risk = "GREEN"
         tone = "GREEN"
         is_bottom = False
         badge = "🟢 중립 (30~70)"
-        note = "단기 수급·심리 중립 구간"
+        note = "단기 매수·매도 심리가 균형 잡힌 구간"
 
     return {
         "id": "sp500_rsi14",
         "group": "T",
         "frequency": "[일간]",
-        "name": "S&P 500 심리 RSI(14)",
+        "name": "S&P 500 단기 과열·침체 (RSI 14)",
         "source": "yfinance: ^GSPC (Wilder 14D)",
         "as_of": str(rsi_series.index[-1].date()),
         "value": round(curr, 2),
@@ -728,7 +726,7 @@ def _eval_sp500_rsi14(s: pd.Series | None) -> dict[str, Any]:
         "risk_level": risk,
         "display_tone": tone,
         "is_bottom_signal": is_bottom,
-        "bottom_note": f"S&P 500 RSI(14) 과매도 ({curr:.1f})" if is_bottom else "",
+        "bottom_note": f"S&P 500 RSI 과매도 ({curr:.1f})" if is_bottom else "",
         "status_label": badge,
         "interpretation": note,
         "is_delayed": False,
@@ -738,7 +736,7 @@ def _eval_sp500_rsi14(s: pd.Series | None) -> dict[str, Any]:
 def _eval_skew(s: pd.Series | None, vix_curr: float | None) -> dict[str, Any]:
     """10. SKEW Index (^SKEW, Daily) — Strictly evaluated ONLY in combination with VIX < 15."""
     if s is None or len(s) < 2:
-        return _delayed_card("skew", "SKEW 꼬리위험(VIX복합)", "[일간]", "yfinance: ^SKEW", group="T")
+        return _delayed_card("skew", "급락 대비 옵션 지표 (SKEW)", "[일간]", "yfinance: ^SKEW", group="T")
 
     curr = float(s.iloc[-1])
     prev = float(s.iloc[-2])
@@ -748,25 +746,25 @@ def _eval_skew(s: pd.Series | None, vix_curr: float | None) -> dict[str, Any]:
     if vix_low and curr >= 150.0:
         risk = "ORANGE"
         tone = "ORANGE"
-        badge = "🟠 고점 꼬리위험 경계"
-        note = f"VIX 자만(<15, 현재 {vix_curr:.1f}) + SKEW>=150 동반 — 급락 꼬리위험 경계"
+        badge = "🟠 고점 급락 대비 경보"
+        note = f"시장은 평온(VIX {vix_curr:.1f})하나 기관의 급락 방어 옵션 매수가 급증함"
     elif vix_low and curr >= 140.0:
         risk = "YELLOW"
         tone = "YELLOW"
-        badge = "🟡 옵션 헤지 주의"
-        note = f"VIX < 15 ({vix_curr:.1f}) 속 기관 OTM 풋 헤지 증가 (140~150)"
+        badge = "🟡 옵션 방어 증가"
+        note = f"낮은 변동성(VIX {vix_curr:.1f}) 속 기관의 하락 대비 수요 증가 (140~150)"
     else:
         risk = "GREEN"
         tone = "GREEN"
         badge = "🟢 정상"
-        v_txt = f"현재 VIX {vix_curr:.1f} >= 15" if (vix_curr is not None and not vix_low) else "정상 범위"
-        note = f"단독 경보 비활성 ({v_txt}, VIX<15 결합 시에만 경보 점등)"
+        v_txt = f"현재 VIX {vix_curr:.1f}" if (vix_curr is not None and not vix_low) else "정상 범위"
+        note = f"특이 급락 경보 없음 ({v_txt} · VIX 15 미만 과열 장세에서만 경보 작동)"
 
     return {
         "id": "skew",
         "group": "T",
         "frequency": "[일간]",
-        "name": "SKEW 꼬리위험 (VIX복합)",
+        "name": "급락 대비 옵션 지표 (SKEW)",
         "source": "yfinance: ^SKEW",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
@@ -790,7 +788,7 @@ def evaluate_priority_tree(
     macro_details: dict[str, dict[str, Any]],
     tactical_cards: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute Tier-1 `macro_status`, `macro_bottom_turn`, and strict 5-branch `tactical_action`."""
+    """Compute Stage-1 `macro_status`, `macro_bottom_turn`, and strict 5-branch `tactical_action`."""
     group_a = [macro_details[k] for k in ("hy_spread", "move", "term_premium_10y") if k in macro_details]
     group_b = [macro_details[k] for k in ("nfci", "sahm", "inflation_cross") if k in macro_details]
 
@@ -799,7 +797,7 @@ def evaluate_priority_tree(
     b_red = sum(1 for c in group_b if c["risk_level"] == "RED")
     b_yellow = sum(1 for c in group_b if c["risk_level"] == "YELLOW")
 
-    # ① Tier-1 Composite Macro Gate Verdict (`macro_status`)
+    # ① Stage-1 Composite Macro Verdict (`macro_status`)
     if a_red >= 1 or b_red >= 2:
         macro_status = "RED"
     elif a_yellow >= 1 or b_red == 1 or b_yellow >= 2:
@@ -807,12 +805,12 @@ def evaluate_priority_tree(
     else:
         macro_status = "GREEN"
 
-    # Tier-1 Bottom Turn Auxiliary Badge (`macro_bottom_turn`)
+    # Stage-1 Bottom Turn Auxiliary Badge (`macro_bottom_turn`)
     a_bottoms = sum(1 for c in group_a if c.get("is_bottom_signal"))
     b_bottoms = sum(1 for c in group_b if c.get("is_bottom_signal"))
     macro_bottom_turn = bool((b_bottoms >= 2) or (b_bottoms >= 1 and a_bottoms >= 2))
 
-    # Extract Tier-2 Tactical values safely
+    # Extract Stage-2 Timing values safely
     vix_card = tactical_cards.get("vix", {})
     dd_card = tactical_cards.get("sp500_drawdown", {})
     rsi_card = tactical_cards.get("sp500_rsi14", {})
@@ -832,12 +830,12 @@ def evaluate_priority_tree(
     dd_stage = int(dd_card.get("dd_stage", _drawdown_to_stage(sp500_dd)))
     vix_buy_stage = max(vix_stage, dd_stage)
     vix_peaked_out = bool(vix_card.get("vix_peaked_out", False))
-    cooldown_notice = "직전 매수 후 최소 1~2주 쿨타임 권장" if vix_peaked_out else ""
+    cooldown_notice = "직전 매수 후 매수 간격 1~2주 유지 권장" if vix_peaked_out else ""
 
     sub_tags: list[str] = []
 
     # ② Strict 5-Priority Action Tree (`if / elif` order strictly enforced)
-    # 1순위: BOTTOM_SCOUT (🟣 바닥 반등 탐색 — 예외 진입)
+    # 1순위: BOTTOM_SCOUT (🟣 대바닥 분할매수 검토 — 소액 분할 진입)
     if (
         macro_status == "RED"
         and macro_bottom_turn
@@ -845,40 +843,40 @@ def evaluate_priority_tree(
     ):
         tactical_action = "BOTTOM_SCOUT"
         position_scale = 0.35
-        scale_label = "30~50%"
-        action_badge = "🟣 바닥 반등 탐색 (예외 분할진입)"
+        scale_label = "평소 예산의 30~50%"
+        action_badge = "🟣 대바닥 분할매수 검토 — 소액 분할 진입"
         action_color = "PURPLE"
         one_line_guide = (
-            "매크로 위험(RED) 구간이나 중기 바닥 전환 신호와 극단적 투매(VIX 35+ 피크아웃 또는 S&P500 -20%)가 동시 확인되어 "
-            "평시 대비 30~50% 축소 비중으로 대바닥 선발대 분할 진입을 허용합니다."
+            "거시경제 위험 구간이지만 경기 바닥 전환 신호와 극심한 투매(VIX 35 이상 고점 통과 후 하락 전환 또는 S&P 500 -20% 하락)가 "
+            "동시에 확인되었습니다. 평소 예산의 30~50% 수준으로만 신중하게 분할 진입을 검토하세요."
         )
-        sub_tags.append("🌟 매크로 바닥 전환 + 투매 극점 충족")
+        sub_tags.append("🌟 거시경제 바닥 전환 + 투매 극점 확인")
         if rsi_num <= 30.0:
-            sub_tags.append("확신 강화(과매도 동반)")
+            sub_tags.append("단기 과매도 동반 (매수 신뢰도 상승)")
         if vix_peaked_out:
             sub_tags.append(cooldown_notice)
 
-    # 2순위: LOCK_DEFENSE (🔴 방어 모드 — 매수 잠금)
+    # 2순위: LOCK_DEFENSE (🔴 신규 매수 중단 — 현금 비중 방어 우선)
     elif macro_status == "RED":
         tactical_action = "LOCK_DEFENSE"
         position_scale = 0.0
-        scale_label = "0% (신규 매수 잠금)"
-        action_badge = "🔴 방어 모드 — 신규 매수 잠금"
+        scale_label = "신규 매수 보류 (0%)"
+        action_badge = "🔴 신규 매수 중단 — 현금 비중 방어 우선"
         action_color = "RED"
         if macro_bottom_turn:
             one_line_guide = (
-                "매크로 게이트 RED 경보 발령으로 일반 분할매수를 잠금(0%)하고 현금을 방어합니다. "
-                "(중기 바닥 신호 감지 — 지수 -20% 또는 VIX 35 피크아웃 전까지 매수 잠금 유지)"
+                "거시경제 위험 경보가 켜져 있어 신규 분할매수를 중단하고 현금을 지키는 구간입니다. "
+                "(중기 바닥 신호가 감지되었으나, S&P 500 -20% 하락 또는 VIX 35 이상 고점 통과 후 하락 전환 전까지 매수 보류를 유지합니다.)"
             )
-            sub_tags.append("중기 바닥 신호 감지 — 지수 -20% 또는 VIX 35 피크아웃 대기")
+            sub_tags.append("중기 바닥 신호 감지 — 지수 -20% 또는 VIX 35 고점 통과 후 하락 전환 대기")
         else:
             one_line_guide = (
-                "1단계 매크로 게이트 RED(신용·채권 발작 또는 복합 경기침체 경보) 상태입니다. "
-                "VIX 상승과 무관하게 신규 분할매수를 전면 잠금(권장 비중 0%)하고 현금 방어를 우선합니다."
+                "채권·신용 시장 불안 또는 경기침체 위험 신호가 커진 상태입니다. "
+                "단기 주가 하락과 관계없이 신규 매수를 잠시 멈추고 현금 비중을 지키는 것이 우선입니다."
             )
-            sub_tags.append("🔒 매크로 경보로 매수 잠금 중")
+            sub_tags.append("🔒 거시경제 위험 경보로 신규 매수 보류 중")
 
-    # 3순위: BUY_STEP_1~4 (🔵 분할매수 가동)
+    # 3순위: BUY_STEP_1~4 (🔵 분할매수 1~4단계 구간)
     elif (
         (macro_status == "GREEN" and (vix_num >= 20.0 or dd_num <= -10.0))
         or (macro_status == "YELLOW" and (vix_num >= 25.0 or dd_num <= -10.0))
@@ -888,67 +886,75 @@ def evaluate_priority_tree(
         tactical_action = f"BUY_STEP_{eff_stage}"
         if macro_status == "GREEN":
             position_scale = 1.0
-            scale_label = "100% (정상 비중)"
-            macro_ctx = "매크로 안정(GREEN)"
+            scale_label = "평소 예산의 100%"
+            action_badge = f"🔵 분할매수 {eff_stage}단계 구간"
+            macro_ctx = "거시경제 여건이 안정적인 상태에서"
         else:
             position_scale = 0.5
-            scale_label = "50% (주의 축소 비중)"
-            macro_ctx = "매크로 주의(YELLOW, 투입규모 50% 축소)"
+            scale_label = "평소 예산의 50%"
+            action_badge = f"🔵 분할매수 {eff_stage}단계 구간 — 매수 금액 50% 축소"
+            macro_ctx = "경제 지표 주의 구간이므로 매수 금액을 절반(50%)으로 줄여"
+            sub_tags.append("경제 지표 주의 — 매수 금액 50% 축소")
 
-        action_badge = f"🔵 분할매수 {eff_stage}단 가동 ({scale_label})"
         action_color = "BLUE"
         if rsi_num <= 30.0:
-            sub_tags.append("확신 강화(과매도 동반)")
+            sub_tags.append("단기 과매도 동반 (매수 신뢰도 상승)")
         if vix_peaked_out:
             sub_tags.append(cooldown_notice)
 
-        extra_txt = f" [{', '.join(sub_tags)}]" if sub_tags else ""
         one_line_guide = (
-            f"{macro_ctx} 환경에서 시장 전술 {eff_stage}단 조건(VIX {vix_num:.1f} / S&P500 {dd_num:+.1f}%)이 충족되었습니다. "
-            f"Tab 1 우량 저평가 타점 도달 종목을 권장 배수({scale_label})로 분할 집행하세요.{extra_txt}"
+            f"{macro_ctx} 분할매수 {eff_stage}단계 조건(VIX {vix_num:.1f} / S&P 500 {dd_num:+.1f}%)에 들어섰습니다. "
+            f"아래 우량 저평가 종목 중 목표 매수가에 도달한 종목을 {scale_label}로 나누어 매수하세요."
         )
 
-    # 4순위: OVERHEATED_CAUTION (🟠 과열 경계 — 추격매수 금지)
+    # 4순위: OVERHEATED_CAUTION (🟠 단기 과열 주의 — 추격 매수 자제)
     elif macro_status != "RED" and (rsi_num >= 75.0 or (vix_num < 15.0 and skew_num >= 150.0)):
         tactical_action = "OVERHEATED_CAUTION"
         position_scale = 0.0
-        scale_label = "0% (추격매수 금지)"
-        action_badge = "🟠 단기 과열 경계 — 추격매수 금지"
+        scale_label = "신규 매수 보류 (0%)"
+        action_badge = "🟠 단기 과열 주의 — 추격 매수 자제"
         action_color = "ORANGE"
         if rsi_num >= 75.0:
-            sub_tags.append(f"S&P 500 RSI(14) 극단 과열({rsi_num:.1f}>=75)")
+            sub_tags.append(f"S&P 500 단기 급등 과열 (RSI {rsi_num:.1f})")
         if vix_num < 15.0 and skew_num >= 150.0:
-            sub_tags.append(f"VIX 자만({vix_num:.1f}<15) + SKEW 꼬리위험({skew_num:.1f}>=150)")
+            sub_tags.append(f"시장 낙관(VIX {vix_num:.1f}) 속 기관 급락 대비 증가(SKEW {skew_num:.1f})")
         one_line_guide = (
-            "시장 단기 과열 또는 옵션 꼬리위험 경보 구간입니다. 신규 추격매수를 금지(0%)하고 "
-            "개별 종목이 기계적 대기 타점(200일선 & 볼린저 하단)에 내려올 때까지 인내하세요."
+            "단기 주가 급등으로 과열되었거나 옵션 시장의 급락 대비 신호가 켜진 구간입니다. "
+            "성급한 추격 매수를 자제하고 관심 종목이 목표 매수가(200일선 및 볼린저밴드 하단)로 내려올 때까지 기다리세요."
         )
 
-    # 5순위: NORMAL_HOLD (🟢 정상 구간 — 평시 유지)
+    # 5순위: NORMAL_HOLD (🟢 정상 구간 / 🟡 신중 모드)
     else:
         tactical_action = "NORMAL_HOLD"
         if macro_status == "GREEN":
             position_scale = 1.0
-            scale_label = "100% (개별 타점 종목 선별)"
-            action_badge = "🟢 정상 구간 — 평시 보유·선별 대응"
+            scale_label = "평소 예산의 100%"
+            action_badge = "🟢 정상 구간 — 기존 보유 및 적립 유지"
+            action_color = "GREEN"
         else:
             position_scale = 0.5
-            scale_label = "50% (주의 감속 유지)"
-            action_badge = "🟢/🟡 평시 유지 — 매크로 주의 감속"
-        action_color = "GREEN"
+            scale_label = "평소 예산의 50%"
+            action_badge = "🟡 신중 모드 — 관망 및 매수 금액 축소"
+            action_color = "YELLOW"
+            sub_tags.append("경제 지표 주의 — 매수 금액 50% 축소")
 
         if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
-            sub_tags.append("🟡 매크로 주의 — VIX 1단(20~25) 스킵 대기")
+            sub_tags.append("1차 분할매수 보류 (VIX 25 이상 대기)")
         if -10.0 < dd_num <= -5.0:
-            sub_tags.append("조정 초입 대기")
+            sub_tags.append("지수 단기 조정 초입 — 추가 하락 관망")
         if vix_peaked_out and vix_num >= 20.0:
             sub_tags.append(cooldown_notice)
 
-        sub_txt = f" ({' · '.join(sub_tags)})" if sub_tags else ""
-        one_line_guide = (
-            f"지수 차원의 분할매수 대기 구간입니다{sub_txt}. "
-            f"무리한 지수 베팅 대신 Tab 1에서 개별 이슈로 기계적 타점에 도달한 우량 저평가 종목만 선별 모니터링하세요."
-        )
+        if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
+            one_line_guide = (
+                "경제 지표 주의 신호가 있어 1차 분할매수를 보류하고 더 확실한 조정(VIX 25 이상 또는 S&P 500 -10% 하락)을 기다리는 구간입니다. "
+                "개별 종목 접근 시에도 평소 예산의 50% 이내로 신중하게 대응하세요."
+            )
+        else:
+            one_line_guide = (
+                "시장 전체의 큰 폭 조정은 아직 없는 평시 흐름입니다. "
+                "기존 보유 비중을 유지하면서 개별 종목이 목표 매수가(200일선 및 볼린저밴드 하단)에 도달했을 때만 선별적으로 검토하세요."
+            )
 
     # Collect active warning chips & bottom-signal chips across all 10 indicators
     active_warnings: list[str] = []
@@ -957,7 +963,6 @@ def evaluate_priority_tree(
     for card in list(macro_details.values()) + list(tactical_cards.values()):
         rl = card.get("risk_level", "GREEN")
         tone = card.get("display_tone", rl)
-        # Skip marking VIX / Drawdown BLUE buy zones as warnings unless RED/YELLOW risk on Macro Gate or ORANGE overheat
         if card.get("group") in ("A", "B"):
             if rl == "RED":
                 active_warnings.append(f"🔴 {card['name']} ({card['display_value']})")
@@ -1009,7 +1014,7 @@ def _safe_eval(fn: Any, *args: Any, fallback_card: dict[str, Any]) -> dict[str, 
     except Exception as exc:
         logger.warning("Indicator evaluator %s error (%s); using delayed fallback.", getattr(fn, "__name__", "fn"), exc)
         fb = dict(fallback_card)
-        fb["interpretation"] = f"데이터 일시 지연 ({exc})"
+        fb["interpretation"] = "데이터 수신이 일시 지연되고 있습니다"
         return fb
 
 
@@ -1017,7 +1022,7 @@ def get_macro_dashboard(
     force_refresh: bool = False,
     cache: SQLiteCacheManager | None = None,
 ) -> dict[str, Any]:
-    """Fetch (or load from 12h SQLite cache) the 10 official macro & market tactical indicators and evaluate priority tree."""
+    """Fetch (or load from 12h SQLite cache) the 10 official macro & market timing indicators and evaluate priority tree."""
     cache_mgr = cache or default_cache
 
     if not force_refresh:
@@ -1030,47 +1035,45 @@ def get_macro_dashboard(
     fred_map = _fetch_fred_series_map()
     yf_map = _fetch_yfinance_series_map()
 
-    # Tier-1 Macro Gate (6 Indicators: Group A + Group B)
     macro_details: dict[str, dict[str, Any]] = {
         "hy_spread": _safe_eval(
             _eval_hy_spread,
             fred_map.get("hy_spread"),
-            fallback_card=_delayed_card("hy_spread", "하이일드 스프레드", "[일간]", "FRED: BAMLH0A0HYM2", "A"),
+            fallback_card=_delayed_card("hy_spread", "하이일드 스프레드 (회사채 위험)", "[일간]", "FRED: BAMLH0A0HYM2", "A"),
         ),
         "move": _safe_eval(
             _eval_move,
             yf_map.get("^MOVE"),
-            fallback_card=_delayed_card("move", "MOVE 국채변동성", "[일간]", "yfinance: ^MOVE", "A"),
+            fallback_card=_delayed_card("move", "국채 금리 변동성 (MOVE)", "[일간]", "yfinance: ^MOVE", "A"),
         ),
         "term_premium_10y": _safe_eval(
             _eval_term_premium_10y,
             fred_map.get("term_premium_10y"),
-            fallback_card=_delayed_card("term_premium_10y", "10년물 기간 프리미엄", "[일간]", "FRED: THREEFYTP10", "A"),
+            fallback_card=_delayed_card("term_premium_10y", "10년물 국채 기간 프리미엄", "[일간]", "FRED: THREEFYTP10", "A"),
         ),
         "nfci": _safe_eval(
             _eval_nfci,
             fred_map.get("nfci"),
-            fallback_card=_delayed_card("nfci", "시카고연준 금융상황(NFCI)", "[주간]", "FRED: NFCI", "B"),
+            fallback_card=_delayed_card("nfci", "금융 여건 지수 (시카고연준 NFCI)", "[주간]", "FRED: NFCI", "B"),
         ),
         "sahm": _safe_eval(
             _eval_sahm_rule,
             fred_map.get("sahm_rule"),
-            fallback_card=_delayed_card("sahm", "삼의 법칙 경기침체(Sahm)", "[월간]", "FRED: SAHMREALTIME", "B"),
+            fallback_card=_delayed_card("sahm", "실업률 경기침체 지표 (삼의 법칙)", "[월간]", "FRED: SAHMREALTIME", "B"),
         ),
         "inflation_cross": _safe_eval(
             _eval_inflation_cross,
             fred_map.get("ppi_final_demand"),
             fred_map.get("cpi_all"),
-            fallback_card=_delayed_card("inflation_cross", "물가 압력 교차(PPI vs CPI)", "[월간]", "FRED: PPIFIS / CPIAUCSL", "B"),
+            fallback_card=_delayed_card("inflation_cross", "물가 추세 (PPI vs CPI)", "[월간]", "FRED: PPIFIS / CPIAUCSL", "B"),
         ),
     }
 
-    # Tier-2 Market Tactical Timing (4 Indicators via yfinance)
     vix_card = _safe_eval(
         _eval_vix,
         yf_map.get("^VIX"),
         fallback_card={
-            **_delayed_card("vix", "VIX 변동성 지수", "[일간]", "yfinance: ^VIX", "T"),
+            **_delayed_card("vix", "공포 지수 (VIX)", "[일간]", "yfinance: ^VIX", "T"),
             "vix_stage": 0,
             "vix_peaked_out": False,
             "cooldown_note": "",
@@ -1080,20 +1083,20 @@ def get_macro_dashboard(
         _eval_sp500_drawdown,
         yf_map.get("^GSPC"),
         fallback_card={
-            **_delayed_card("sp500_drawdown", "S&P 500 52주 고점 낙폭", "[일간]", "yfinance: ^GSPC", "T"),
+            **_delayed_card("sp500_drawdown", "S&P 500 고점 대비 하락률", "[일간]", "yfinance: ^GSPC", "T"),
             "dd_stage": 0,
         },
     )
     rsi_card = _safe_eval(
         _eval_sp500_rsi14,
         yf_map.get("^GSPC"),
-        fallback_card=_delayed_card("sp500_rsi14", "S&P 500 심리 RSI(14)", "[일간]", "yfinance: ^GSPC (Wilder 14D)", "T"),
+        fallback_card=_delayed_card("sp500_rsi14", "S&P 500 단기 과열·침체 (RSI 14)", "[일간]", "yfinance: ^GSPC (Wilder 14D)", "T"),
     )
     skew_card = _safe_eval(
         _eval_skew,
         yf_map.get("^SKEW"),
         vix_card.get("value"),
-        fallback_card=_delayed_card("skew", "SKEW 꼬리위험 (VIX복합)", "[일간]", "yfinance: ^SKEW", "T"),
+        fallback_card=_delayed_card("skew", "급락 대비 옵션 지표 (SKEW)", "[일간]", "yfinance: ^SKEW", "T"),
     )
 
     tactical_cards: dict[str, dict[str, Any]] = {
@@ -1112,7 +1115,7 @@ def get_macro_dashboard(
 
 
 def get_macro_dataframe(force_refresh: bool = False) -> pd.DataFrame:
-    """Return all 10 evaluated Tier-1 + Tier-2 indicators as a tidy DataFrame."""
+    """Return all 10 evaluated indicators as a tidy DataFrame."""
     res = get_macro_dashboard(force_refresh=force_refresh)
     cards = list(res["macro_details"].values()) + list(res["tactical_details"]["cards"].values())
     return pd.DataFrame(cards)
@@ -1129,32 +1132,33 @@ if __name__ == "__main__":
 
     td = live_res["tactical_details"]
     print("=" * 98)
-    print("[US Value Screener] 3-Tier Official Macro Gate & Market Tactical Engine")
+    print("[US Value Screener] 3-Tier Official Macro & Market Timing Engine")
     print(f"Fetched At          : {live_res['fetched_at']}")
     print(f"Execution Time      : Live {dt_live:.2f}s | 12h SQLite Cache {dt_cached*1000:.1f}ms (from_cache={cached_res['from_cache']})")
-    print(f"1단계 Macro Status  : {live_res['macro_status']} | 매크로 바닥 전환(macro_bottom_turn): {live_res['macro_bottom_turn']}")
-    print(f"2단계 Tactical Act  : {live_res['tactical_action']} -> {td['action_badge']}")
-    print(f"권장 투입 비중 배수 : position_scale={live_res['position_scale']} ({td['position_scale_label']})")
-    print(f"VIX 매수 단계/피크  : stage={live_res['vix_buy_stage']} | vix_peaked_out={live_res['vix_peaked_out']}")
-    print(f"한 줄 행동 지침     : {td['one_line_guide']}")
-    print(f"활성 경고 칩        : {live_res['active_warnings']}")
-    print(f"활성 바닥 신호 칩   : {live_res['active_bottom_signals']}")
+    print(f"오늘의 투자 전략    : {td['action_badge']}")
+    print(f"권장 매수 금액      : {td['position_scale_label']} (scale={live_res['position_scale']})")
+    print(f"1단계 거시경제 점검 : {live_res['macro_status']} | 바닥 전환 신호: {live_res['macro_bottom_turn']}")
+    print(f"한 줄 안내          : {td['one_line_guide']}")
+    print(f"참고 태그           : {td['sub_tags']}")
+    print(f"활성 주의/경고      : {live_res['active_warnings']}")
+    print(f"바닥·매수 신호      : {live_res['active_bottom_signals']}")
     print("=" * 98)
 
-    print("\n[Section 1] 1단계 매크로 게이트 (6개 공식 지표 — 그룹 A / 그룹 B):")
+    print("\n[1단계: 거시경제 점검 (Macro)]")
     for k, c in live_res["macro_details"].items():
-        btm = " | 🔵 바닥신호 ON" if c["is_bottom_signal"] else ""
+        btm = " | 🔵 바닥 반전 신호" if c["is_bottom_signal"] else ""
         print(
-            f"  [그룹{c['group']}] {c['frequency']} {c['name']:<22} | {c['display_value']:<26} | "
-            f"{c['delta_text']:<14} | risk={c['risk_level']:<6}{btm} ({c['as_of']})"
-        )
-        print(f"          └─ {c['source']} -> {c['interpretation']}")
-
-    print("\n[Section 2] 2단계 시장 전술·타이밍 (4개 yfinance 공식 지표):")
-    for k, c in td["cards"].items():
-        btm = " | 🔵 매수/과매도 ON" if c["is_bottom_signal"] else ""
-        print(
-            f"  {c['frequency']} {c['name']:<24} | {c['display_value']:<14} | "
-            f"{c['delta_text']:<12} | risk={c['risk_level']:<6} | badge={c['status_label']}{btm} ({c['as_of']})"
+            f"  [그룹{c['group']}] {c['frequency']} {c['name']:<26} | {c['display_value']:<26} | "
+            f"{c['delta_text']:<14} | {c['status_label']}{btm} ({c['as_of']})"
         )
         print(f"          └─ {c['interpretation']}")
+
+    print("\n[2단계: 시장 타이밍 (Market Timing)]")
+    for k, c in td["cards"].items():
+        print(
+            f"  {c['frequency']} {c['name']:<28} | {c['display_value']:<12} | "
+            f"{c['delta_text']:<12} | {c['status_label']} ({c['as_of']})"
+        )
+        print(f"          └─ {c['interpretation']}")
+        if c.get("cooldown_note"):
+            print(f"          └─ ⏱️ {c['cooldown_note']}")
