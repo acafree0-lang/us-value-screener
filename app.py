@@ -13,14 +13,22 @@ import streamlit as st
 
 import config as _config_mod
 import macro_engine as _macro_mod
+import ai_analyst as _ai_mod
 
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
-if not hasattr(_config_mod, "RSI_PERIOD"):
+if not hasattr(_config_mod, "RSI_PERIOD") or not hasattr(_config_mod, "FALLBACK_GEMINI_MODELS"):
     _config_mod = importlib.reload(_config_mod)
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
+if getattr(_ai_mod, "MODEL_DISCOVERY_VERSION", 0) < 2:
+    _ai_mod = importlib.reload(_ai_mod)
 
-from ai_analyst import analyze_stock_with_gemini, fetch_ticker_news
+from ai_analyst import (
+    analyze_stock_with_gemini,
+    fetch_ticker_news,
+    get_gemini_status_summary,
+    reset_unavailable_models,
+)
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
@@ -764,6 +772,7 @@ with st.sidebar:
     st.markdown("## ⚙️ 스크리너 제어판")
     if st.button("🔄 실시간 데이터 강제 새로고침", type="primary", width="stretch"):
         clear_all_cache()
+        reset_unavailable_models()
         st.cache_data.clear()
         st.session_state["ai_reports"] = {}
         st.session_state["_force_counter"] += 1
@@ -852,8 +861,15 @@ if user_watchlist:
 with st.sidebar:
     st.divider()
     cache_stats = default_cache.stats()
+    gemini_status = get_gemini_status_summary(cache=default_cache)
+    if gemini_status["configured"]:
+        mode_kr = "수동 고정" if gemini_status["mode"] == "pinned" else "최신 Stable 자동"
+        gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` ({mode_kr})"
+    else:
+        gemini_line = "🤖 Gemini 모델: ⚠️ `GEMINI_API_KEY` 미설정"
     st.caption(
         f"📦 유니버스: **{len(scored_df)}개 종목** | SQLite 활성 캐시: **{cache_stats['active_entries']}건**\n\n"
+        f"{gemini_line}\n\n"
         f"🕒 매크로 기준시각(UTC): `{str(macro_dash.get('fetched_at', ''))[:19].replace('T', ' ')}`"
     )
 
@@ -1601,6 +1617,9 @@ with tab3:
 
     with ai_col:
         st.markdown(f"#### 🤖 {selected_ticker} Gemini AI 심층 정성 분석")
+        if gemini_status["configured"]:
+            mode_note = "환경변수 고정" if gemini_status["mode"] == "pinned" else "최신 Stable 자동 우선 · 한도/장애 시 자동 폴백"
+            st.caption(f"⚡ 활성 우선 모델: `{gemini_status['primary_model']}` ({mode_note})")
         b_col1, b_col2 = st.columns([2, 1])
         with b_col1:
             trigger_deep_ai = st.button(

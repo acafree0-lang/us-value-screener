@@ -57,6 +57,15 @@ def get_gemini_api_key() -> str | None:
     return get_secret("GEMINI_API_KEY")
 
 
+def get_gemini_model_override() -> str | None:
+    """Optional explicit Gemini model override from `.env` or Streamlit `st.secrets` (`GEMINI_MODEL`)."""
+    val = get_secret("GEMINI_MODEL")
+    if not val:
+        return None
+    cleaned = val.strip()
+    return cleaned.split("models/", 1)[-1] if cleaned else None
+
+
 def get_edgar_identity() -> str | None:
     return get_secret("EDGAR_IDENTITY")
 
@@ -67,6 +76,18 @@ def get_edgar_identity() -> str | None:
 TTL_QUARTERLY_FINANCIALS: int = 7 * 24 * 3600  # 7 days (SEC EDGAR / yfinance quarterly statements)
 TTL_DAILY_DATA: int = 12 * 3600                # 12 hours (Prices, Finviz snapshots, Universe, Macro)
 TTL_AI_REPORT: int = 24 * 3600                 # 24 hours (On-demand Gemini qualitative diagnosis)
+TTL_GEMINI_MODEL_LIST: int = 12 * 3600         # 12 hours (Cached Stable Gemini candidate model list)
+
+# Curated Stable Gemini fallback order used when `models.list()` is unreachable.
+# Ordered by high-speed/Free-Tier-friendly Stable workhorses first, across Gemini 4 -> Gemini 3.x.
+FALLBACK_GEMINI_MODELS: tuple[str, ...] = (
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+)
 
 # ---------------------------------------------------------------------------
 # Ticker Normalization & Track Classification Rules
