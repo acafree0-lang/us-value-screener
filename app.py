@@ -216,6 +216,23 @@ CUSTOM_CSS = """
         font-size: 0.85rem;
         color: #1e293b;
     }
+    .chart-guide-box {
+        background: rgba(59, 130, 246, 0.07);
+        border: 1px solid rgba(148, 163, 184, 0.32);
+        border-left: 4px solid #3b82f6;
+        border-radius: 10px;
+        padding: 11px 15px;
+        margin: 4px 0 12px 0;
+        font-size: 0.85rem;
+        line-height: 1.55;
+        color: inherit;
+    }
+    .chart-guide-status {
+        margin-top: 7px;
+        padding-top: 7px;
+        border-top: 1px dashed rgba(148, 163, 184, 0.35);
+        font-size: 0.84rem;
+    }
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
@@ -284,12 +301,22 @@ def build_earnings_trend_chart(
     track: str,
 ) -> go.Figure:
     """Chart ①: 3-Stage Quarterly TTM Earnings Trend (Revenue, Margins %, EBITDA/FCF) overlaid with Stock Price."""
+    margin_title = (
+        "수익성 마진율 추세 (영업이익률 · 순이익률 %)"
+        if track == "Financial"
+        else "수익성 마진율 추세 (매출총이익률 · 영업이익률 · 순이익률 %)"
+    )
+    cash_title = (
+        "수익창출력 분기 TTM 순이익 ($B) & 주가 오버레이"
+        if track == "Financial"
+        else "현금창출력 분기 TTM EBITDA · FCF ($B) & 주가 오버레이"
+    )
     fig = make_subplots(
         rows=3,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.06,
-        row_heights=[0.36, 0.28, 0.36],
+        vertical_spacing=0.075,
+        row_heights=[0.35, 0.30, 0.35],
         specs=[
             [{"secondary_y": True}],
             [{"secondary_y": False}],
@@ -297,8 +324,8 @@ def build_earnings_trend_chart(
         ],
         subplot_titles=(
             f"{ticker} 분기 TTM 매출액 ($B) & 주가 추이",
-            "수익성 마진율 추세 (매출총이익률 · 영업이익률 · 순이익률 %)",
-            "현금창출력 TTM EBITDA · FCF ($B) & 주가 오버레이",
+            margin_title,
+            cash_title,
         ),
     )
 
@@ -325,14 +352,17 @@ def build_earnings_trend_chart(
                     x=x_q,
                     y=(q["ttm_revenue"] / 1e9).round(2),
                     name="TTM 매출 ($B)",
-                    marker_color="rgba(37, 99, 235, 0.72)",
+                    marker=dict(
+                        color="rgba(59, 130, 246, 0.58)",
+                        line=dict(color="#60a5fa", width=1.1),
+                    ),
                 ),
                 row=1,
                 col=1,
                 secondary_y=False,
             )
 
-        # Row 2: Margin % lines
+        # Row 2: Margin % lines (high-visibility palette for both Dark & Light themes)
         if track != "Financial" and q["ttm_gross_margin_pct"].notna().any():
             fig.add_trace(
                 go.Scatter(
@@ -340,7 +370,8 @@ def build_earnings_trend_chart(
                     y=q["ttm_gross_margin_pct"].round(2),
                     name="매출총이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#0ea5e9", width=2.2),
+                    line=dict(color="#06b6d4", width=2.8),
+                    marker=dict(size=7, color="#22d3ee", line=dict(color="#0e7490", width=1.2)),
                 ),
                 row=2,
                 col=1,
@@ -352,7 +383,8 @@ def build_earnings_trend_chart(
                     y=q["ttm_op_margin_pct"].round(2),
                     name="영업이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#16a34a", width=2.4),
+                    line=dict(color="#22c55e", width=3.0),
+                    marker=dict(size=7, color="#4ade80", line=dict(color="#15803d", width=1.2)),
                 ),
                 row=2,
                 col=1,
@@ -364,20 +396,24 @@ def build_earnings_trend_chart(
                     y=q["ttm_net_margin_pct"].round(2),
                     name="순이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#7c3aed", width=2.0, dash="dot"),
+                    line=dict(color="#ec4899", width=2.6, dash="dash"),
+                    marker=dict(size=7, color="#f472b6", line=dict(color="#be185d", width=1.2)),
                 ),
                 row=2,
                 col=1,
             )
 
-        # Row 3: TTM EBITDA & TTM FCF ($B)
+        # Row 3: TTM EBITDA & TTM FCF ($B) (or TTM Net Income for Financials)
         if track == "Financial" and q["ttm_net_income"].notna().any():
             fig.add_trace(
                 go.Bar(
                     x=x_q,
                     y=(q["ttm_net_income"] / 1e9).round(2),
                     name="TTM 순이익 ($B)",
-                    marker_color="rgba(16, 185, 129, 0.72)",
+                    marker=dict(
+                        color="rgba(16, 185, 129, 0.66)",
+                        line=dict(color="#34d399", width=1.1),
+                    ),
                 ),
                 row=3,
                 col=1,
@@ -390,7 +426,10 @@ def build_earnings_trend_chart(
                         x=x_q,
                         y=(q["ttm_ebitda"] / 1e9).round(2),
                         name="TTM EBITDA ($B)",
-                        marker_color="rgba(14, 165, 233, 0.65)",
+                        marker=dict(
+                            color="rgba(14, 165, 233, 0.60)",
+                            line=dict(color="#38bdf8", width=1.1),
+                        ),
                     ),
                     row=3,
                     col=1,
@@ -402,7 +441,10 @@ def build_earnings_trend_chart(
                         x=x_q,
                         y=(q["ttm_fcf"] / 1e9).round(2),
                         name="TTM FCF ($B)",
-                        marker_color="rgba(22, 163, 74, 0.78)",
+                        marker=dict(
+                            color="rgba(34, 197, 94, 0.68)",
+                            line=dict(color="#4ade80", width=1.1),
+                        ),
                     ),
                     row=3,
                     col=1,
@@ -410,13 +452,15 @@ def build_earnings_trend_chart(
                 )
 
     if not p_weekly.empty:
+        # High-contrast vibrant orange line visible on both dark (#0e1117) & light (#ffffff) backgrounds and over blue/green bars
         fig.add_trace(
             go.Scatter(
                 x=p_weekly.index,
                 y=p_weekly.values.round(2),
                 name="주가 ($)",
+                legendgroup="stock_price",
                 mode="lines",
-                line=dict(color="#0f172a", width=2.0),
+                line=dict(color="#f97316", width=3.0),
             ),
             row=1,
             col=1,
@@ -426,9 +470,10 @@ def build_earnings_trend_chart(
             go.Scatter(
                 x=p_weekly.index,
                 y=p_weekly.values.round(2),
-                name="주가 ($, 하단)",
+                name="주가 ($)",
+                legendgroup="stock_price",
                 mode="lines",
-                line=dict(color="#334155", width=1.6, dash="dot"),
+                line=dict(color="#fb923c", width=2.4, dash="dot"),
                 showlegend=False,
             ),
             row=3,
@@ -443,12 +488,21 @@ def build_earnings_trend_chart(
     fig.update_yaxes(title_text="주가 ($)", row=3, col=1, secondary_y=True, showgrid=False)
 
     fig.update_layout(
-        height=740,
+        height=800,
         template="plotly_white",
         barmode="group",
         hovermode="x unified",
-        margin=dict(l=50, r=50, t=55, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0.0),
+        margin=dict(l=55, r=55, t=112, b=45),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.075,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(128, 128, 128, 0.08)",
+            bordercolor="rgba(148, 163, 184, 0.25)",
+            borderwidth=1,
+        ),
     )
     return fig
 
@@ -469,7 +523,7 @@ def build_valuation_band_chart(
         rows=2,
         cols=1,
         shared_xaxes=True,
-        vertical_spacing=0.09,
+        vertical_spacing=0.11,
         specs=[[{"secondary_y": True}], [{"secondary_y": True}]],
         subplot_titles=(
             f"{ticker} 5년 PER 밸류에이션 밴드 (5년 중앙값 vs 1년 중앙값)",
@@ -504,9 +558,9 @@ def build_valuation_band_chart(
         go.Scatter(
             x=ts["Date"],
             y=per_plot.round(2),
-            name="TTM PER (x)",
+            name="TTM PER (배)",
             mode="lines",
-            line=dict(color="#2563eb", width=2.2),
+            line=dict(color="#3b82f6", width=2.8),
         ),
         row=1,
         col=1,
@@ -517,8 +571,9 @@ def build_valuation_band_chart(
             x=ts["Date"],
             y=ts["Close"].round(2),
             name="주가 ($)",
+            legendgroup="val_price",
             mode="lines",
-            line=dict(color="rgba(100, 116, 139, 0.55)", width=1.5),
+            line=dict(color="rgba(249, 115, 22, 0.88)", width=2.2),
         ),
         row=1,
         col=1,
@@ -531,10 +586,13 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(per_5y),
             line_dash="dash",
-            line_color="#dc2626",
-            line_width=2.0,
-            annotation_text=f"5Y 중앙 PER {float(per_5y):.1f}x",
+            line_color="#ef4444",
+            line_width=2.3,
+            annotation_text=f"<b>5Y 중앙 PER {float(per_5y):.1f}x</b>",
             annotation_position="top left",
+            annotation_font=dict(color="#ef4444", size=12),
+            annotation_bgcolor="rgba(128, 128, 128, 0.14)",
+            annotation_borderpad=3,
             row=1,
             col=1,
             secondary_y=False,
@@ -543,10 +601,13 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(per_1y),
             line_dash="dot",
-            line_color="#d97706",
-            line_width=1.8,
-            annotation_text=f"1Y 중앙 PER {float(per_1y):.1f}x",
+            line_color="#eab308",
+            line_width=2.1,
+            annotation_text=f"<b>1Y 중앙 PER {float(per_1y):.1f}x</b>",
             annotation_position="bottom left",
+            annotation_font=dict(color="#eab308", size=12),
+            annotation_bgcolor="rgba(128, 128, 128, 0.14)",
+            annotation_borderpad=3,
             row=1,
             col=1,
             secondary_y=False,
@@ -559,7 +620,7 @@ def build_valuation_band_chart(
             y=sec_plot.round(2),
             name=second_label,
             mode="lines",
-            line=dict(color="#059669", width=2.2),
+            line=dict(color="#22c55e", width=2.8),
         ),
         row=2,
         col=1,
@@ -569,9 +630,10 @@ def build_valuation_band_chart(
         go.Scatter(
             x=ts["Date"],
             y=ts["Close"].round(2),
-            name="주가 ($, 하단)",
+            name="주가 ($)",
+            legendgroup="val_price",
             mode="lines",
-            line=dict(color="rgba(100, 116, 139, 0.55)", width=1.5),
+            line=dict(color="rgba(249, 115, 22, 0.88)", width=2.2),
             showlegend=False,
         ),
         row=2,
@@ -583,10 +645,13 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(second_5y_med),
             line_dash="dash",
-            line_color="#dc2626",
-            line_width=2.0,
-            annotation_text=f"5Y 중앙 {float(second_5y_med):.1f}x",
+            line_color="#ef4444",
+            line_width=2.3,
+            annotation_text=f"<b>5Y 중앙 {float(second_5y_med):.1f}x</b>",
             annotation_position="top left",
+            annotation_font=dict(color="#ef4444", size=12),
+            annotation_bgcolor="rgba(128, 128, 128, 0.14)",
+            annotation_borderpad=3,
             row=2,
             col=1,
             secondary_y=False,
@@ -595,14 +660,43 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(second_1y_med),
             line_dash="dot",
-            line_color="#d97706",
-            line_width=1.8,
-            annotation_text=f"1Y 중앙 {float(second_1y_med):.1f}x",
+            line_color="#eab308",
+            line_width=2.1,
+            annotation_text=f"<b>1Y 중앙 {float(second_1y_med):.1f}x</b>",
             annotation_position="bottom left",
+            annotation_font=dict(color="#eab308", size=12),
+            annotation_bgcolor="rgba(128, 128, 128, 0.14)",
+            annotation_borderpad=3,
             row=2,
             col=1,
             secondary_y=False,
         )
+
+    # Single non-duplicated legend reference items for 5Y & 1Y median lines
+    fig.add_trace(
+        go.Scatter(
+            x=[None],
+            y=[None],
+            name="5년 중앙값 기준선 (빨간 파선)",
+            mode="lines",
+            line=dict(color="#ef4444", width=2.3, dash="dash"),
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=[None],
+            y=[None],
+            name="1년 중앙값 기준선 (노란 점선)",
+            mode="lines",
+            line=dict(color="#eab308", width=2.1, dash="dot"),
+        ),
+        row=1,
+        col=1,
+        secondary_y=False,
+    )
 
     fig.update_yaxes(title_text="PER (배)", row=1, col=1, secondary_y=False)
     fig.update_yaxes(title_text="주가 ($)", row=1, col=1, secondary_y=True, showgrid=False)
@@ -610,11 +704,20 @@ def build_valuation_band_chart(
     fig.update_yaxes(title_text="주가 ($)", row=2, col=1, secondary_y=True, showgrid=False)
 
     fig.update_layout(
-        height=650,
+        height=700,
         template="plotly_white",
         hovermode="x unified",
-        margin=dict(l=50, r=50, t=55, b=40),
-        legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="left", x=0.0),
+        margin=dict(l=55, r=55, t=108, b=45),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.085,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(128, 128, 128, 0.08)",
+            bordercolor="rgba(148, 163, 184, 0.25)",
+            borderwidth=1,
+        ),
     )
     return fig
 
@@ -645,8 +748,8 @@ def build_technical_entry_chart(
                 low=df["Low"].round(2),
                 close=df["Close"].round(2),
                 name="일봉 캔들",
-                increasing_line_color="#16a34a",
-                decreasing_line_color="#64748b",
+                increasing_line_color="#22c55e",
+                decreasing_line_color="#94a3b8",
             )
         )
     else:
@@ -656,7 +759,7 @@ def build_technical_entry_chart(
                 y=df["Close"].round(2),
                 mode="lines",
                 name="종가 ($)",
-                line=dict(color="#0f172a", width=1.8),
+                line=dict(color="#f97316", width=2.4),
             )
         )
 
@@ -668,7 +771,7 @@ def build_technical_entry_chart(
                 y=df["BB40_upper"].round(2),
                 mode="lines",
                 name="BB(40,2) 상단",
-                line=dict(color="rgba(148, 163, 184, 0.65)", width=1.2, dash="dot"),
+                line=dict(color="rgba(148, 163, 184, 0.88)", width=1.5, dash="dot"),
             )
         )
     if "BB40_mid" in df.columns:
@@ -678,7 +781,7 @@ def build_technical_entry_chart(
                 y=df["BB40_mid"].round(2),
                 mode="lines",
                 name="BB(40,2) 중심선(40MA)",
-                line=dict(color="rgba(100, 116, 139, 0.65)", width=1.2, dash="dash"),
+                line=dict(color="rgba(168, 85, 247, 0.85)", width=1.6, dash="dash"),
             )
         )
 
@@ -690,7 +793,7 @@ def build_technical_entry_chart(
                 y=df["SMA_200"].round(2),
                 mode="lines",
                 name="200일 이동평균선 (파란선)",
-                line=dict(color="#2563eb", width=2.6),
+                line=dict(color="#3b82f6", width=3.0),
             )
         )
 
@@ -702,7 +805,7 @@ def build_technical_entry_chart(
                 y=df["BB40_lower"].round(2),
                 mode="lines",
                 name="볼린저밴드(40,2) 하단 (빨간선)",
-                line=dict(color="#dc2626", width=2.4),
+                line=dict(color="#ef4444", width=2.8),
             )
         )
 
@@ -721,9 +824,9 @@ def build_technical_entry_chart(
                     name=f"과거 목표 매수가 도달 ({len(touches)}일)",
                     marker=dict(
                         symbol="triangle-up",
-                        size=10,
-                        color="#f59e0b",
-                        line=dict(color="#78350f", width=1.0),
+                        size=11,
+                        color="#fbbf24",
+                        line=dict(color="#b45309", width=1.2),
                     ),
                     hovertemplate="<b>목표 매수가 도달</b><br>날짜: %{x|%Y-%m-%d}<br>하단 마커: $%{y:.2f}<extra></extra>",
                 )
@@ -732,14 +835,23 @@ def build_technical_entry_chart(
     fig.update_layout(
         title=dict(
             text=f"{ticker} 목표 매수가 차트 — 일봉 캔들 + 200일선(파란선) + 볼린저밴드(40,2) 하단(빨간선)",
-            y=0.97,
+            y=0.96,
         ),
-        height=620,
+        height=640,
         template="plotly_white",
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
-        margin=dict(l=50, r=40, t=80, b=65),
-        legend=dict(orientation="h", yanchor="top", y=-0.08, xanchor="left", x=0.0),
+        margin=dict(l=55, r=45, t=90, b=82),
+        legend=dict(
+            orientation="h",
+            yanchor="top",
+            y=-0.11,
+            xanchor="left",
+            x=0.0,
+            bgcolor="rgba(128, 128, 128, 0.08)",
+            bordercolor="rgba(148, 163, 184, 0.25)",
+            borderwidth=1,
+        ),
         xaxis=dict(
             rangeselector=dict(
                 buttons=[
@@ -1574,7 +1686,70 @@ with tab3:
         f"밴드 위치(%B) {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)}",
     )
 
-    st.markdown("#### ① 실적 3단계 추세 차트 (주가 + 분기 TTM 매출 · 마진율 · EBITDA/FCF)")
+    # Helper: Build live data-driven situational summaries for Sections ①, ②, ③
+    rev_yoy = sel_row.get("Rev_YoY_Pct")
+    om_curr = sel_row.get("Oper_Margin_Pct")
+    om_diff = sel_row.get("OM_YoY_Diff_Pct")
+    nm_curr = sel_row.get("Profit_Margin_Pct")
+    sma_diff = sel_row.get("SMA_200_diff_pct")
+    bb_pct_b = sel_row.get("BB40_pct_b")
+
+    if sel_track == "Financial":
+        cash_metric_str = (
+            f"TTM 순이익 <b>{_fmt_num(sel_row.get('TTM_Net_Income_B'), prefix='$', suffix='B')}</b> "
+            f"(YoY <b>{_fmt_signed_pct(sel_row.get('NI_YoY_Pct'))}</b>)"
+        )
+        cash_growing = pd.notna(sel_row.get("NI_YoY_Pct")) and float(sel_row.get("NI_YoY_Pct")) > 0
+    else:
+        cash_metric_str = (
+            f"TTM EBITDA <b>{_fmt_num(sel_row.get('TTM_EBITDA_B'), prefix='$', suffix='B')}</b> · "
+            f"FCF <b>{_fmt_num(sel_row.get('TTM_FCF_B'), prefix='$', suffix='B')}</b> "
+            f"(FCF YoY <b>{_fmt_signed_pct(sel_row.get('FCF_YoY_Pct'))}</b>)"
+        )
+        cash_growing = (
+            (pd.notna(sel_row.get("FCF_YoY_Pct")) and float(sel_row.get("FCF_YoY_Pct")) > 0)
+            or (pd.notna(sel_row.get("EBITDA_YoY_Pct")) and float(sel_row.get("EBITDA_YoY_Pct")) > 0)
+        )
+
+    if sel_row.get("Action_Signal") == ACTION_SIGNAL_LABELS["WARNING"] or (
+        pd.notna(rev_yoy) and float(rev_yoy) < 0 and pd.notna(om_diff) and float(om_diff) < 0
+    ):
+        s1_verdict = "⚠️ <b>현재 진단 — 실적 둔화 경계:</b> 매출 성장세와 이익률이 동반 둔화하고 있어 단순 저평가 착시(가치 함정) 여부를 우선 확인해야 합니다."
+    elif pd.notna(rev_yoy) and float(rev_yoy) > 0 and (cash_growing or (pd.notna(om_diff) and float(om_diff) >= -1.0)):
+        if pd.notna(sma_diff) and float(sma_diff) < 0:
+            s1_verdict = "🟢 <b>현재 진단 — 펀더멘털 견조 vs 주가 눌림목:</b> 본업 매출·현금창출력은 성장 중이나 주가는 장기 추세선 아래로 조정받아 괴리(매수 기회 후보)가 발생한 구간입니다."
+        else:
+            s1_verdict = "✅ <b>현재 진단 — 실적·주가 동행 우상향:</b> 외형 성장과 마진·현금창출력이 뒷받침되며 주가 상승을 정당화하고 있는 우량 성장 국면입니다."
+    else:
+        s1_verdict = "🟡 <b>현재 진단 — 실적 지표 혼조:</b> 매출 성장률·이익률·현금흐름 중 일부 지표가 둔화 또는 횡보 중이므로 다음 분기 마진 방어력을 점검하세요."
+
+    om_diff_str = f"{float(om_diff):+.1f}%p" if pd.notna(om_diff) else "N/A"
+    cash_label_hdr = "순이익" if sel_track == "Financial" else "EBITDA/FCF"
+    st.markdown(f"#### ① 실적 3단계 추세 차트 (주가 + 분기 TTM 매출 · 마진율 · {cash_label_hdr})")
+    _render_html(
+        f"""
+        <div class="chart-guide-box">
+            <div>
+                📌 <b>그래프 의미:</b> 계절성을 제거한 최근 4개 분기 합산(<b>TTM</b>) 기준으로
+                <b>1단 외형 성장(매출 막대)</b> → <b>2단 본업 수익성(이익률 선)</b> → <b>3단 실제 현금창출력({cash_label_hdr} 막대)</b>을
+                <b>주가(주황 실선·점선)</b>와 겹쳐 기업의 기초체력과 주가 간 괴리를 판별합니다.
+            </div>
+            <div style="margin-top:4px;">
+                🧭 <b>상황별 해석:</b>
+                <b>[매수 기회]</b> 매출·이익률·현금흐름이 우상향(또는 견조히 유지)되는데 주가만 하락하면 일시적 외부 노이즈에 의한 저가 매수 기회일 가능성이 높습니다.
+                반면 <b>[주의 구간]</b> 주가 하락과 함께 매출 역성장·마진율 연속 하락·FCF 급감이 동시에 나타나면 본업 경쟁력(해자) 훼손에 따른 '가치 함정'을 경계해야 합니다.
+            </div>
+            <div class="chart-guide-status">
+                📊 <b>{selected_ticker} 실측 수치:</b>
+                TTM 매출 <b>{_fmt_num(sel_row.get('TTM_Revenue_B'), prefix='$', suffix='B')}</b> (YoY <b>{_fmt_signed_pct(rev_yoy)}</b>) ·
+                영업이익률 <b>{_fmt_num(om_curr, suffix='%', decimals=1)}</b> (YoY <b>{om_diff_str}</b>) ·
+                순이익률 <b>{_fmt_num(nm_curr, suffix='%', decimals=1)}</b> ·
+                {cash_metric_str}<br/>
+                {s1_verdict}
+            </div>
+        </div>
+        """
+    )
     fig_earnings = build_earnings_trend_chart(
         ticker=selected_ticker,
         ttm_df=sel_hist.get("quarterly_ttm_df", pd.DataFrame()),
@@ -1583,7 +1758,57 @@ with tab3:
     )
     st.plotly_chart(fig_earnings, width="stretch", key=f"chart_earn_{selected_ticker}")
 
+    # Section ② explanation & live valuation status
+    per_disc_5y = sel_row.get("PER_5Y_Discount_Pct")
+    if sel_track == "Financial":
+        sec_mult_name = "PBR"
+        sec_curr_str = _fmt_num(sel_row.get("Current_PBR"), suffix="x")
+        sec_5y_str = _fmt_num(sel_row.get("PBR_5Y_Median"), suffix="x")
+        sec_disc_5y = sel_row.get("PBR_5Y_Discount_Pct")
+    else:
+        sec_mult_name = "EV/EBITDA"
+        sec_curr_str = _fmt_num(sel_row.get("Current_EV_EBITDA"), suffix="x", decimals=1)
+        sec_5y_str = _fmt_num(sel_row.get("EV_EBITDA_5Y_Median"), suffix="x", decimals=1)
+        sec_disc_5y = sel_row.get("EV_EBITDA_5Y_Discount_Pct")
+
+    p_d = float(per_disc_5y) if pd.notna(per_disc_5y) else np.nan
+    s_d = float(sec_disc_5y) if pd.notna(sec_disc_5y) else np.nan
+    if pd.notna(p_d) and pd.notna(s_d) and p_d >= 10.0 and s_d >= 10.0:
+        s2_verdict = f"🟢 <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(빨간 파선) 아래로 충분히 내려온 역사적 할인 구간입니다."
+    elif (pd.notna(p_d) and p_d > 0) or (pd.notna(s_d) and s_d > 0):
+        s2_verdict = f"🔵 <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 5년 장기 중앙값 아래에 위치해 밸류에이션 부담이 완화된 상태입니다."
+    elif (pd.notna(p_d) and p_d <= -15.0) and (pd.notna(s_d) and s_d <= -15.0):
+        s2_verdict = "🟠 <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 5년 중앙값보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다."
+    else:
+        s2_verdict = "⚪ <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다."
+
     st.markdown("#### ② 5년 / 1년 평균 밸류에이션 밴드 차트")
+    _render_html(
+        f"""
+        <div class="chart-guide-box">
+            <div>
+                📌 <b>그래프 의미:</b> 단순 주가 등락이 아니라 기업 이익·자산 대비 주가 배수인 <b>PER(파란선)</b>과
+                <b>{sec_mult_name}(초록선)</b>를 해당 종목의 <b>과거 5년 장기 중앙값(빨간 파선)</b> 및
+                <b>최근 1년 중앙값(노란 점선)</b>과 비교해 역사적 저평가·고평가 위치를 진단합니다.
+            </div>
+            <div style="margin-top:4px;">
+                🧭 <b>상황별 해석:</b>
+                <b>[저평가 구간]</b> 배수 실선이 <b>빨간 파선(5년 중앙값) 아래</b>에 있을수록 과거 평균 대비 싸게 거래되는 할인 구간입니다(할인율 <b>+</b>).
+                특히 일회성 비용으로 PER만 일시 상승했더라도 <b>{sec_mult_name}가 5년 중앙값 아래</b>라면 실질 현금창출력 기준 저평가 상태입니다.
+                <b>[고평가 구간]</b> 배수 선이 빨간 파선보다 크게 위에 있으면(할인율 <b>-</b>) 실적 둔화 시 배수 축소(디레이팅) 변동성에 유의해야 합니다.
+            </div>
+            <div class="chart-guide-status">
+                📊 <b>{selected_ticker} 실측 수치:</b>
+                현재 PER <b>{_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)}</b>
+                (5Y 중앙 <b>{_fmt_num(sel_row.get('PER_5Y_Median'), suffix='x', decimals=1)}</b>, 할인율 <b>{_fmt_signed_pct(per_disc_5y)}</b>) ·
+                현재 {sec_mult_name} <b>{sec_curr_str}</b>
+                (5Y 중앙 <b>{sec_5y_str}</b>, 할인율 <b>{_fmt_signed_pct(sec_disc_5y)}</b>) ·
+                선행 PER <b>{_fmt_num(sel_row.get('Fwd_PER'), suffix='x', decimals=1)}</b> (Fwd PEG <b>{_fmt_num(sel_row.get('Fwd_PEG'), decimals=2)}</b>)<br/>
+                {s2_verdict}
+            </div>
+        </div>
+        """
+    )
     fig_valuation = build_valuation_band_chart(
         ticker=selected_ticker,
         val_ts_df=sel_hist.get("valuation_ts_df", pd.DataFrame()),
@@ -1591,7 +1816,45 @@ with tab3:
     )
     st.plotly_chart(fig_valuation, width="stretch", key=f"chart_val_{selected_ticker}")
 
+    # Section ③ explanation & live technical entry status
+    below_sma200 = pd.notna(sma_diff) and float(sma_diff) < 0
+    near_bb_low = pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.15
+    if below_sma200 and near_bb_low:
+        s3_verdict = "🟢 <b>현재 진단 — 기계적 분할매수 타점 도달:</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다."
+    elif below_sma200 or (pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.25):
+        s3_verdict = "🔵 <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다."
+    elif pd.notna(bb_pct_b) and float(bb_pct_b) >= 0.85 and pd.notna(sma_diff) and float(sma_diff) > 10.0:
+        s3_verdict = "🟠 <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 부근(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다."
+    else:
+        s3_verdict = (
+            f"⏳ <b>현재 진단 — 상승 추세 내 타점 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, "
+            f"기계적 목표 매수가(<b>{_fmt_num(sel_row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>) 도달 시까지 가격 알림 설정 후 대기하는 구간입니다."
+        )
+
     st.markdown("#### ③ 목표 매수가 차트 (일봉 캔들 + 파란색 200일선 + 빨간색 볼린저밴드 40,2 하단)")
+    _render_html(
+        f"""
+        <div class="chart-guide-box">
+            <div>
+                📌 <b>그래프 의미:</b> 장기 평균 회귀 기준선인 <b>200일 이동평균선(파란 실선)</b>과 중기 과매도 극단치를 잡아내는
+                <b>볼린저밴드(40일, 2표준편차) 하단선(빨간 실선)</b>을 결합하여, 감정적 추격 매수를 막고 통계적으로 유리한 <b>기계적 분할매수 타점</b>을 제시합니다.
+            </div>
+            <div style="margin-top:4px;">
+                🧭 <b>상황별 해석:</b>
+                <b>[강력 분할매수 구간 · 노란 ▲ 마커]</b> 우량 기업의 종가가 <b>파란 200일선 아래</b>로 내려온 상태에서 저가가 <b>빨간 볼린저 하단선에 닿거나 이탈(%B ≤ 0.15)</b>할 때가 장기 조정과 단기 투매가 겹치는 핵심 매수 타점입니다(차트의 <b>▲ 마커</b>로 과거 동일 신호 발생 시 반등 여부를 즉시 검증 가능).
+                반대로 캔들이 파란 200일선 훨씬 위·볼린저 상단 점선 부근에 있을 때는 신규 추격 매수를 자제합니다.
+            </div>
+            <div class="chart-guide-status">
+                📊 <b>{selected_ticker} 실측 수치:</b>
+                현재가 <b>{_fmt_num(sel_row.get('Close'), prefix='$')}</b> ·
+                ① 200일선 목표가 <b>{_fmt_num(sel_row.get('Target_SMA200'), prefix='$')}</b> (현재가 대비 <b>{_fmt_signed_pct(sma_diff)}</b>) ·
+                ② 볼린저(40,2) 하단 목표가 <b>{_fmt_num(sel_row.get('Target_BB40_Lower'), prefix='$')}</b> (밴드 위치 %B <b>{_fmt_num(bb_pct_b, decimals=2)}</b>) ·
+                동시 충족 목표 매수가 <b>{_fmt_num(sel_row.get('Mechanical_Buy_Trigger'), prefix='$')}</b> (괴리율 <b>{_fmt_signed_pct(sel_row.get('Distance_To_Trigger_Pct'))}</b>)<br/>
+                {s3_verdict}
+            </div>
+        </div>
+        """
+    )
     fig_tech = build_technical_entry_chart(
         ticker=selected_ticker,
         price_df=sel_hist.get("price_df", pd.DataFrame()),
