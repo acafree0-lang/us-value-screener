@@ -54,13 +54,137 @@ CUSTOM_CSS = """
         padding-top: 1.3rem;
         padding-bottom: 2.5rem;
     }
+    /* Global Typography Hierarchy & Light/Dark Contrast */
+    h1 {
+        font-size: 1.85rem !important;
+        font-weight: 800 !important;
+        letter-spacing: -0.02em;
+        color: var(--text-color) !important;
+    }
+    .stTabs [data-baseweb="tab-list"] button p {
+        font-size: 0.96rem !important;
+        font-weight: 700 !important;
+    }
+    .stTabs h3 {
+        font-size: 1.12rem !important;
+        font-weight: 700 !important;
+        color: var(--text-color) !important;
+    }
+    .stTabs h4 {
+        font-size: 1.02rem !important;
+        font-weight: 700 !important;
+        color: var(--text-color) !important;
+    }
+    [data-testid="stCaptionContainer"],
+    [data-testid="stCaptionContainer"] p,
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
+    [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+        color: var(--text-color) !important;
+        opacity: 0.84 !important;
+        font-size: 0.84rem !important;
+        line-height: 1.48 !important;
+    }
+    [data-testid="stSidebar"] label,
+    [data-testid="stSidebar"] p {
+        color: var(--text-color);
+    }
+    [data-testid="stSidebar"] h2 {
+        font-size: 1.18rem !important;
+        font-weight: 800 !important;
+        color: var(--text-color) !important;
+    }
+    [data-testid="stSidebar"] h3 {
+        font-size: 1.00rem !important;
+        font-weight: 700 !important;
+        color: var(--text-color) !important;
+    }
+    [data-testid="stMetricLabel"] p {
+        font-size: 0.84rem !important;
+        font-weight: 600 !important;
+        color: var(--text-color) !important;
+        opacity: 0.88 !important;
+    }
+    [data-testid="stMetricValue"] {
+        font-size: 1.28rem !important;
+        font-weight: 700 !important;
+    }
+
+    /* Unified Stage 1~3 Headers */
+    .tier-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 18px 0 10px 0;
+        padding-bottom: 6px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+    }
+    .tier-title {
+        font-size: 1.30rem;
+        font-weight: 800;
+        line-height: 1.3;
+        color: var(--text-color);
+        letter-spacing: -0.01em;
+    }
+    .group-header {
+        font-size: 0.94rem;
+        font-weight: 700;
+        color: var(--text-color);
+        margin: 10px 0 6px 0;
+    }
+
+    /* High-Contrast Top Strategy Banner */
+    .action-banner {
+        border-radius: 12px;
+        padding: 15px 19px;
+        margin-bottom: 16px;
+        border: 1px solid #94a3b8;
+        color: #0f172a;
+    }
+    .banner-red { background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%); border-left: 6px solid #dc2626; }
+    .banner-purple { background: linear-gradient(135deg, #faf5ff 0%, #eff6ff 100%); border-left: 6px solid #7c3aed; }
+    .banner-blue { background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%); border-left: 6px solid #2563eb; }
+    .banner-orange { background: linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%); border-left: 6px solid #ea580c; }
+    .banner-yellow { background: linear-gradient(135deg, #fffbeb 0%, #fefce8 100%); border-left: 6px solid #d97706; }
+    .banner-green { background: linear-gradient(135deg, #f0fdf4 0%, #f8fafc 100%); border-left: 6px solid #16a34a; }
+    .banner-title {
+        font-size: 1.12rem;
+        font-weight: 800;
+        color: #0f172a;
+    }
+    .banner-budget {
+        font-size: 0.94rem;
+        font-weight: 800;
+        color: #0f172a;
+        background: #ffffff;
+        padding: 5px 12px;
+        border-radius: 8px;
+        border: 1px solid #94a3b8;
+    }
+    .banner-guide {
+        font-size: 0.90rem;
+        color: #0f172a;
+        margin-top: 8px;
+        font-weight: 500;
+        line-height: 1.5;
+    }
+    .banner-meta-row {
+        margin-top: 7px;
+        font-size: 0.82rem;
+        color: #1e293b;
+        line-height: 1.45;
+    }
+
+    /* High-Contrast Macro & Timing Cards */
     .macro-card {
-        background: rgba(248, 250, 252, 0.9);
-        border: 1px solid #e2e8f0;
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
         border-radius: 10px;
-        padding: 11px 13px;
+        padding: 12px 14px;
         margin-bottom: 10px;
-        min-height: 126px;
+        min-height: 136px;
+        color: #0f172a;
     }
     .macro-card-red { border-left: 4px solid #dc2626; background: #fef2f2; }
     .macro-card-yellow { border-left: 4px solid #d97706; background: #fffbeb; }
@@ -69,9 +193,9 @@ CUSTOM_CSS = """
     .macro-card-orange { border-left: 4px solid #ea580c; background: #fff7ed; }
     .macro-card-redblue { border-left: 4px solid #dc2626; border-right: 4px solid #2563eb; background: linear-gradient(135deg, #fef2f2 0%, #eff6ff 100%); }
     .macro-title {
-        font-size: 0.81rem;
-        font-weight: 600;
-        color: #334155;
+        font-size: 0.88rem;
+        font-weight: 700;
+        color: #0f172a;
         display: flex;
         justify-content: space-between;
         align-items: center;
@@ -80,120 +204,125 @@ CUSTOM_CSS = """
     }
     .freq-tag {
         display: inline-block;
-        font-size: 0.70rem;
+        font-size: 0.74rem;
         font-weight: 700;
-        color: #475569;
-        background: #e2e8f0;
+        color: #0f172a;
+        background: #cbd5e1;
         border-radius: 4px;
-        padding: 1px 5px;
-        margin-right: 4px;
+        padding: 1px 6px;
+        margin-right: 5px;
     }
     .bottom-pill {
         display: inline-block;
-        font-size: 0.72rem;
+        font-size: 0.74rem;
         font-weight: 700;
-        color: #1d4ed8;
+        color: #1e3a8a;
         background: #dbeafe;
-        border: 1px solid #93c5fd;
+        border: 1px solid #60a5fa;
         border-radius: 999px;
         padding: 1px 7px;
         margin-left: 4px;
     }
     .lock-pill {
         display: inline-block;
-        font-size: 0.74rem;
+        font-size: 0.78rem;
         font-weight: 700;
-        color: #991b1b;
+        color: #7f1d1d;
         background: #fee2e2;
-        border: 1px solid #fca5a5;
+        border: 1px solid #f87171;
         border-radius: 6px;
-        padding: 2px 7px;
-        margin-top: 4px;
+        padding: 3px 8px;
+        margin-top: 5px;
     }
     .macro-val {
-        font-size: 1.16rem;
-        font-weight: 700;
+        font-size: 1.22rem;
+        font-weight: 800;
         color: #0f172a;
-        margin: 5px 0 2px 0;
+        margin: 6px 0 3px 0;
     }
     .macro-sub {
-        font-size: 0.74rem;
-        color: #64748b;
-        line-height: 1.35;
+        font-size: 0.80rem;
+        color: #1e293b;
+        line-height: 1.42;
     }
-    .action-banner {
-        border-radius: 12px;
-        padding: 15px 19px;
-        margin-bottom: 16px;
-        border: 1px solid #cbd5e1;
+    .macro-sub-muted {
+        font-size: 0.78rem;
+        color: #334155;
+        line-height: 1.40;
     }
-    .banner-red { background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%); border-left: 6px solid #dc2626; }
-    .banner-purple { background: linear-gradient(135deg, #faf5ff 0%, #eff6ff 100%); border-left: 6px solid #7c3aed; }
-    .banner-blue { background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%); border-left: 6px solid #2563eb; }
-    .banner-orange { background: linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%); border-left: 6px solid #ea580c; }
-    .banner-yellow { background: linear-gradient(135deg, #fffbeb 0%, #fefce8 100%); border-left: 6px solid #d97706; }
-    .banner-green { background: linear-gradient(135deg, #f0fdf4 0%, #f8fafc 100%); border-left: 6px solid #16a34a; }
+
+    /* Badges & Chips */
     .chip-warn {
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.75rem;
+        font-size: 0.78rem;
         font-weight: 600;
         margin: 3px 5px 0 0;
-        background: #fff1f2;
-        color: #9f1239;
-        border: 1px solid #fecdd3;
+        background: #ffe4e6;
+        color: #881337;
+        border: 1px solid #fda4af;
     }
     .chip-btm {
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.75rem;
+        font-size: 0.78rem;
         font-weight: 600;
         margin: 3px 5px 0 0;
-        background: #eff6ff;
-        color: #1e40af;
-        border: 1px solid #bfdbfe;
+        background: #dbeafe;
+        color: #1e3a8a;
+        border: 1px solid #93c5fd;
     }
     .chip-tag {
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.75rem;
+        font-size: 0.78rem;
         font-weight: 600;
         margin: 3px 5px 0 0;
-        background: #f1f5f9;
-        color: #334155;
-        border: 1px solid #cbd5e1;
+        background: #e2e8f0;
+        color: #0f172a;
+        border: 1px solid #94a3b8;
     }
-    .tier-header {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        margin: 8px 0 8px 0;
-    }
-    .gate-badge-green { background: #dcfce7; color: #14532d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-yellow { background: #fef3c7; color: #78350f; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-red { background: #fee2e2; color: #7f1d1d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-turn { background: #ede9fe; color: #5b21b6; border: 1px solid #c4b5fd; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; margin-left: 6px; }
+    .gate-badge-green { background: #dcfce7; color: #14532d; border: 1px solid #86efac; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
+    .gate-badge-yellow { background: #fef3c7; color: #78350f; border: 1px solid #fcd34d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
+    .gate-badge-red { background: #fee2e2; color: #7f1d1d; border: 1px solid #fca5a5; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
+    .gate-badge-turn { background: #ede9fe; color: #4c1d95; border: 1px solid #a78bfa; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; margin-left: 6px; }
     .scale-pill {
         display: inline-block;
-        padding: 2px 9px;
+        padding: 3px 9px;
         border-radius: 6px;
-        font-size: 0.77rem;
+        font-size: 0.78rem;
         font-weight: 700;
         background: #dbeafe;
         color: #1e3a8a;
+        border: 1px solid #93c5fd;
         margin-top: 5px;
     }
+
+    /* High-Contrast Stock Pick Cards */
     .pick-card {
-        border: 1px solid #cbd5e1;
+        box-sizing: border-box;
+        overflow: hidden;
+        border: 1px solid #94a3b8;
         border-radius: 12px;
-        padding: 15px 17px;
+        padding: 16px 18px;
         margin-bottom: 14px;
         background: #ffffff;
+        color: #0f172a;
+    }
+    .pick-header-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 8px 12px;
+    }
+    .pick-score-box {
+        text-align: right;
+        margin-left: auto;
+        max-width: 100%;
     }
     .pick-card-buy {
         border-top: 4px solid #16a34a;
@@ -207,31 +336,102 @@ CUSTOM_CSS = """
         border-top: 4px solid #f59e0b;
         background: #fffdf7;
     }
-    .target-box {
-        background: #f8fafc;
-        border: 1px dashed #94a3b8;
-        border-radius: 8px;
-        padding: 8px 11px;
-        margin: 8px 0;
-        font-size: 0.85rem;
+    .pick-ticker {
+        font-size: 1.20rem;
+        font-weight: 800;
+        color: #0f172a;
+    }
+    .pick-company {
+        font-size: 0.92rem;
+        font-weight: 600;
         color: #1e293b;
+        margin-left: 6px;
+    }
+    .pick-meta {
+        font-size: 0.81rem;
+        color: #334155;
+        margin-top: 3px;
+    }
+    .pick-score {
+        font-size: 1.24rem;
+        font-weight: 800;
+        color: #1d4ed8;
+    }
+    .pick-score-sub {
+        font-size: 0.79rem;
+        color: #334155;
+        font-weight: 600;
+    }
+    .pick-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        gap: 8px;
+        margin-top: 10px;
+        font-size: 0.86rem;
+        color: #0f172a;
+        line-height: 1.45;
+    }
+    .target-box {
+        background: #f1f5f9;
+        border: 1px solid #94a3b8;
+        border-radius: 8px;
+        padding: 9px 12px;
+        margin: 10px 0 2px 0;
+        font-size: 0.86rem;
+        color: #0f172a;
+        line-height: 1.45;
     }
     .chart-guide-box {
-        background: rgba(59, 130, 246, 0.07);
-        border: 1px solid rgba(148, 163, 184, 0.32);
+        background: rgba(59, 130, 246, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.38);
         border-left: 4px solid #3b82f6;
         border-radius: 10px;
-        padding: 11px 15px;
+        padding: 12px 15px;
         margin: 4px 0 12px 0;
-        font-size: 0.85rem;
+        font-size: 0.86rem;
         line-height: 1.55;
-        color: inherit;
+        color: var(--text-color);
     }
     .chart-guide-status {
         margin-top: 7px;
         padding-top: 7px;
-        border-top: 1px dashed rgba(148, 163, 184, 0.35);
-        font-size: 0.84rem;
+        border-top: 1px dashed rgba(148, 163, 184, 0.42);
+        font-size: 0.85rem;
+        color: var(--text-color);
+    }
+
+    /* Scoreboard Column Legend Cards (Light & Dark Adaptive) */
+    .legend-card {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.42);
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        color: var(--text-color);
+    }
+    .legend-cat {
+        font-size: 0.95rem;
+        font-weight: 800;
+        color: var(--text-color);
+        margin-bottom: 8px;
+        padding-bottom: 5px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+    }
+    .legend-item {
+        font-size: 0.83rem;
+        line-height: 1.52;
+        color: var(--text-color);
+        margin-bottom: 4px;
+    }
+    .legend-col {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.79rem;
+        font-weight: 700;
+        padding: 1px 6px;
+        border-radius: 4px;
+        background: rgba(148, 163, 184, 0.24);
+        color: var(--text-color);
+        margin-right: 6px;
     }
 </style>
 """
@@ -1042,21 +1242,21 @@ _render_html(
     f"""
     <div class="action-banner {banner_cls}">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
-            <div style="font-size:1.14rem; font-weight:800; color:#0f172a;">
+            <div class="banner-title">
                 🧭 오늘의 투자 전략: {tactical_details.get('action_badge', '🟢 정상 구간 — 기존 보유 및 적립 유지')}
             </div>
-            <div style="font-size:0.95rem; font-weight:800; color:#1e293b; background:rgba(255,255,255,0.82); padding:4px 12px; border-radius:8px; border:1px solid #cbd5e1;">
+            <div class="banner-budget">
                 💰 권장 매수 금액: <span style="color:#1d4ed8;">{scale_label}</span>
             </div>
         </div>
-        <div style="font-size:0.90rem; color:#1e293b; margin-top:8px; font-weight:500; line-height:1.48;">
+        <div class="banner-guide">
             📌 <b>전략 안내:</b> {tactical_details.get('one_line_guide', '')}
         </div>
         {f'<div style="margin-top:7px;">{sub_tags_html}</div>' if sub_tags_html else ''}
-        <div style="margin-top:8px; font-size:0.78rem; color:#475569;">
+        <div class="banner-meta-row">
             <b>주의·경고 지표:</b> {warn_chips_html}
         </div>
-        <div style="margin-top:4px; font-size:0.78rem; color:#475569;">
+        <div class="banner-meta-row" style="margin-top:5px;">
             <b>고점 통과·분할매수 신호:</b> {btm_chips_html}
         </div>
     </div>
@@ -1083,12 +1283,12 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         else ""
     )
     cooldown_html = (
-        f'<div class="macro-sub" style="color:#b45309; font-weight:600; margin-top:2px;">⏱️ {card["cooldown_note"]}</div>'
+        f'<div class="macro-sub" style="color:#92400e; font-weight:700; margin-top:3px;">⏱️ {card["cooldown_note"]}</div>'
         if card.get("cooldown_note")
         else ""
     )
     btm_note_html = (
-        f'<div class="macro-sub" style="color:#1d4ed8; font-weight:600; margin-top:2px;">🔵 {card["bottom_note"]}</div>'
+        f'<div class="macro-sub" style="color:#1e3a8a; font-weight:700; margin-top:3px;">🔵 {card["bottom_note"]}</div>'
         if card.get("is_bottom_signal") and card.get("bottom_note") and card.get("group") in ("A", "B")
         else ""
     )
@@ -1097,11 +1297,11 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         <div class="macro-card {cls}">
             <div class="macro-title">
                 <span><span class="freq-tag">{card['frequency']}</span>{card['name']}</span>
-                <span>{card['status_label']}{btm_html}</span>
+                <span style="color:#0f172a;">{card['status_label']}{btm_html}</span>
             </div>
             <div class="macro-val">{card['display_value']}</div>
-            <div class="macro-sub"><b>{card['delta_text']}</b> · 기준일 {card['as_of']} · {card['source']}</div>
-            <div class="macro-sub" style="margin-top:3px;">{card['interpretation']}</div>
+            <div class="macro-sub-muted"><b>{card['delta_text']}</b> · 기준일 {card['as_of']} · {card['source']}</div>
+            <div class="macro-sub" style="margin-top:4px;">{card['interpretation']}</div>
             {btm_note_html}
             {cooldown_html}
             {lock_html}
@@ -1126,7 +1326,7 @@ turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 고점 통과
 _render_html(
     f"""
     <div class="tier-header">
-        <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
+        <div class="tier-title">
             🛡️ 1단계: 거시경제 점검
         </div>
         <div>
@@ -1137,14 +1337,14 @@ _render_html(
     """
 )
 
-st.caption("**그룹 A — 채권 · 신용 위험 (High Yield Spread · MOVE · 10년물 Term Premium)**")
+_render_html('<div class="group-header">그룹 A — 채권 · 신용 위험 (High Yield Spread · MOVE · 10년물 Term Premium)</div>')
 ga_cols = st.columns(3)
 for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
     if key in macro_details:
         with ga_cols[idx]:
             _render_indicator_card(macro_details[key])
 
-st.caption("**그룹 B — 금융 여건 · 고용 · 물가 추세 (NFCI · Sahm Rule · PPI vs CPI)**")
+_render_html('<div class="group-header">그룹 B — 금융 여건 · 고용 · 물가 추세 (NFCI · Sahm Rule · PPI vs CPI)</div>')
 gb_cols = st.columns(3)
 for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
     if key in macro_details:
@@ -1154,8 +1354,8 @@ for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
 # --- Section 2: 2단계: 시장 타이밍 ---
 _render_html(
     """
-    <div class="tier-header" style="margin-top:6px;">
-        <div style="font-size:1.06rem; font-weight:800; color:#0f172a;">
+    <div class="tier-header">
+        <div class="tier-title">
             🎯 2단계: 시장 타이밍
         </div>
     </div>
@@ -1172,7 +1372,15 @@ for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
             )
 
 st.divider()
-st.markdown("### 💎 3단계: 우량 저평가 종목 선별")
+_render_html(
+    """
+    <div class="tier-header">
+        <div class="tier-title">
+            💎 3단계: 우량 저평가 종목 선별
+        </div>
+    </div>
+    """
+)
 
 # ---------------------------------------------------------------------------
 # Main 3-Tab Interface
@@ -1222,28 +1430,28 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     elif is_overheated:
         macro_alloc_html = '<div class="lock-pill" style="background:#ffedd5;color:#9a3412;border-color:#fdba74;">🟠 단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</div>'
     else:
-        macro_alloc_html = f'<div class="scale-pill" style="background:#f1f5f9;color:#334155;">💰 목표 매수가 도달 시 권장 매수 금액: {scale_label}</div>'
+        macro_alloc_html = f'<div class="scale-pill" style="background:#e2e8f0;color:#0f172a;border-color:#94a3b8;">💰 목표 매수가 도달 시 권장 매수 금액: {scale_label}</div>'
 
     _render_html(
         f"""
         <div class="pick-card {card_cls}">
-            <div style="display:flex; justify-content:space-between; align-items:flex-start;">
-                <div>
-                    <span style="font-size:1.22rem; font-weight:800; color:#0f172a;">{sym}</span>
-                    <span style="font-size:0.92rem; color:#475569; margin-left:6px;">{row.get('Company', '')}</span>
-                    <div style="font-size:0.78rem; color:#64748b; margin-top:2px;">
+            <div class="pick-header-row">
+                <div style="min-width:0; flex:1 1 220px;">
+                    <span class="pick-ticker">{sym}</span>
+                    <span class="pick-company">{row.get('Company', '')}</span>
+                    <div class="pick-meta">
                         {row.get('Sector', '')} · {track_kr} · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
                     </div>
                     {macro_alloc_html}
                 </div>
-                <div style="text-align:right;">
-                    <div style="font-size:1.25rem; font-weight:800; color:#1d4ed8;">{row['Total_Score']:.1f}점</div>
-                    <div style="font-size:0.75rem; color:#475569;">
+                <div class="pick-score-box">
+                    <div class="pick-score">{row['Total_Score']:.1f}점</div>
+                    <div class="pick-score-sub">
                         우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 매수가 근접 {row['Timing_Score']:.1f}/20
                     </div>
                 </div>
             </div>
-            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:8px; margin-top:10px; font-size:0.84rem; color:#1e293b;">
+            <div class="pick-grid">
                 <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (올해 수익률 {_fmt_signed_pct(row.get('Perf_YTD_Pct'))})</div>
                 <div>📉 <b>현재 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | 밴드 위치(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
                 <div>📊 <b>5년 평균 PER 비교:</b> 현재 {_fmt_num(row.get('Current_PER'), suffix='배')} (5년 평균 {_fmt_num(row.get('PER_5Y_Median'), suffix='배')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
@@ -1348,82 +1556,6 @@ with tab1:
         for idx, (_, wl_row) in enumerate(watchlist_df.iterrows()):
             with wl_cols[idx % 2]:
                 _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="wl")
-
-    # Section C: All remaining companies after Section A & Section B, ordered by Total_Score descending
-    remaining_df = (
-        scored_df[
-            ~scored_df["Action_Signal"].isin(
-                [ACTION_SIGNAL_LABELS["STRONG_BUY"], ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]]
-            )
-        ]
-        .sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False])
-        .copy()
-    )
-
-    st.divider()
-    st.markdown(f"### ⚪ Section C. 나머지 유니버스 종목 리스트 — 점수순 ({len(remaining_df)}종목)")
-    st.caption("Section A(강력 분할매수) 및 Section B(저평가 우량 Top 5)를 제외한 나머지 종목들의 종합 점수 내림차순 리스트입니다.")
-
-    if remaining_df.empty:
-        st.caption("나머지 종목이 없습니다.")
-    else:
-        rem_list_df = pd.DataFrame(
-            {
-                "전체순위": remaining_df["Rank"].map(lambda r: f"{int(r)}위"),
-                "티커": remaining_df["Ticker"],
-                "기업명": remaining_df["Company"],
-                "섹터": remaining_df["Sector"],
-                "지수": remaining_df["Index_Tag"],
-                "총점": remaining_df["Total_Score"],
-                "우량(40)": remaining_df["Quality_Score"],
-                "저평가(40)": remaining_df["Valuation_Score"],
-                "매수가근접(20)": remaining_df["Timing_Score"],
-                "현재가": remaining_df["Close"],
-                "200일선 목표가": remaining_df["Target_SMA200"],
-                "볼린저하단 목표가": remaining_df["Target_BB40_Lower"],
-                "현재 PER": remaining_df["Current_PER"],
-                "5Y PER 할인율": remaining_df["PER_5Y_Discount_Pct"],
-                "시그널": remaining_df["Action_Signal"].map(_display_signal),
-            }
-        )
-
-        def _style_rem_score(val: Any) -> str:
-            if pd.isna(val):
-                return ""
-            v = float(val)
-            if v >= 75:
-                return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
-            if v >= 60:
-                return "background-color: #f0fdf4; color: #166534; font-weight: 600;"
-            if v < 45:
-                return "color: #991b1b;"
-            return "font-weight: 600;"
-
-        def _style_rem_sig(val: Any) -> str:
-            if "주의" in str(val):
-                return "background-color: #fee2e2; color: #7f1d1d; font-weight: 700;"
-            return "color: #475569;"
-
-        styled_rem = (
-            rem_list_df.style.map(_style_rem_score, subset=["총점"])
-            .map(_style_rem_sig, subset=["시그널"])
-            .format(
-                {
-                    "총점": "{:.1f}점",
-                    "우량(40)": "{:.1f}",
-                    "저평가(40)": "{:.1f}",
-                    "매수가근접(20)": "{:.1f}",
-                    "현재가": "${:,.2f}",
-                    "200일선 목표가": "${:,.2f}",
-                    "볼린저하단 목표가": "${:,.2f}",
-                    "현재 PER": "{:.1f}x",
-                    "5Y PER 할인율": "{:+.1f}%",
-                },
-                na_rep="-",
-            )
-        )
-        list_height = min(36 * (len(rem_list_df) + 1) + 12, 1380)
-        st.dataframe(styled_rem, width="stretch", height=list_height, hide_index=True)
 
     if not warnings_df.empty:
         st.divider()
@@ -1539,7 +1671,7 @@ with tab2:
         if v >= 65:
             return "background-color: #f0fdf4; color: #166534; font-weight: 600;"
         if v < 45:
-            return "background-color: #fef2f2; color: #991b1b;"
+            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
         return ""
 
     def _style_discount(val: Any) -> str:
@@ -1547,9 +1679,9 @@ with tab2:
             return ""
         v = float(val)
         if v >= 15:
-            return "color: #15803d; font-weight: 700;"
+            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
         if v <= -15:
-            return "color: #b91c1c;"
+            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
         return ""
 
     def _style_sma_diff(val: Any) -> str:
@@ -1612,6 +1744,90 @@ with tab2:
         )
     with info_col:
         st.caption("💡 5Y PER 할인율 양수(+)는 5년 역사적 중앙값 대비 저평가 할인율을, 음수(-)는 고평가 프리미엄을 의미합니다.")
+
+    SCOREBOARD_COLUMN_GUIDE: list[tuple[str, list[tuple[str, str]]]] = [
+        (
+            "① 종목 기본 · 종합 평가",
+            [
+                ("Rank", "전체 유니버스 내 종합 점수 순위 (1위가 최상위)"),
+                ("Ticker", "미국 증시 종목 코드 (예: AAPL, MSFT)"),
+                ("Company", "기업명"),
+                ("Index_Tag", "소속 지수 (BOTH: S&P 500·Nasdaq-100 동시 편입, SP500, NDX100, CUSTOM: 수동 추가)"),
+                ("Sector", "산업 섹터 (IT, 금융, 헬스케어 등)"),
+                ("Track", "평가 방식 (Standard: 일반기업, Financial: 은행·보험·자산운용 금융주)"),
+                ("Action_Signal", "현재 투자 판단 신호 (강력 분할매수 / 저평가 우량 Top 5 / 보유·관망 / 실적 하향 주의)"),
+                ("Total_Score", "종합 점수 (100점 만점 = 우량도 + 저평가 + 매수가 근접도)"),
+                ("Quality_Score", "기업 우량도 및 실적 추세 점수 (기본 40점 만점)"),
+                ("Valuation_Score", "과거 5년·1년 평균 대비 역사적 저평가 점수 (기본 40점 만점)"),
+                ("Timing_Score", "목표 매수가(200일선·볼린저 하단) 근접도 점수 (기본 20점 만점)"),
+            ],
+        ),
+        (
+            "② 주가 · 목표 매수가 · 차트 위치",
+            [
+                ("Close", "최근 종가 (미국 달러 기준)"),
+                ("Target_SMA200", "200일 이동평균선 가격 (장기 추세 기준 1차 목표 매수가)"),
+                ("Target_BB40_Lower", "볼린저밴드(40일, 2표준편차) 하단 가격 (단기 과매도 기준 목표 매수가)"),
+                ("SMA_200_diff_pct", "현재 주가와 200일선 간 이격률 (음수 -일수록 200일선 아래에서 거래 중)"),
+                ("BB40_pct_b", "볼린저밴드(40,2) 내 주가 위치 (0.0 이하이면 하단선 이탈 과매도, 1.0 이상이면 상단선 돌파)"),
+            ],
+        ),
+        (
+            "③ 역사적 밸류에이션 — PER · EV/EBITDA · PBR",
+            [
+                ("Current_PER", "현재 주가수익비율 (최근 12개월 순이익 대비 주가 배수)"),
+                ("PER_5Y_Median", "최근 5년간 PER 중앙값 (해당 기업의 평소 적정 PER 기준선)"),
+                ("PER_5Y_Discount_Pct", "5년 중앙값 대비 PER 할인율 (양수 +는 평소보다 저렴, 음수 -는 고평가)"),
+                ("Current_EV_EBITDA", "현재 기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
+                ("EV_EBITDA_5Y_Median", "최근 5년간 EV/EBITDA 중앙값"),
+                ("EV_EBITDA_5Y_Discount_Pct", "5년 중앙값 대비 EV/EBITDA 할인율 (양수 +일수록 저평가)"),
+                ("Current_PBR", "현재 주가순자산비율 (자기자본 대비 주가 배수, 금융주 핵심 지표)"),
+                ("PBR_5Y_Median", "최근 5년간 PBR 중앙값"),
+                ("Fwd_PER", "향후 12개월 예상 실적 기준 선행 PER (현재 PER보다 낮으면 이익 성장 기대)"),
+                ("Fwd_PEG", "선행 PER을 이익 성장률로 나눈 값 (1.5 이하이면 성장성 대비 저평가)"),
+            ],
+        ),
+        (
+            "④ 수익성 · 성장성 핵심 지표",
+            [
+                ("ROE_Pct", "자기자본이익률 (%) — 주주 자본으로 얼마나 효율적으로 이익을 내는지 표시"),
+                ("ROIC_Pct", "투하자본이익률 (%) — 기업이 투입한 전체 자본 대비 영업이익 효율성"),
+                ("Oper_Margin_Pct", "영업이익률 (%) — 매출 중 본업 영업이익이 차지하는 비율"),
+                ("Rev_YoY_Pct", "최근 12개월(TTM) 매출액의 전년 동기 대비 성장률 (%)"),
+            ],
+        ),
+    ]
+
+    with st.expander("📖 스코어보드 전체 칼럼 설명 (초보자 가이드)", expanded=True):
+        present_cols = list(view_df.columns)
+        documented_cols: set[str] = set()
+        cards_to_render: list[tuple[str, list[tuple[str, str]]]] = []
+
+        for cat_title, col_items in SCOREBOARD_COLUMN_GUIDE:
+            active_items = [(col, desc) for col, desc in col_items if col in present_cols]
+            if active_items:
+                cards_to_render.append((cat_title, active_items))
+                documented_cols.update(col for col, _ in active_items)
+
+        extra_cols = [c for c in present_cols if c not in documented_cols]
+        if extra_cols:
+            cards_to_render.append(("⑤ 기타 지표", [(c, f"{c} 지표") for c in extra_cols]))
+
+        leg_cols = st.columns(2)
+        for idx, (cat_title, col_items) in enumerate(cards_to_render):
+            items_html = "".join(
+                f'<div class="legend-item"><span class="legend-col">{col}</span>{desc}</div>'
+                for col, desc in col_items
+            )
+            with leg_cols[idx % 2]:
+                _render_html(
+                    f"""
+                    <div class="legend-card">
+                        <div class="legend-cat">{cat_title} ({len(col_items)}개)</div>
+                        {items_html}
+                    </div>
+                    """
+                )
 
 
 # ===========================================================================
@@ -1874,7 +2090,7 @@ with tab3:
             for item in news_items:
                 title_txt = item["title"].replace("[", "(").replace("]", ")")
                 if item.get("url"):
-                    st.markdown(f"- **[{title_txt}]({item['url']})**  \n  <span style='font-size:0.78rem;color:#64748b;'>{item.get('publisher', '')} · {item.get('published_at', '')}</span>", unsafe_allow_html=True)
+                    st.markdown(f"- **[{title_txt}]({item['url']})**  \n  <span style='font-size:0.82rem;color:var(--text-color);opacity:0.80;'>{item.get('publisher', '')} · {item.get('published_at', '')}</span>", unsafe_allow_html=True)
                 else:
                     st.markdown(f"- **{title_txt}** ({item.get('publisher', '')} · {item.get('published_at', '')})")
 
