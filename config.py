@@ -272,8 +272,8 @@ SIGNAL_THRESHOLDS: dict[str, float] = {
 
 ACTION_SIGNAL_LABELS: dict[str, str] = {
     "WARNING": "⚠️ 실적 하향 주의",
-    "STRONG_BUY": "🟢 강력 분할매수 (타점 도달)",
-    "WATCHLIST_TOP5": "👀 저평가 우량 Top 5 (타점 대기)",
+    "STRONG_BUY": "🟢 강력 분할매수 (목표 매수가 도달)",
+    "WATCHLIST_TOP5": "👀 저평가 우량 Top 5 (목표 매수가 대기)",
     "HOLD": "⚪ 보유/관망",
 }
 

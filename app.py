@@ -14,14 +14,24 @@ import streamlit as st
 import config as _config_mod
 import macro_engine as _macro_mod
 import ai_analyst as _ai_mod
+import stock_engine as _stock_mod
+import scorer as _scorer_mod
 
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
-if not hasattr(_config_mod, "RSI_PERIOD") or not hasattr(_config_mod, "FALLBACK_GEMINI_MODELS"):
+if (
+    not hasattr(_config_mod, "RSI_PERIOD")
+    or not hasattr(_config_mod, "FALLBACK_GEMINI_MODELS")
+    or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
+):
     _config_mod = importlib.reload(_config_mod)
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
-if getattr(_ai_mod, "MODEL_DISCOVERY_VERSION", 0) < 2:
+if getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v3:":
     _ai_mod = importlib.reload(_ai_mod)
+if not hasattr(_stock_mod, "build_short_term_timing_summary"):
+    _stock_mod = importlib.reload(_stock_mod)
+if "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", ""):
+    _scorer_mod = importlib.reload(_scorer_mod)
 
 from ai_analyst import (
     analyze_stock_with_gemini,
@@ -35,7 +45,7 @@ from config import (
 )
 from db_cache import clear_all_cache, default_cache
 from scorer import score_universe
-from stock_engine import build_universe_dataset
+from stock_engine import build_short_term_timing_summary, build_universe_dataset
 from universe import build_universe, parse_custom_tickers
 
 # ---------------------------------------------------------------------------
@@ -432,6 +442,105 @@ CUSTOM_CSS = """
         background: rgba(148, 163, 184, 0.24);
         color: var(--text-color);
         margin-right: 6px;
+    }
+
+    /* Tab 3 Compact Short-Term Timing Summary Box (Light & Dark Adaptive) */
+    .st-timing-wrap {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.45);
+        border-radius: 12px;
+        padding: 13px 16px;
+        margin: 12px 0 6px 0;
+        color: var(--text-color);
+    }
+    .st-timing-head {
+        font-size: 0.94rem;
+        font-weight: 800;
+        color: var(--text-color);
+        margin-bottom: 8px;
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
+    }
+    .st-timing-bar {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        border-radius: 9px;
+        padding: 10px 13px;
+        border: 1px solid #cbd5e1;
+        color: #0f172a;
+        font-size: 0.87rem;
+        line-height: 1.45;
+    }
+    .st-bar-blocked { background: #fef2f2; border-left: 5px solid #dc2626; }
+    .st-bar-orange { background: #fff7ed; border-left: 5px solid #ea580c; }
+    .st-bar-red { background: #fff1f2; border-left: 5px solid #e11d48; }
+    .st-bar-green { background: #f0fdf4; border-left: 5px solid #16a34a; }
+    .st-bar-yellow { background: #fffbeb; border-left: 5px solid #d97706; }
+    .st-bar-neutral { background: #f8fafc; border-left: 5px solid #64748b; }
+    .st-verdict-badge {
+        font-weight: 800;
+        font-size: 0.90rem;
+        color: #0f172a;
+        margin-right: 6px;
+    }
+    .st-dday-warn {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 0.77rem;
+        font-weight: 700;
+        background: #fef3c7;
+        color: #92400e;
+        border: 1px solid #f59e0b;
+    }
+    .st-dday-info {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 0.77rem;
+        font-weight: 600;
+        background: #e2e8f0;
+        color: #1e293b;
+        border: 1px solid #94a3b8;
+    }
+    .st-mini-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+        gap: 9px;
+        margin-top: 10px;
+    }
+    .st-mini-cell {
+        background: var(--background-color);
+        border: 1px solid rgba(148, 163, 184, 0.38);
+        border-radius: 8px;
+        padding: 9px 11px;
+        color: var(--text-color);
+    }
+    .st-mini-label {
+        font-size: 0.78rem;
+        font-weight: 700;
+        color: var(--text-color);
+        opacity: 0.86;
+        margin-bottom: 3px;
+    }
+    .st-mini-val {
+        font-size: 0.96rem;
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.35;
+    }
+    .st-mini-sub {
+        font-size: 0.78rem;
+        color: var(--text-color);
+        opacity: 0.84;
+        margin-top: 2px;
+        line-height: 1.35;
     }
 </style>
 """
@@ -1475,8 +1584,18 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             width="stretch",
         )
     if run_ai:
-        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 밸류에이션 할인 원인을 분석 중입니다..."):
-            st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(row)
+        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표를 분석 중입니다..."):
+            card_short_timing = build_short_term_timing_summary(
+                ticker=sym,
+                price_df=histories_map.get(sym, {}).get("price_df", pd.DataFrame()),
+                stock_row=row,
+                macro_dash=macro_dash,
+            )
+            st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(
+                row,
+                macro_context=macro_dash,
+                short_term_timing=card_short_timing,
+            )
 
     if sym in st.session_state["ai_reports"]:
         rep = st.session_state["ai_reports"][sym]
@@ -2036,14 +2155,14 @@ with tab3:
     below_sma200 = pd.notna(sma_diff) and float(sma_diff) < 0
     near_bb_low = pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.15
     if below_sma200 and near_bb_low:
-        s3_verdict = "🟢 <b>현재 진단 — 기계적 분할매수 타점 도달:</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다."
+        s3_verdict = "🟢 <b>현재 진단 — 목표 매수가 도달 (강력 분할매수 구간):</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다."
     elif below_sma200 or (pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.25):
         s3_verdict = "🔵 <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다."
     elif pd.notna(bb_pct_b) and float(bb_pct_b) >= 0.85 and pd.notna(sma_diff) and float(sma_diff) > 10.0:
         s3_verdict = "🟠 <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 부근(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다."
     else:
         s3_verdict = (
-            f"⏳ <b>현재 진단 — 상승 추세 내 타점 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, "
+            f"⏳ <b>현재 진단 — 상승 추세 내 목표 매수가 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, "
             f"기계적 목표 매수가(<b>{_fmt_num(sel_row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>) 도달 시까지 가격 알림 설정 후 대기하는 구간입니다."
         )
 
@@ -2053,11 +2172,11 @@ with tab3:
         <div class="chart-guide-box">
             <div>
                 📌 <b>그래프 의미:</b> 장기 평균 회귀 기준선인 <b>200일 이동평균선(파란 실선)</b>과 중기 과매도 극단치를 잡아내는
-                <b>볼린저밴드(40일, 2표준편차) 하단선(빨간 실선)</b>을 결합하여, 감정적 추격 매수를 막고 통계적으로 유리한 <b>기계적 분할매수 타점</b>을 제시합니다.
+                <b>볼린저밴드(40일, 2표준편차) 하단선(빨간 실선)</b>을 결합하여, 감정적 추격 매수를 막고 통계적으로 유리한 <b>매수 구간</b>을 제시합니다.
             </div>
             <div style="margin-top:4px;">
                 🧭 <b>상황별 해석:</b>
-                <b>[강력 분할매수 구간 · 노란 ▲ 마커]</b> 우량 기업의 종가가 <b>파란 200일선 아래</b>로 내려온 상태에서 저가가 <b>빨간 볼린저 하단선에 닿거나 이탈(%B ≤ 0.15)</b>할 때가 장기 조정과 단기 투매가 겹치는 핵심 매수 타점입니다(차트의 <b>▲ 마커</b>로 과거 동일 신호 발생 시 반등 여부를 즉시 검증 가능).
+                <b>[강력 분할매수 구간 · 노란 ▲ 마커]</b> 우량 기업의 종가가 <b>파란 200일선 아래</b>로 내려온 상태에서 저가가 <b>빨간 볼린저 하단선에 닿거나 이탈(%B ≤ 0.15)</b>할 때가 장기 조정과 단기 투매가 겹치는 핵심 매수 구간입니다(차트의 <b>▲ 마커</b>로 과거 동일 신호 발생 시 반등 여부를 즉시 검증 가능).
                 반대로 캔들이 파란 200일선 훨씬 위·볼린저 상단 점선 부근에 있을 때는 신규 추격 매수를 자제합니다.
             </div>
             <div class="chart-guide-status">
@@ -2077,6 +2196,77 @@ with tab3:
         lookback_years=int(candle_years),
     )
     st.plotly_chart(fig_tech, width="stretch", key=f"chart_tech_{selected_ticker}_{candle_years}")
+
+    # Compact Short-Term Entry Timing Summary Box ([1-line status bar + 4 mini metric cards])
+    sel_short_timing = build_short_term_timing_summary(
+        ticker=selected_ticker,
+        price_df=sel_hist.get("price_df", pd.DataFrame()),
+        stock_row=sel_dict,
+        macro_dash=macro_dash,
+        force_refresh=bool(hard_refresh_now),
+    )
+    st_ind = sel_short_timing.get("indicators", {})
+    st_earn = sel_short_timing.get("earnings", {})
+    bar_tone_map = {
+        "BLOCKED": "st-bar-blocked",
+        "ORANGE": "st-bar-orange",
+        "RED": "st-bar-red",
+        "GREEN": "st-bar-green",
+        "YELLOW": "st-bar-yellow",
+        "NEUTRAL": "st-bar-neutral",
+    }
+    st_bar_cls = bar_tone_map.get(str(sel_short_timing.get("tone", "NEUTRAL")), "st-bar-neutral")
+    if st_earn.get("is_imminent") and st_earn.get("badge_text"):
+        dday_html = f'<span class="st-dday-warn">{st_earn["badge_text"]}</span>'
+    elif st_earn.get("short_label"):
+        dday_html = f'<span class="st-dday-info">📅 다음 실적 발표: {st_earn["short_label"]}</span>'
+    else:
+        dday_html = ""
+
+    bb20_val_str = f"{_fmt_num(st_ind.get('bb20_pct_b'), decimals=2)} ({st_ind.get('bb20_zone_label', '-')})"
+    rsi_val_str = f"{_fmt_num(st_ind.get('rsi14'), decimals=1)} · {st_ind.get('rsi_dir_label', '-')}"
+    macd_hist_str = _fmt_num(st_ind.get("macd_hist"), decimals=3)
+    macd_val_str = str(st_ind.get("macd_label", "-"))
+    vol_val_str = str(st_ind.get("vol_label", "-"))
+
+    _render_html(
+        f"""
+        <div class="st-timing-wrap">
+            <div class="st-timing-head">
+                <span>⏱️ 단기 차트 시점 요약 — 오늘 진입 vs 대기 점검</span>
+                {dday_html}
+            </div>
+            <div class="st-timing-bar {st_bar_cls}">
+                <div>
+                    <span class="st-verdict-badge">{sel_short_timing.get('verdict_badge', '⚪ 중립 · 대기')}</span>
+                    <span>{sel_short_timing.get('verdict_message', '')}</span>
+                </div>
+            </div>
+            <div class="st-mini-grid">
+                <div class="st-mini-cell">
+                    <div class="st-mini-label">단기 볼린저 밴드(20,2) %B</div>
+                    <div class="st-mini-val">{bb20_val_str}</div>
+                    <div class="st-mini-sub">{st_ind.get('ma_position_label', '-')}</div>
+                </div>
+                <div class="st-mini-cell">
+                    <div class="st-mini-label">종목 RSI(14)</div>
+                    <div class="st-mini-val">{rsi_val_str}</div>
+                    <div class="st-mini-sub">5일선 {_fmt_num(st_ind.get('sma5'), prefix='$')} · 20일선 {_fmt_num(st_ind.get('sma20'), prefix='$')}</div>
+                </div>
+                <div class="st-mini-cell">
+                    <div class="st-mini-label">MACD(12,26,9) 히스토그램</div>
+                    <div class="st-mini-val">{macd_val_str}</div>
+                    <div class="st-mini-sub">최근 히스토그램: {macd_hist_str}</div>
+                </div>
+                <div class="st-mini-cell">
+                    <div class="st-mini-label">거래량 (20일 평균 대비)</div>
+                    <div class="st-mini-val">{vol_val_str}</div>
+                    <div class="st-mini-sub">최근 종가 {_fmt_num(st_ind.get('close'), prefix='$')}</div>
+                </div>
+            </div>
+        </div>
+        """
+    )
 
     st.divider()
     news_col, ai_col = st.columns([1.05, 1.35])
@@ -2115,11 +2305,13 @@ with tab3:
             )
 
         if trigger_deep_ai or force_deep_ai:
-            with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션 데이터를 심층 진단 중입니다..."):
+            with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션 및 단기 차트 시점을 심층 진단 중입니다..."):
                 st.session_state["ai_reports"][selected_ticker] = analyze_stock_with_gemini(
                     sel_row,
                     news_items=news_items,
                     force_refresh=bool(force_deep_ai),
+                    macro_context=macro_dash,
+                    short_term_timing=sel_short_timing,
                 )
 
         if selected_ticker in st.session_state["ai_reports"]:
@@ -2132,6 +2324,6 @@ with tab3:
             st.markdown(rep_deep["markdown"])
         else:
             st.info(
-                "위 **[🤖 Gemini AI 심층 진단 실행]** 버튼을 클릭하면 최신 뉴스 헤드라인과 5년 밸류에이션 지표를 결합해 "
-                "① 주가 조정/할인 핵심 원인, ② 일시적 노이즈 vs 본업 해자 훼손 판별, ③ 다음 실적 발표 체크포인트를 분석합니다."
+                "위 **[🤖 Gemini AI 심층 진단 실행]** 버튼을 클릭하면 최신 뉴스·5년 밸류에이션·단기 차트 수치를 결합해 "
+                "① 주가 조정/할인 핵심 원인, ② 일시적 노이즈 vs 본업 해자 훼손 판별, ③ 다음 실적 체크포인트, ④ 단기 차트 기준 최종 매매 시점 의견을 분석합니다."
             )

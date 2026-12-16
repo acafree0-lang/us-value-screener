@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, datetime
 from typing import Any
 
 import numpy as np
@@ -13,6 +14,7 @@ import yfinance as yf
 from edgar import Company, set_identity
 
 from config import (
+    ACTION_SIGNAL_LABELS,
     ADR_FOREIGN_FALLBACK_TICKERS,
     BB_NUM_STD,
     BB_WINDOW,
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 PRICE_CACHE_PREFIX = "prices:daily_5y_v1:"
 FIN_CACHE_PREFIX = "financials:quarterly_5y_v1:"
 FX_CACHE_PREFIX = "fx:daily_5y_v1:"
+EARNINGS_CACHE_PREFIX = "earnings:next_v1:"
 
 _EDGAR_INITIALIZED = False
 
@@ -1306,6 +1309,507 @@ def build_ticker_analytics(
         "quarterly_ttm_df": ttm_df,
         "valuation_ts_df": val_ts_df,
     }
+
+
+# ---------------------------------------------------------------------------
+# 4B. Short-Term Entry Timing Indicators, Next Earnings D-Day & 6-Branch Evaluator
+# ---------------------------------------------------------------------------
+def compute_short_term_indicators(price_df: pd.DataFrame | None) -> dict[str, Any]:
+    """Compute short-term technical timing indicators from daily OHLCV DataFrame without extra network calls."""
+    fallback = {
+        "available": False,
+        "close": None,
+        "sma5": None,
+        "sma20": None,
+        "sma20_diff_pct": None,
+        "above_sma5": False,
+        "below_sma5": False,
+        "above_sma20": False,
+        "below_sma20": False,
+        "ma_position_label": "이평선 데이터 부족",
+        "bb20_upper": None,
+        "bb20_lower": None,
+        "bb20_pct_b": None,
+        "bb20_zone_label": "데이터 부족",
+        "rsi14": None,
+        "rsi_prev1": None,
+        "rsi_prev2": None,
+        "rsi_arrow": "→",
+        "rsi_dir_label": "→ 데이터 부족",
+        "rsi_turning_up": False,
+        "macd_hist": None,
+        "macd_hist_prev1": None,
+        "macd_hist_prev2": None,
+        "macd_neg_expanding": False,
+        "macd_downside_slowing": False,
+        "macd_label": "데이터 부족",
+        "volume_ratio": None,
+        "is_bull_candle": False,
+        "is_heavy_bear_volume": False,
+        "vol_label": "거래량 데이터 부족",
+    }
+    if price_df is None or price_df.empty or "Close" not in price_df.columns:
+        return fallback
+
+    df = price_df.copy()
+    if not isinstance(df.index, pd.DatetimeIndex):
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            df = df.dropna(subset=["Date"]).set_index("Date")
+        else:
+            df.index = pd.to_datetime(df.index, errors="coerce")
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.sort_index(ascending=True)
+    df = df[~df.index.duplicated(keep="last")]
+
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    if len(close) < 5:
+        return fallback
+    df = df.loc[close.index]
+
+    curr_close = float(close.iloc[-1])
+    prev_close = float(close.iloc[-2]) if len(close) >= 2 else curr_close
+
+    # 1) Short-term Moving Averages (5D & 20D)
+    sma5_s = close.rolling(5, min_periods=min(3, len(close))).mean()
+    sma20_s = close.rolling(20, min_periods=min(10, len(close))).mean()
+    sma5_val = float(sma5_s.iloc[-1]) if pd.notna(sma5_s.iloc[-1]) else np.nan
+    sma20_val = float(sma20_s.iloc[-1]) if pd.notna(sma20_s.iloc[-1]) else np.nan
+    sma20_diff = ((curr_close / sma20_val - 1.0) * 100.0) if (pd.notna(sma20_val) and sma20_val > 0) else np.nan
+    above_sma5 = bool(pd.notna(sma5_val) and curr_close > sma5_val)
+    below_sma5 = bool(pd.notna(sma5_val) and curr_close < sma5_val)
+    above_sma20 = bool(pd.notna(sma20_val) and curr_close > sma20_val)
+    below_sma20 = bool(pd.notna(sma20_val) and curr_close < sma20_val)
+
+    if pd.notna(sma5_val) and pd.notna(sma20_diff):
+        ma_position_label = f"5일선 {'회복' if above_sma5 else '하회'} · 20일선 {sma20_diff:+.1f}%"
+    elif pd.notna(sma5_val):
+        ma_position_label = f"5일선 {'회복' if above_sma5 else '하회'}"
+    else:
+        ma_position_label = "이평선 계산 중"
+
+    # 2) Short-Term Bollinger Band (20, 2) %B
+    std20_s = close.rolling(20, min_periods=min(10, len(close))).std(ddof=0)
+    std20_val = float(std20_s.iloc[-1]) if pd.notna(std20_s.iloc[-1]) else np.nan
+    if pd.notna(sma20_val) and pd.notna(std20_val):
+        bb20_upper = sma20_val + 2.0 * std20_val
+        bb20_lower = sma20_val - 2.0 * std20_val
+        width20 = bb20_upper - bb20_lower
+        bb20_pct_b = ((curr_close - bb20_lower) / width20) if width20 > 0 else np.nan
+    else:
+        bb20_upper = np.nan
+        bb20_lower = np.nan
+        bb20_pct_b = np.nan
+
+    if pd.isna(bb20_pct_b):
+        bb20_zone_label = "데이터 부족"
+    elif bb20_pct_b >= 0.95:
+        bb20_zone_label = "상단 과열"
+    elif bb20_pct_b >= 0.80:
+        bb20_zone_label = "상단 근접"
+    elif bb20_pct_b <= 0.05:
+        bb20_zone_label = "하단 이탈(과매도)"
+    elif bb20_pct_b <= 0.20:
+        bb20_zone_label = "하단 근접"
+    else:
+        bb20_zone_label = "밴드 내 중립"
+
+    # 3) Stock Wilder's RSI(14) & 2~3 day direction
+    delta = close.diff()
+    gain = delta.clip(lower=0.0)
+    loss = (-delta).clip(lower=0.0)
+    min_p_rsi = min(14, max(2, len(close) - 1))
+    avg_gain = gain.ewm(alpha=1.0 / 14.0, min_periods=min_p_rsi, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / 14.0, min_periods=min_p_rsi, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, np.nan)
+    rsi_arr = 100.0 - (100.0 / (1.0 + rs))
+    rsi_arr = np.where((avg_loss == 0.0) & (avg_gain > 0.0), 100.0, rsi_arr)
+    rsi_arr = np.where((avg_loss == 0.0) & (avg_gain == 0.0), 50.0, rsi_arr)
+    rsi_s = pd.Series(rsi_arr, index=close.index, dtype="float64").dropna()
+
+    if not rsi_s.empty:
+        r0 = float(rsi_s.iloc[-1])
+        r1 = float(rsi_s.iloc[-2]) if len(rsi_s) >= 2 else r0
+        r2 = float(rsi_s.iloc[-3]) if len(rsi_s) >= 3 else r1
+        rsi_turning_up = bool(r0 > r1)
+        if r0 > r1:
+            rsi_arrow = "↑"
+            rsi_dir_label = "↑ 상승 전환" if r1 <= r2 else "↑ 상승 진행"
+        elif r0 < r1:
+            rsi_arrow = "↓"
+            rsi_dir_label = "↓ 하락 진행"
+        else:
+            rsi_arrow = "→"
+            rsi_dir_label = "→ 보합"
+    else:
+        r0 = r1 = r2 = np.nan
+        rsi_turning_up = False
+        rsi_arrow = "→"
+        rsi_dir_label = "→ 데이터 부족"
+
+    # 4) MACD (12, 26, 9) Histogram Momentum
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    sig_line = macd_line.ewm(span=9, adjust=False).mean()
+    hist_s = (macd_line - sig_line).dropna()
+
+    if len(hist_s) >= 3:
+        h0 = float(hist_s.iloc[-1])
+        h1 = float(hist_s.iloc[-2])
+        h2 = float(hist_s.iloc[-3])
+        macd_neg_expanding = bool(h0 < 0.0 and h0 < h1 < h2)
+        macd_downside_slowing = bool(h2 < 0.0 and h2 < h1 < h0)
+        if macd_neg_expanding:
+            macd_label = "음수 확대 (하락 가속)"
+        elif macd_downside_slowing and h0 < 0.0:
+            macd_label = "음수 축소 (하락 둔화)"
+        elif h0 >= 0.0 and h1 < 0.0:
+            macd_label = "양수 전환 (반등 신호)"
+        elif h0 >= 0.0 and h0 >= h1:
+            macd_label = "양수 확대 (상승 우위)"
+        elif h0 >= 0.0:
+            macd_label = "양수 축소 (탄력 둔화)"
+        elif h0 < 0.0 and h0 > h1:
+            macd_label = "음수 축소 (하락 완화)"
+        else:
+            macd_label = "음수 유지 (약세)"
+    elif not hist_s.empty:
+        h0 = float(hist_s.iloc[-1])
+        h1 = float(hist_s.iloc[-2]) if len(hist_s) >= 2 else h0
+        h2 = h1
+        macd_neg_expanding = bool(h0 < 0.0 and h0 < h1)
+        macd_downside_slowing = bool(h1 < 0.0 and h0 > h1)
+        macd_label = "음수 축소 (하락 둔화)" if macd_downside_slowing else ("음수 확대 (하락 가속)" if macd_neg_expanding else "추세 관찰")
+    else:
+        h0 = h1 = h2 = np.nan
+        macd_neg_expanding = False
+        macd_downside_slowing = False
+        macd_label = "데이터 부족"
+
+    # 5) Volume Multiple (20D Avg) + Candle Direction
+    open_s = pd.to_numeric(df["Open"], errors="coerce") if "Open" in df.columns else pd.Series(np.nan, index=df.index)
+    curr_open = float(open_s.iloc[-1]) if pd.notna(open_s.iloc[-1]) else np.nan
+    is_bull_candle = bool(curr_close > curr_open) if (pd.notna(curr_open) and curr_close != curr_open) else bool(curr_close >= prev_close)
+
+    vol_s = pd.to_numeric(df["Volume"], errors="coerce") if "Volume" in df.columns else pd.Series(np.nan, index=df.index)
+    vol_tail20 = vol_s.tail(20).dropna()
+    curr_vol = float(vol_s.iloc[-1]) if pd.notna(vol_s.iloc[-1]) else np.nan
+    vol_ma20 = float(vol_tail20.mean()) if not vol_tail20.empty else np.nan
+    vol_ratio = (curr_vol / vol_ma20) if (pd.notna(curr_vol) and pd.notna(vol_ma20) and vol_ma20 > 0) else np.nan
+    is_heavy_bear_volume = bool((not is_bull_candle) and pd.notna(vol_ratio) and vol_ratio >= 1.5)
+
+    if pd.isna(vol_ratio):
+        vol_label = "거래량 집계 중"
+    elif is_bull_candle:
+        vol_desc = "매수 유입" if vol_ratio >= 1.2 else "거래량 평이"
+        vol_label = f"{vol_ratio:.1f}x (양봉 · {vol_desc})"
+    else:
+        if vol_ratio >= 1.5:
+            vol_desc = "매도 압력 강함"
+        elif vol_ratio >= 1.1:
+            vol_desc = "매도 압력"
+        else:
+            vol_desc = "거래량 평이"
+        vol_label = f"{vol_ratio:.1f}x (음봉 · {vol_desc})"
+
+    return {
+        "available": True,
+        "close": round(curr_close, 2),
+        "sma5": round(sma5_val, 2) if pd.notna(sma5_val) else None,
+        "sma20": round(sma20_val, 2) if pd.notna(sma20_val) else None,
+        "sma20_diff_pct": round(sma20_diff, 2) if pd.notna(sma20_diff) else None,
+        "above_sma5": above_sma5,
+        "below_sma5": below_sma5,
+        "above_sma20": above_sma20,
+        "below_sma20": below_sma20,
+        "ma_position_label": ma_position_label,
+        "bb20_upper": round(bb20_upper, 2) if pd.notna(bb20_upper) else None,
+        "bb20_lower": round(bb20_lower, 2) if pd.notna(bb20_lower) else None,
+        "bb20_pct_b": round(float(bb20_pct_b), 2) if pd.notna(bb20_pct_b) else None,
+        "bb20_zone_label": bb20_zone_label,
+        "rsi14": round(r0, 1) if pd.notna(r0) else None,
+        "rsi_prev1": round(r1, 1) if pd.notna(r1) else None,
+        "rsi_prev2": round(r2, 1) if pd.notna(r2) else None,
+        "rsi_arrow": rsi_arrow,
+        "rsi_dir_label": rsi_dir_label,
+        "rsi_turning_up": rsi_turning_up,
+        "macd_hist": round(h0, 4) if pd.notna(h0) else None,
+        "macd_hist_prev1": round(h1, 4) if pd.notna(h1) else None,
+        "macd_hist_prev2": round(h2, 4) if pd.notna(h2) else None,
+        "macd_neg_expanding": macd_neg_expanding,
+        "macd_downside_slowing": macd_downside_slowing,
+        "macd_label": macd_label,
+        "volume_ratio": round(float(vol_ratio), 2) if pd.notna(vol_ratio) else None,
+        "is_bull_candle": is_bull_candle,
+        "is_heavy_bear_volume": is_heavy_bear_volume,
+        "vol_label": vol_label,
+    }
+
+
+def _coerce_to_date(val: Any) -> date | None:
+    """Safely convert datetime, pd.Timestamp, date, or ISO string to a `datetime.date`."""
+    if val is None or (isinstance(val, float) and np.isnan(val)):
+        return None
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    try:
+        ts = pd.to_datetime(val, errors="coerce")
+        if pd.notna(ts):
+            return ts.date()
+    except Exception:
+        pass
+    return None
+
+
+def _build_earnings_payload(next_dt: date | None, today: date) -> dict[str, Any]:
+    """Build normalized earnings D-Day payload from `next_dt` and `today`."""
+    if next_dt is None:
+        return {
+            "earnings_date": None,
+            "d_day": None,
+            "trading_days": None,
+            "is_imminent": False,
+            "badge_text": "",
+            "short_label": "",
+        }
+    d_day = (next_dt - today).days
+    try:
+        trading_days = int(np.busday_count(today.isoformat(), next_dt.isoformat()))
+    except Exception:
+        trading_days = d_day
+    is_imminent = bool((0 <= trading_days <= 7) or (0 <= d_day <= 10))
+    d_str = "D-Day" if d_day == 0 else f"D-{d_day}일"
+    badge_text = f"📅 실적 발표 {d_str} (변동성 주의 — 발표 후 진입 검토)" if is_imminent else ""
+    short_label = f"{next_dt.isoformat()} ({d_str})"
+    return {
+        "earnings_date": next_dt.isoformat(),
+        "d_day": int(d_day),
+        "trading_days": int(trading_days),
+        "is_imminent": is_imminent,
+        "badge_text": badge_text,
+        "short_label": short_label,
+    }
+
+
+def fetch_next_earnings_info(
+    ticker: str,
+    ref_date: date | None = None,
+    force_refresh: bool = False,
+    cache: SQLiteCacheManager | None = None,
+) -> dict[str, Any]:
+    """Fetch upcoming earnings release date from `yfinance` (12h cached, fault-tolerant None on failure)."""
+    sym = normalize_ticker(ticker)
+    today = ref_date or datetime.now().date()
+    if not sym:
+        return _build_earnings_payload(None, today)
+
+    cache_mgr = cache or default_cache
+    cache_key = f"{EARNINGS_CACHE_PREFIX}{sym}"
+
+    if not force_refresh:
+        cached = cache_mgr.get(cache_key, max_age_seconds=TTL_DAILY_DATA)
+        if isinstance(cached, dict) and "earnings_date" in cached:
+            dt = _coerce_to_date(cached.get("earnings_date"))
+            if dt is None or dt >= today:
+                return _build_earnings_payload(dt, today)
+
+    next_dt: date | None = None
+    try:
+        cal = yf.Ticker(sym).calendar
+        candidates: list[Any] = []
+        if isinstance(cal, dict):
+            raw_ed = cal.get("Earnings Date")
+            if isinstance(raw_ed, (list, tuple, pd.Series, np.ndarray)):
+                candidates.extend(list(raw_ed))
+            elif raw_ed is not None:
+                candidates.append(raw_ed)
+        elif isinstance(cal, pd.DataFrame) and not cal.empty:
+            if "Earnings Date" in cal.index:
+                candidates.extend(cal.loc["Earnings Date"].tolist())
+            elif "Earnings Date" in cal.columns:
+                candidates.extend(cal["Earnings Date"].tolist())
+
+        future_dates: list[date] = []
+        for item in candidates:
+            dt = _coerce_to_date(item)
+            if dt is not None and dt >= today:
+                future_dates.append(dt)
+        if future_dates:
+            next_dt = min(future_dates)
+    except Exception as exc:
+        logger.debug("Next earnings date unavailable for %s: %s", sym, exc)
+        next_dt = None
+
+    cache_mgr.set(
+        cache_key,
+        {"earnings_date": next_dt.isoformat() if next_dt else None},
+        ttl_seconds=TTL_DAILY_DATA,
+    )
+    return _build_earnings_payload(next_dt, today)
+
+
+def _is_overvalued_vs_5y(row_dict: dict[str, Any]) -> bool:
+    """Return True when key historical valuation multiples trade at a premium above 5Y median."""
+    track = str(row_dict.get("Track", "Standard"))
+    per_d = pd.to_numeric(row_dict.get("PER_5Y_Discount_Pct"), errors="coerce")
+    sec_key = "PBR_5Y_Discount_Pct" if track == "Financial" else "EV_EBITDA_5Y_Discount_Pct"
+    sec_d = pd.to_numeric(row_dict.get(sec_key), errors="coerce")
+
+    avail = [float(x) for x in (per_d, sec_d) if pd.notna(x)]
+    if not avail:
+        return False
+    if pd.notna(per_d) and float(per_d) < 0.0 and (pd.isna(sec_d) or float(sec_d) < 0.0):
+        return True
+    return bool(float(np.mean(avail)) < -5.0)
+
+
+def evaluate_short_term_timing(
+    price_df: pd.DataFrame | None = None,
+    stock_row: dict[str, Any] | pd.Series | None = None,
+    macro_dash: dict[str, Any] | None = None,
+    earnings_info: dict[str, Any] | None = None,
+    st_indicators: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Evaluate short-term entry timing (6 strict priority rules aligned with Stages 1~3):
+      1. ⛔ 상위 경보 우선 (진입 보류)
+      2. 🟠 단기 과열 (추격 매수 자제)
+      3. 🔴 하락 진행 중 (관망 대기)
+      4. 🟢 단기 반등 확인 (분할매수 검토)
+      5. 🟡 바닥 다지기 (1차 소액 탐색)
+      6. ⚪ 중립 · 대기
+    """
+    row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
+    ind = dict(st_indicators) if st_indicators is not None else compute_short_term_indicators(price_df)
+
+    earn = dict(earnings_info) if isinstance(earnings_info, dict) else _build_earnings_payload(None, datetime.now().date())
+    if "is_imminent" not in earn:
+        earn = _build_earnings_payload(_coerce_to_date(earn.get("earnings_date")), datetime.now().date())
+
+    sig = str(row_dict.get("Action_Signal", "") or "")
+    is_earnings_warn = bool(row_dict.get("Is_Earnings_Warning", False)) or ("실적 하향 주의" in sig)
+
+    macro_locked = False
+    if isinstance(macro_dash, dict):
+        try:
+            pos_scale = float(macro_dash.get("position_scale", 1.0))
+        except (TypeError, ValueError):
+            pos_scale = 1.0
+        tac_act = str(macro_dash.get("tactical_action", ""))
+        macro_locked = (pos_scale <= 0.0) or (tac_act == "LOCK_DEFENSE")
+
+    close_val = pd.to_numeric(row_dict.get("Close"), errors="coerce")
+    if pd.isna(close_val):
+        close_val = pd.to_numeric(ind.get("close"), errors="coerce")
+    sma200_val = pd.to_numeric(row_dict.get("Target_SMA200"), errors="coerce")
+    if pd.isna(sma200_val):
+        sma200_val = pd.to_numeric(row_dict.get("SMA_200"), errors="coerce")
+    sma200_diff = pd.to_numeric(row_dict.get("SMA_200_diff_pct"), errors="coerce")
+    bb40_pct_b = pd.to_numeric(row_dict.get("BB40_pct_b"), errors="coerce")
+
+    is_strong_buy = (sig == ACTION_SIGNAL_LABELS["STRONG_BUY"]) or ("강력 분할매수" in sig)
+    below_sma200 = (
+        (pd.notna(close_val) and pd.notna(sma200_val) and float(close_val) < float(sma200_val))
+        or (pd.notna(sma200_diff) and float(sma200_diff) < 0.0)
+    )
+    near_bb40_lower = pd.notna(bb40_pct_b) and float(bb40_pct_b) <= 0.25
+    in_target_or_near_zone = bool(is_strong_buy or below_sma200 or near_bb40_lower)
+
+    is_overvalued = _is_overvalued_vs_5y(row_dict)
+
+    bb20_pct_b = pd.to_numeric(ind.get("bb20_pct_b"), errors="coerce")
+    rsi14 = pd.to_numeric(ind.get("rsi14"), errors="coerce")
+    above_sma5 = bool(ind.get("above_sma5", False))
+    below_sma5 = bool(ind.get("below_sma5", False))
+    above_sma20 = bool(ind.get("above_sma20", False))
+    below_sma20 = bool(ind.get("below_sma20", False))
+    rsi_turning_up = bool(ind.get("rsi_turning_up", False))
+    macd_neg_expanding = bool(ind.get("macd_neg_expanding", False))
+    macd_downside_slowing = bool(ind.get("macd_downside_slowing", False))
+    is_heavy_bear_vol = bool(ind.get("is_heavy_bear_volume", False))
+
+    # Strict 6-branch priority tree
+    if macro_locked or is_earnings_warn:
+        code = "TOP_ALERT_HOLD"
+        tone = "BLOCKED"
+        verdict_badge = "⛔ 상위 경보 우선 (진입 보류)"
+        verdict_message = "단기 차트 반등 여부와 무관하게 거시·실적 경보가 우선 — 신규 진입 보류 (보유 시 추세·실적 점검)"
+    elif pd.notna(bb20_pct_b) and float(bb20_pct_b) >= 0.95 and pd.notna(rsi14) and float(rsi14) >= 70.0:
+        code = "SHORT_OVERHEATED"
+        tone = "ORANGE"
+        verdict_badge = "🟠 단기 과열 (추격 매수 자제)"
+        verdict_message = "단기 과열 구간 — 신규 추격 매수 자제"
+        if is_overvalued:
+            verdict_message += " · 보유 시 일부 분할 익절 참고"
+    elif below_sma5 and below_sma20 and macd_neg_expanding:
+        code = "FALLING_WAIT"
+        tone = "RED"
+        verdict_badge = "🔴 하락 진행 중 (관망 대기)"
+        verdict_message = "단기 하락 추세 지속 — 하락 속도가 진정될 때까지 대기"
+        if is_heavy_bear_vol:
+            verdict_message += " · 매도 압력 강함"
+    elif in_target_or_near_zone and above_sma5 and rsi_turning_up:
+        code = "REBOUND_CONFIRMED"
+        tone = "GREEN"
+        verdict_badge = "🟢 단기 반등 확인 (분할매수 검토)"
+        verdict_message = "목표 매수가 부근에서 단기 반등 확인 — 1·2단계 권장 매수 금액 범위 내 분할매수 검토"
+        if above_sma20:
+            verdict_message += " · 단기 추세 안착"
+    elif in_target_or_near_zone and pd.notna(rsi14) and float(rsi14) <= 35.0 and macd_downside_slowing:
+        code = "BASE_BUILDING"
+        tone = "YELLOW"
+        verdict_badge = "🟡 바닥 다지기 (1차 소액 탐색)"
+        verdict_message = "과매도권에서 하락 속도 둔화 — 소액 1차 분할 진입 탐색 구간"
+    else:
+        code = "NEUTRAL_WAIT"
+        tone = "NEUTRAL"
+        verdict_badge = "⚪ 중립 · 대기"
+        is_waiting_target = (
+            ("목표 매수가 대기" in sig)
+            or (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+            or ((not in_target_or_near_zone) and above_sma5 and rsi_turning_up)
+        )
+        if is_waiting_target:
+            verdict_message = "단기 반등 중이더라도 목표 매수가(200일선·볼린저 하단) 미도달 — 추격 매수 자제 및 대기"
+        else:
+            verdict_message = "특이 변곡 없음 — 기존 보유·관망 유지"
+
+    return {
+        "code": code,
+        "tone": tone,
+        "verdict_badge": verdict_badge,
+        "verdict_message": verdict_message,
+        "in_target_or_near_zone": in_target_or_near_zone,
+        "is_overvalued_vs_5y": is_overvalued,
+        "indicators": ind,
+        "earnings": earn,
+    }
+
+
+def build_short_term_timing_summary(
+    ticker: str,
+    price_df: pd.DataFrame | None,
+    stock_row: dict[str, Any] | pd.Series | None,
+    macro_dash: dict[str, Any] | None = None,
+    force_refresh: bool = False,
+    cache: SQLiteCacheManager | None = None,
+) -> dict[str, Any]:
+    """Compute short-term indicators + cached upcoming earnings D-Day and run the 6-branch timing evaluator."""
+    earnings_info = fetch_next_earnings_info(
+        ticker=ticker,
+        force_refresh=force_refresh,
+        cache=cache,
+    )
+    return evaluate_short_term_timing(
+        price_df=price_df,
+        stock_row=stock_row,
+        macro_dash=macro_dash,
+        earnings_info=earnings_info,
+    )
 
 
 # ---------------------------------------------------------------------------

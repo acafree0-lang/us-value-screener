@@ -27,7 +27,8 @@ from db_cache import SQLiteCacheManager, default_cache
 logger = logging.getLogger(__name__)
 
 MODEL_DISCOVERY_VERSION: int = 2
-AI_CACHE_PREFIX = "ai_report:v2:"
+PROMPT_SCHEMA_VERSION: int = 3
+AI_CACHE_PREFIX = "ai_report:v3:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
 MODEL_LIST_CACHE_KEY = "gemini:candidate_models:v2"
 
@@ -343,12 +344,15 @@ def _fmt_val(val: Any, suffix: str = "", decimals: int = 2) -> str:
 def _build_analyst_prompt(
     stock_row: dict[str, Any],
     news_items: list[dict[str, str]],
+    macro_context: dict[str, Any] | None = None,
+    short_term_timing: dict[str, Any] | None = None,
 ) -> str:
     ticker = stock_row.get("Ticker", "")
     company = stock_row.get("Company", ticker)
     sector = stock_row.get("Sector", "")
     industry = stock_row.get("Industry", "")
     track = stock_row.get("Track", "Standard")
+    raw_sig = str(stock_row.get("Action_Signal", "") or "").replace("타점 도달", "목표 매수가 도달").replace("타점 대기", "목표 매수가 대기")
 
     if news_items:
         news_lines = []
@@ -363,30 +367,83 @@ def _build_analyst_prompt(
 
     val_extra = (
         f"- 현재 PBR: {_fmt_val(stock_row.get('Current_PBR'), 'x')} "
-        f"(5년 중앙값 {_fmt_val(stock_row.get('PBR_5Y_Median'), 'x')}, 할인율 {_fmt_val(stock_row.get('PBR_5Y_Discount_Pct'), '%')})"
+        f"(5년 중앙값 {_fmt_val(stock_row.get('PBR_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('PBR_5Y_Discount_Pct'), '%')})"
         if track == "Financial"
         else f"- 현재 EV/EBITDA: {_fmt_val(stock_row.get('Current_EV_EBITDA'), 'x')} "
-        f"(5년 중앙값 {_fmt_val(stock_row.get('EV_EBITDA_5Y_Median'), 'x')}, 할인율 {_fmt_val(stock_row.get('EV_EBITDA_5Y_Discount_Pct'), '%')})\n"
+        f"(5년 중앙값 {_fmt_val(stock_row.get('EV_EBITDA_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('EV_EBITDA_5Y_Discount_Pct'), '%')})\n"
         f"- 현재 P/FCF: {_fmt_val(stock_row.get('Current_PFCF'), 'x')} (5년 중앙값 {_fmt_val(stock_row.get('PFCF_5Y_Median'), 'x')})"
     )
 
-    return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
-아래 제공된 **{company} ({ticker})**의 정량 스코어카드와 최신 뉴스 헤드라인을 바탕으로 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
+    # Top-down Stages 1~2 macro & market timing context
+    if isinstance(macro_context, dict) and macro_context:
+        td = macro_context.get("tactical_details") or {}
+        macro_status_raw = str(macro_context.get("macro_status", "GREEN"))
+        macro_kr_map = {"GREEN": "안정(양호)", "YELLOW": "주의(50% 축소)", "RED": "위험(신규 매수 중단)"}
+        macro_kr = macro_kr_map.get(macro_status_raw, macro_status_raw)
+        action_badge = str(td.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지"))
+        scale_label = str(td.get("position_scale_label", "평소 예산의 100%"))
+        pos_scale = macro_context.get("position_scale", 1.0)
+        try:
+            scale_pct = f"{float(pos_scale) * 100:.0f}%"
+        except (TypeError, ValueError):
+            scale_pct = "N/A"
+        macro_block = (
+            f"- 오늘의 투자 전략(1·2단계): {action_badge}\n"
+            f"- 권장 매수 규모: {scale_label} (비율 {scale_pct})\n"
+            f"- 1단계 거시경제 상태: {macro_kr} | 한 줄 안내: {td.get('one_line_guide', '')}"
+        )
+    else:
+        macro_block = "- 1·2단계 거시·시장 전략: 별도 상위 제약 없음 (기본 매수 기준 적용)"
 
-### [종목 핵심 정량 데이터]
-- 섹터 / 산업 / 트랙: {sector} / {industry} ({track} Track)
-- 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점 (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/40 | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/40 | 차트타점 {_fmt_val(stock_row.get('Timing_Score'))}/20)
-- 현재 시그널: {stock_row.get('Action_Signal', '')}
-- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (YTD {_fmt_val(stock_row.get('Perf_YTD_Pct'), '%')})
-- 기술적 위치: 200일선(${_fmt_val(stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})
+    # Short-term chart timing metrics & earnings D-Day
+    if isinstance(short_term_timing, dict) and short_term_timing:
+        ind = short_term_timing.get("indicators") or {}
+        earn = short_term_timing.get("earnings") or {}
+        verdict_badge = short_term_timing.get("verdict_badge", "⚪ 중립 · 대기")
+        verdict_msg = short_term_timing.get("verdict_message", "")
+        if earn.get("earnings_date"):
+            earn_line = earn.get("short_label", str(earn.get("earnings_date")))
+            if earn.get("is_imminent") and earn.get("badge_text"):
+                earn_line = f"{earn_line} — {earn['badge_text']}"
+        else:
+            earn_line = "조회 정보 없음"
+
+        short_block = (
+            f"- 단기 시점 요약 판정: {verdict_badge} — {verdict_msg}\n"
+            f"- 단기 볼린저밴드(20,2) %B: {_fmt_val(ind.get('bb20_pct_b'))} ({ind.get('bb20_zone_label', 'N/A')})\n"
+            f"- 종목 RSI(14) 및 방향: {_fmt_val(ind.get('rsi14'), decimals=1)} ({ind.get('rsi_dir_label', 'N/A')})\n"
+            f"- MACD(12,26,9) 히스토그램 모멘텀: {_fmt_val(ind.get('macd_hist'), decimals=4)} ({ind.get('macd_label', 'N/A')})\n"
+            f"- 거래량 배수(20일 평균 대비) 및 캔들: {ind.get('vol_label', 'N/A')}\n"
+            f"- 단기 이평선 위치: 5일선(${_fmt_val(ind.get('sma5'))}) · 20일선(${_fmt_val(ind.get('sma20'))}) — {ind.get('ma_position_label', 'N/A')}\n"
+            f"- 다음 실적 발표 일정(D-Day): {earn_line}"
+        )
+    else:
+        short_block = "- 단기 차트 수치: 별도 제공되지 않음"
+
+    return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
+아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
+단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
+
+### [1·2단계 거시경제 · 시장 타이밍 전략]
+{macro_block}
+
+### [3단계 종목 가치평가 및 목표 매수가]
+- 섹터 / 산업 / 평가 기준: {sector} / {industry} ({track})
+- 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점 (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/40 | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/40 | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/20)
+- 3단계 종목 분류: {raw_sig}
+- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(stock_row.get('Perf_YTD_Pct'), '%')})
+- 목표 매수가 기준: 200일 이동평균선(${_fmt_val(stock_row.get('Target_SMA200') or stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('Target_BB40_Lower') or stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})
 - 수익성/성장성: 매출 YoY {_fmt_val(stock_row.get('Rev_YoY_Pct'), '%')} | 영업이익률 {_fmt_val(stock_row.get('Oper_Margin_Pct'), '%')} (YoY {_fmt_val(stock_row.get('OM_YoY_Diff_Pct'), '%p')}) | ROE {_fmt_val(stock_row.get('ROE_Pct'), '%')} | ROIC {_fmt_val(stock_row.get('ROIC_Pct'), '%')} | 향후 5년 EPS 성장률 추정 {_fmt_val(stock_row.get('EPS_Next_5Y_Pct'), '%')}
 - 밸류에이션: 현재 PER {_fmt_val(stock_row.get('Current_PER'), 'x')} (5년 중앙값 {_fmt_val(stock_row.get('PER_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('PER_5Y_Discount_Pct'), '%')}) | Fwd PER {_fmt_val(stock_row.get('Fwd_PER'), 'x')} | Fwd PEG {_fmt_val(stock_row.get('Fwd_PEG'))}
 {val_extra}
 
+### [단기 차트 시점 지표 및 실적 발표 일정]
+{short_block}
+
 ### [최신 뉴스 헤드라인]
 {news_block}
 
-### [작성 형식 지침 — 반드시 아래 3개 소제목으로만 간결하게 작성]
+### [작성 형식 지침 — 반드시 아래 4개 소제목으로만 간결하게 작성]
 #### ① 최근 주가 조정 또는 밸류에이션 할인(할증) 핵심 원인
 - 현재 주가 위치와 역사적 멀티플 대비 할인(또는 프리미엄)을 유발한 핵심 배경을 뉴스와 실적 수치 기반으로 2~3문장(불릿)으로 요약하세요.
 
@@ -395,6 +452,9 @@ def _build_analyst_prompt(
 
 #### ③ 다음 실적 발표 핵심 체크포인트
 - 분할매수 전 또는 다음 분기 어닝콜에서 반드시 확인해야 할 정량/정성 지표 3가지를 구체적으로 제시하세요.
+
+#### ④ 단기 차트 기준 최종 매매 시점 의견
+- **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하고, 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·단기 차트 수치 5종(BB 20,2 %B, 종목 RSI, MACD, 거래량·캔들, 5·20일선)과 다음 실적 발표 일정을 근거로 2~3줄로 명확히 결론 내리세요.
 """
 
 
@@ -441,6 +501,8 @@ def analyze_stock_with_gemini(
     force_refresh: bool = False,
     max_retries_per_model: int = 2,
     cache: SQLiteCacheManager | None = None,
+    macro_context: dict[str, Any] | None = None,
+    short_term_timing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate on-demand Korean qualitative diagnosis with dynamic model fallback and 24h SQLite caching."""
     cache_mgr = cache or default_cache
@@ -470,7 +532,12 @@ def analyze_stock_with_gemini(
     if news_items is None:
         news_items = fetch_ticker_news(sym, max_items=7, force_refresh=force_refresh, cache=cache_mgr)
 
-    prompt = _build_analyst_prompt(row_dict, news_items)
+    prompt = _build_analyst_prompt(
+        row_dict,
+        news_items,
+        macro_context=macro_context,
+        short_term_timing=short_term_timing,
+    )
 
     try:
         client = _build_genai_client(api_key=api_key, timeout_ms=30_000)

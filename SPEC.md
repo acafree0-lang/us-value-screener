@@ -88,8 +88,8 @@ us-value-screener/
      - *Bollinger Band (40, 2) %B (10 pts)*: `%B <= 0` = 10 pts; `0 < %B <= 0.25` = 6~9 pts; `0.25 < %B <= 0.50` = 2~5 pts; `> 0.50` = 0 pts.
 - **Action Signal Tags**:
   - `⚠️ 실적 하향 주의`: Triggered if Revenue YoY < 0 AND Operating/Net Margin YoY < 0 AND Forward EPS declining (excluded from Buy/Top 5 recommendations regardless of valuation score).
-  - `🟢 강력 분할매수 (타점 도달)`: Not flagged as warning, Quality+Valuation >= 55/80, `Close < SMA_200`, and `%B <= 0.15`.
-  - `👀 저평가 우량 Top 5 (타점 대기)`: Top 5 non-warning stocks ranked by **(Quality + Valuation score)** when not yet in `🟢`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
+  - `🟢 강력 분할매수 (목표 매수가 도달)`: Not flagged as warning, Quality+Valuation >= 55/80, `Close < SMA_200`, and `%B <= 0.15`.
+  - `👀 저평가 우량 Top 5 (목표 매수가 대기)`: Top 5 non-warning stocks ranked by **(Quality + Valuation score)** when not yet in `🟢`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
   - `⚪ 보유/관망`: All remaining stocks.
 
 ## 5. Streamlit 3-Tier Top-Down UI Layout (`app.py`)
@@ -100,7 +100,7 @@ us-value-screener/
 - **Section 3 — 3단계 개별 종목 스크리너 (Tab 1~3 Auto-Linked to Macro Verdict)**:
   - `LOCK_DEFENSE`: Pin `🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)` warning banner at the top of Tab 1.
   - `BOTTOM_SCOUT` / `BUY_STEP_1~4`: Display recommended deployment scale (`100%` / `50%` / `30~50%`) directly on Tab 1 recommendation & Top 5 cards.
-  - `OVERHEATED_CAUTION`: Display `🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 기계적 대기 타점까지 인내` caution bar at the top of Tab 1 and Tab 2.
-  - **Tab 1**: User Custom Watchlist cards (if entered) + Section A (`🟢 강력 분할매수`) + Section B (`👀 상시 저평가 우량 Top 5`) + Section C (`⚪ 나머지 유니버스 점수순 리스트`).
-  - **Tab 2**: Filterable/sortable color-highlighted ~45-stock scoreboard + CSV download.
-  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 타점 차트) + recent news + `[🤖 Gemini AI 심층 진단 실행]`.
+  - `OVERHEATED_CAUTION`: Display `🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 목표 매수가까지 인내` caution bar at the top of Tab 1 and Tab 2.
+  - **Tab 1**: User Custom Watchlist cards (if entered) + Section A (`🟢 강력 분할매수`) + Section B (`👀 상시 저평가 우량 Top 5`) + Warning Expander.
+  - **Tab 2**: Filterable/sortable color-highlighted ~45-stock scoreboard + CSV download + beginner-friendly 30-column legend cards.
+  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + Compact Short-Term Entry Timing Summary Box (`[1줄 상태 배너 + 미니 지표 4칸]`: BB(20,2) %B, 종목 RSI(14) 방향, MACD(12,26,9) 모멘텀, 20일 평균 대비 거래량·양/음봉, 5일·20일선 위치, 다음 실적 발표 D-Day) + recent news + `[🤖 Gemini AI 심층 진단 실행]` (4-part report cached under `ai_report:v3:`).
