@@ -22,7 +22,7 @@ us-value-screener/
 ├── macro_engine.py         # Tier-1 Macro Gate (6) + Tier-2 Tactical Timing (4) + Priority Tree
 ├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials & historical multiples
 ├── scorer.py               # 100-point 2-track scoring & signal classification engine
-└── ai_analyst.py           # On-demand Gemini API news & catalyst analyzer with dynamic model fallback
+├── ai_analyst.py           # On-demand Gemini API (`gemini-4-neon`) news & catalyst analyzer with retry & caching
 ```
 
 ## 3. Critical Library & Technical Rules (2026 Standards)
@@ -66,9 +66,9 @@ us-value-screener/
      3. `BUY_STEP_1~4` (`🔵`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): (`GREEN` & (`VIX>=20` or `SP500<=-10%`)) OR (`YELLOW` & (`VIX>=25` or `SP500<=-10%`)). Stage = `max(vix_stage, dd_stage)`.
      4. `OVERHEATED_CAUTION` (`🟠`, `position_scale=0.0`): `macro_status!="RED"` & (`RSI14>=75` or `(VIX<15 & SKEW>=150)`).
      5. `NORMAL_HOLD` (`🟢`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): all remaining states (with sub-tags for `YELLOW` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
-6. **Gemini API Resilience (`google-genai` SDK)**:
+6. **Gemini API (`google-genai` SDK)**:
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
-   - Dynamic Flash model discovery (`client.models.list()`), exponential backoff, automatic fallback on `404`/`429`/`503`, on-demand execution, and 24-hour SQLite caching.
+   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v4:`).
 7. **2-Tier SQLite Caching (`db_cache.py`)**:
    - Store serialized DataFrames/JSON in local `screener_cache.db`.
    - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators = **12 hours** (with `[🔄 실시간 데이터 강제 새로고침]` button in Streamlit sidebar).
@@ -103,4 +103,4 @@ us-value-screener/
   - `OVERHEATED_CAUTION`: Display `🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 목표 매수가까지 인내` caution bar at the top of Tab 1 and Tab 2.
   - **Tab 1**: User Custom Watchlist cards (if entered) + Section A (`🟢 강력 분할매수`) + Section B (`👀 상시 저평가 우량 Top 5`) + Warning Expander.
   - **Tab 2**: Filterable/sortable color-highlighted ~45-stock scoreboard + CSV download + beginner-friendly 30-column legend cards.
-  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + Compact Short-Term Entry Timing Summary Box (`[1줄 상태 배너 + 미니 지표 4칸]`: BB(20,2) %B, 종목 RSI(14) 방향, MACD(12,26,9) 모멘텀, 20일 평균 대비 거래량·양/음봉, 5일·20일선 위치, 다음 실적 발표 D-Day) + recent news + `[🤖 Gemini AI 심층 진단 실행]` (4-part report cached under `ai_report:v3:`).
+  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + Compact Short-Term Entry Timing Summary Box (`[1줄 상태 배너 + 미니 지표 4칸]`: BB(20,2) %B, 종목 RSI(14) 방향, MACD(12,26,9) 모멘텀, 20일 평균 대비 거래량·양/음봉, 5일·20일선 위치, 다음 실적 발표 D-Day) + recent news + `[🤖 Gemini AI 심층 진단 실행]` (4-part report using fixed `gemini-4-neon`, cached under `ai_report:v4:`).

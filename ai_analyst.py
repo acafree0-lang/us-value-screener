@@ -1,9 +1,8 @@
-"""On-demand Gemini AI qualitative stock analyst with Stable-first dynamic model discovery, caching & fast fallback."""
+"""On-demand Gemini AI qualitative stock analyst using fixed `gemini-4-neon` with transient retry & 24h caching."""
 
 from __future__ import annotations
 
 import logging
-import re
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -14,51 +13,20 @@ from google import genai
 from google.genai import types
 
 from config import (
-    FALLBACK_GEMINI_MODELS,
+    GEMINI_MODEL_NAME,
     TTL_AI_REPORT,
     TTL_DAILY_DATA,
-    TTL_GEMINI_MODEL_LIST,
     get_gemini_api_key,
-    get_gemini_model_override,
     normalize_ticker,
 )
 from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MODEL_DISCOVERY_VERSION: int = 2
+MODEL_DISCOVERY_VERSION: int = 3
 PROMPT_SCHEMA_VERSION: int = 3
-AI_CACHE_PREFIX = "ai_report:v3:"
+AI_CACHE_PREFIX = "ai_report:v4:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
-MODEL_LIST_CACHE_KEY = "gemini:candidate_models:v2"
-
-# Process-local temporary cooldown registry: model_name -> unix timestamp until which it should be skipped
-_UNAVAILABLE_MODELS: dict[str, float] = {}
-_COOLDOWN_PERMANENT_ERROR_SEC = 6 * 3600   # 6h skip for 404 retired models or Free-Tier `limit: 0` models
-_COOLDOWN_TRANSIENT_ERROR_SEC = 5 * 60     # 5m skip for models experiencing 503 high-demand spikes
-
-EXCLUDED_MODEL_KEYWORDS = (
-    "image",
-    "banana",
-    "embedding",
-    "tts",
-    "audio",
-    "veo",
-    "imagen",
-    "aqa",
-    "vision",
-    "robotics",
-    "computer-use",
-    "live",
-    "thinking",
-    "tuning",
-    "customtools",
-    "decision",
-    "lyria",
-    "gemma",
-    "antigravity",
-    "deep-research",
-)
 
 
 # ---------------------------------------------------------------------------
@@ -139,10 +107,10 @@ def fetch_ticker_news(
 
 
 # ---------------------------------------------------------------------------
-# 2. Stable-First Dynamic Gemini Model Discovery, Caching & Cooldown Management
+# 2. Gemini Client & Fixed Model Status Summary (`gemini-4-neon`)
 # ---------------------------------------------------------------------------
-def _build_genai_client(api_key: str, timeout_ms: int = 30_000) -> genai.Client:
-    """Create a Google GenAI client with bounded single-attempt HTTP settings so fallback switches quickly."""
+def _build_genai_client(api_key: str, timeout_ms: int = 60_000) -> genai.Client:
+    """Create a Google GenAI client with explicit timeout settings."""
     try:
         if hasattr(types, "HttpOptions") and hasattr(types, "HttpRetryOptions"):
             http_opts = types.HttpOptions(
@@ -155,162 +123,15 @@ def _build_genai_client(api_key: str, timeout_ms: int = 30_000) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def _extract_version_tuple(model_name: str) -> tuple[int, int]:
-    """Extract major.minor version numbers from a model identifier for sorting (e.g. '4-hydrogen' -> (4, 0), '3.8' -> (3, 8))."""
-    m = re.search(r"gemini-(\d+)(?:\.(\d+))?", model_name.lower())
-    if not m:
-        return (0, 0)
-    major = int(m.group(1))
-    minor = int(m.group(2)) if m.group(2) is not None else 0
-    return (major, minor)
-
-
-def _mark_model_cooldown(model_name: str, duration_sec: int) -> None:
-    """Temporarily mark a model as unavailable so subsequent requests skip dead/zero-quota endpoints immediately."""
-    _UNAVAILABLE_MODELS[model_name] = max(
-        _UNAVAILABLE_MODELS.get(model_name, 0.0),
-        time.time() + duration_sec,
-    )
-
-
 def reset_unavailable_models() -> None:
-    """Clear in-memory model cooldown registry (invoked on manual Streamlit hard refresh)."""
-    _UNAVAILABLE_MODELS.clear()
-
-
-def _filter_available_models(models: list[str]) -> list[str]:
-    """Filter out models currently in cooldown; if all are in cooldown, return original list as safety valve."""
-    now = time.time()
-    expired = [m for m, until in _UNAVAILABLE_MODELS.items() if now >= until]
-    for m in expired:
-        _UNAVAILABLE_MODELS.pop(m, None)
-
-    available = [m for m in models if m not in _UNAVAILABLE_MODELS]
-    return available if available else list(models)
-
-
-def discover_candidate_models(client: genai.Client) -> list[str]:
-    """
-    Dynamically inspect `client.models.list()` and rank text-capable Gemini models with a Stable-first policy:
-      1. Modern Stable high-speed workhorses (`hydrogen`, standard `flash`, major >= 3) — newest version first
-      2. Modern Stable `flash-lite` models (major >= 3) — newest version first
-      3. Modern Stable frontier/pro models (`neon`, `carbon`, `pro`, major >= 3)
-      4. Other Stable `gemini-*` text models (including legacy 2.x)
-      5. Preview / Experimental / `-latest` alias models (strictly last-resort fallback)
-    """
-    tier_stable_fast: list[tuple[tuple[int, int, int], str]] = []
-    tier_stable_lite: list[tuple[tuple[int, int, int], str]] = []
-    tier_stable_pro: list[tuple[tuple[int, int, int], str]] = []
-    tier_stable_other: list[tuple[tuple[int, int, int], str]] = []
-    tier_preview_or_alias: list[tuple[tuple[int, int, int], str]] = []
-
-    try:
-        for m in client.models.list():
-            raw_name = str(getattr(m, "name", "") or "").strip()
-            if not raw_name:
-                continue
-            short_name = raw_name.split("models/", 1)[-1]
-            low = short_name.lower()
-            if not low.startswith("gemini"):
-                continue
-            if any(bad in low for bad in EXCLUDED_MODEL_KEYWORDS):
-                continue
-
-            actions = (
-                getattr(m, "supported_actions", None)
-                or getattr(m, "supported_generation_methods", None)
-                or []
-            )
-            if actions and "generateContent" not in actions:
-                continue
-
-            major, minor = _extract_version_tuple(short_name)
-            is_unstable_or_alias = any(tag in low for tag in ("preview", "exp", "latest"))
-            is_lite = "lite" in low
-            is_fast_workhorse = ("hydrogen" in low) or ("flash" in low and not is_lite)
-            is_pro_tier = any(tag in low for tag in ("neon", "carbon", "pro"))
-
-            if is_unstable_or_alias:
-                sub_bonus = 1 if is_fast_workhorse else 0
-                tier_preview_or_alias.append(((major, minor, sub_bonus), short_name))
-            elif major >= 3 and is_fast_workhorse:
-                # Prefer hydrogen slightly over flash only on identical (major, minor)
-                sub_bonus = 1 if "hydrogen" in low else 0
-                tier_stable_fast.append(((major, minor, sub_bonus), short_name))
-            elif major >= 3 and is_lite:
-                tier_stable_lite.append(((major, minor, 0), short_name))
-            elif major >= 3 and is_pro_tier:
-                sub_bonus = 2 if "neon" in low else (1 if "carbon" in low else 0)
-                tier_stable_pro.append(((major, minor, sub_bonus), short_name))
-            else:
-                sub_bonus = 1 if (is_fast_workhorse or is_lite) else 0
-                tier_stable_other.append(((major, minor, sub_bonus), short_name))
-    except Exception as exc:
-        logger.warning("client.models.list() failed (%s); using curated Stable fallback models.", exc)
-
-    ordered: list[str] = []
-    for bucket in (
-        tier_stable_fast,
-        tier_stable_lite,
-        tier_stable_pro,
-        tier_stable_other,
-        tier_preview_or_alias,
-    ):
-        bucket.sort(key=lambda item: item[0], reverse=True)
-        for _, name in bucket:
-            if name not in ordered:
-                ordered.append(name)
-
-    # Guarantee curated Stable fallbacks if list() failed or returned partial results
-    for fallback_name in FALLBACK_GEMINI_MODELS:
-        if fallback_name not in ordered:
-            ordered.append(fallback_name)
-
-    return ordered
-
-
-def get_candidate_models(
-    client: genai.Client | None = None,
-    cache: SQLiteCacheManager | None = None,
-    force_refresh: bool = False,
-) -> list[str]:
-    """Return ordered Gemini candidate models using 12h SQLite cache, optional `GEMINI_MODEL` override, and cooldown filtering."""
-    cache_mgr = cache or default_cache
-    discovered: list[str] = []
-
-    if not force_refresh:
-        cached = cache_mgr.get(MODEL_LIST_CACHE_KEY, max_age_seconds=TTL_GEMINI_MODEL_LIST)
-        if isinstance(cached, list) and cached:
-            discovered = [str(x) for x in cached if str(x).strip()]
-
-    if not discovered:
-        if client is None:
-            api_key = get_gemini_api_key()
-            if api_key:
-                try:
-                    client = _build_genai_client(api_key, timeout_ms=10_000)
-                except Exception:
-                    client = None
-        if client is not None:
-            discovered = discover_candidate_models(client)
-            if discovered:
-                cache_mgr.set(MODEL_LIST_CACHE_KEY, discovered, ttl_seconds=TTL_GEMINI_MODEL_LIST)
-        else:
-            discovered = list(FALLBACK_GEMINI_MODELS)
-
-    override = get_gemini_model_override()
-    if override:
-        merged = [override] + [m for m in discovered if m != override]
-    else:
-        merged = discovered
-
-    return _filter_available_models(merged)
+    """Backward-compatible no-op (model selection is fixed to `GEMINI_MODEL_NAME`)."""
+    return None
 
 
 def get_gemini_status_summary(cache: SQLiteCacheManager | None = None) -> dict[str, Any]:
-    """Return lightweight status metadata for Streamlit UI display (active primary model, mode, key status)."""
+    """Return lightweight status metadata for Streamlit UI display."""
+    _ = cache
     api_key = get_gemini_api_key()
-    override = get_gemini_model_override()
     if not api_key:
         return {
             "configured": False,
@@ -319,13 +140,11 @@ def get_gemini_status_summary(cache: SQLiteCacheManager | None = None) -> dict[s
             "candidates": [],
         }
 
-    candidates = get_candidate_models(client=None, cache=cache, force_refresh=False)
-    primary = candidates[0] if candidates else (override or FALLBACK_GEMINI_MODELS[0])
     return {
         "configured": True,
-        "mode": "pinned" if override else "auto_stable",
-        "primary_model": primary,
-        "candidates": candidates[:6],
+        "mode": "fixed",
+        "primary_model": GEMINI_MODEL_NAME,
+        "candidates": [GEMINI_MODEL_NAME],
     }
 
 
@@ -458,22 +277,11 @@ def _build_analyst_prompt(
 """
 
 
-def _classify_gemini_error(exc: Exception) -> tuple[bool, bool, int]:
-    """
-    Classify a Gemini SDK exception into:
-      (should_retry_same_model, should_fallback_next_model, cooldown_seconds)
-    """
+def _is_transient_gemini_error(exc: Exception) -> bool:
+    """Return True if a Gemini SDK exception represents a transient rate-limit (429) or server/timeout (5xx) error."""
     msg = str(exc).lower()
     code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
 
-    is_404 = (
-        code == 404
-        or "404" in msg
-        or "not found" in msg
-        or "no longer available" in msg
-        or "not supported" in msg
-    )
-    is_zero_quota = "limit: 0" in msg or "limit:0" in msg
     is_429 = (
         code == 429
         or "429" in msg
@@ -485,26 +293,19 @@ def _classify_gemini_error(exc: Exception) -> tuple[bool, bool, int]:
         s in msg
         for s in ("500", "502", "503", "504", "unavailable", "overloaded", "high demand", "deadline", "timeout")
     )
-
-    if is_404 or is_zero_quota:
-        # Retired model or plan-unsupported model (`limit: 0`): skip immediately and cache 6h cooldown
-        return (False, True, _COOLDOWN_PERMANENT_ERROR_SEC)
-    if is_429 or is_5xx:
-        # Transient rate-limit or demand spike: allow brief retry, then 5m cooldown & switch model
-        return (True, True, _COOLDOWN_TRANSIENT_ERROR_SEC)
-    return (False, True, 0)
+    return bool(is_429 or is_5xx)
 
 
 def analyze_stock_with_gemini(
     stock_row: dict[str, Any] | pd.Series,
     news_items: list[dict[str, str]] | None = None,
     force_refresh: bool = False,
-    max_retries_per_model: int = 2,
+    max_retries: int = 2,
     cache: SQLiteCacheManager | None = None,
     macro_context: dict[str, Any] | None = None,
     short_term_timing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate on-demand Korean qualitative diagnosis with dynamic model fallback and 24h SQLite caching."""
+    """Generate on-demand Korean qualitative diagnosis using fixed `gemini-4-neon` with transient retry & 24h caching."""
     cache_mgr = cache or default_cache
     row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row)
     sym = normalize_ticker(str(row_dict.get("Ticker", "")))
@@ -540,95 +341,67 @@ def analyze_stock_with_gemini(
     )
 
     try:
-        client = _build_genai_client(api_key=api_key, timeout_ms=30_000)
+        client = _build_genai_client(api_key=api_key, timeout_ms=60_000)
     except Exception as exc:
         return {
             "ok": False,
             "ticker": sym,
-            "model_used": None,
+            "model_used": GEMINI_MODEL_NAME,
             "from_cache": False,
             "generated_at": datetime.now(timezone.utc).isoformat(),
             "markdown": f"⚠️ **Gemini 클라이언트 초기화 실패**: `{exc}`",
             "error": str(exc),
         }
 
-    candidates = get_candidate_models(client=client, cache=cache_mgr, force_refresh=False)
-    errors_log: list[str] = []
-    refreshed_model_list_on_404 = False
+    model_name = GEMINI_MODEL_NAME
+    last_error = ""
 
-    idx = 0
-    tried_models: list[str] = []
-    while idx < len(candidates) and len(tried_models) < 8:
-        model_name = candidates[idx]
-        idx += 1
-        if model_name in tried_models:
-            continue
-        tried_models.append(model_name)
+    for attempt in range(max_retries + 1):
+        try:
+            response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    temperature=0.25,
+                    max_output_tokens=4096,
+                ),
+            )
+            text = (getattr(response, "text", None) or "").strip()
+            if text:
+                payload = {
+                    "ok": True,
+                    "ticker": sym,
+                    "model_used": model_name,
+                    "from_cache": False,
+                    "generated_at": datetime.now(timezone.utc).isoformat(),
+                    "news_count": len(news_items),
+                    "markdown": text,
+                }
+                cache_mgr.set(cache_key, payload, ttl_seconds=TTL_AI_REPORT)
+                return payload
+            last_error = f"{model_name}: empty response text"
+            break
+        except Exception as exc:
+            last_error = f"{model_name} (attempt {attempt + 1}): {type(exc).__name__} - {exc}"
+            logger.warning("Gemini API call issue -> %s", last_error)
+            if _is_transient_gemini_error(exc) and attempt < max_retries:
+                backoff_sec = 1.0 * (2 ** attempt)
+                time.sleep(backoff_sec)
+                continue
+            break
 
-        for attempt in range(max_retries_per_model):
-            try:
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=prompt,
-                    config=types.GenerateContentConfig(
-                        temperature=0.25,
-                        max_output_tokens=4096,
-                    ),
-                )
-                text = (getattr(response, "text", None) or "").strip()
-                if text:
-                    payload = {
-                        "ok": True,
-                        "ticker": sym,
-                        "model_used": model_name,
-                        "from_cache": False,
-                        "generated_at": datetime.now(timezone.utc).isoformat(),
-                        "news_count": len(news_items),
-                        "markdown": text,
-                    }
-                    cache_mgr.set(cache_key, payload, ttl_seconds=TTL_AI_REPORT)
-                    return payload
-                errors_log.append(f"{model_name}: empty response text")
-                break
-            except Exception as exc:
-                err_summary = f"{model_name} (attempt {attempt + 1}): {type(exc).__name__} - {exc}"
-                logger.warning("Gemini API call issue -> %s", err_summary)
-                errors_log.append(err_summary)
-                should_retry, should_fallback, cooldown_sec = _classify_gemini_error(exc)
-
-                if should_retry and attempt + 1 < max_retries_per_model:
-                    backoff_sec = 1.0 * (2 ** attempt)
-                    time.sleep(backoff_sec)
-                    continue
-
-                if cooldown_sec > 0:
-                    _mark_model_cooldown(model_name, cooldown_sec)
-
-                # If a cached model returned 404 (deprecated since last 12h cache), refresh candidate list once
-                if cooldown_sec == _COOLDOWN_PERMANENT_ERROR_SEC and "404" in str(exc).lower() and not refreshed_model_list_on_404:
-                    refreshed_model_list_on_404 = True
-                    fresh_candidates = get_candidate_models(client=client, cache=cache_mgr, force_refresh=True)
-                    for fc in fresh_candidates:
-                        if fc not in candidates:
-                            candidates.append(fc)
-
-                if should_fallback:
-                    break
-                break
-
-    joined_errors = " | ".join(errors_log[-3:])
     return {
         "ok": False,
         "ticker": sym,
-        "model_used": None,
+        "model_used": model_name,
         "from_cache": False,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "markdown": (
-            "⚠️ **Gemini AI 분석 호출에 일시적으로 실패했습니다.**\n\n"
-            f"- 시도된 모델: `{', '.join(tried_models)}`\n"
-            f"- 오류 요약: `{joined_errors}`"
+            "⚠️ **Gemini AI 분석 호출에 실패했습니다.**\n\n"
+            f"- 사용 모델: `{model_name}`\n"
+            f"- 오류 요약: `{last_error}`"
         ),
-        "error": joined_errors,
+        "error": last_error,
     }
 
 

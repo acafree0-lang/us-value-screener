@@ -20,13 +20,13 @@ import scorer as _scorer_mod
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
 if (
     not hasattr(_config_mod, "RSI_PERIOD")
-    or not hasattr(_config_mod, "FALLBACK_GEMINI_MODELS")
+    or getattr(_config_mod, "GEMINI_MODEL_NAME", "") != "gemini-4-neon"
     or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _config_mod = importlib.reload(_config_mod)
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
-if getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v3:":
+if getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v4:":
     _ai_mod = importlib.reload(_ai_mod)
 if not hasattr(_stock_mod, "build_short_term_timing_summary"):
     _stock_mod = importlib.reload(_stock_mod)
@@ -1284,8 +1284,7 @@ with st.sidebar:
     cache_stats = default_cache.stats()
     gemini_status = get_gemini_status_summary(cache=default_cache)
     if gemini_status["configured"]:
-        mode_kr = "수동 고정" if gemini_status["mode"] == "pinned" else "최신 Stable 자동"
-        gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` ({mode_kr})"
+        gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` (고정)"
     else:
         gemini_line = "🤖 Gemini 모델: ⚠️ `GEMINI_API_KEY` 미설정"
     st.caption(
@@ -2287,8 +2286,7 @@ with tab3:
     with ai_col:
         st.markdown(f"#### 🤖 {selected_ticker} Gemini AI 심층 정성 분석")
         if gemini_status["configured"]:
-            mode_note = "환경변수 고정" if gemini_status["mode"] == "pinned" else "최신 Stable 자동 우선 · 한도/장애 시 자동 폴백"
-            st.caption(f"⚡ 활성 우선 모델: `{gemini_status['primary_model']}` ({mode_note})")
+            st.caption(f"⚡ 사용 모델: `{gemini_status['primary_model']}` (고정)")
         b_col1, b_col2 = st.columns([2, 1])
         with b_col1:
             trigger_deep_ai = st.button(
