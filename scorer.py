@@ -479,6 +479,428 @@ def _check_earnings_downtrend_warning(row: pd.Series | dict[str, Any], fin_track
     return False, ""
 
 
+BENTO_BUCKET_KEYS: tuple[str, ...] = (
+    "STRONG_BUY",
+    "QUALITY_WATCH",
+    "NEUTRAL_HOLD",
+    "OVERVALUED_HOT",
+    "EARNINGS_WARNING",
+)
+
+
+def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
+    """Classify a scored stock into 1 of 5 UI Bento summary buckets without changing core scoring."""
+    sig = str(row.get("Action_Signal", "") or "")
+    if bool(row.get("Is_Earnings_Warning", False)) or sig == ACTION_SIGNAL_LABELS["WARNING"] or "실적 하향 주의" in sig:
+        return "EARNINGS_WARNING"
+    if sig == ACTION_SIGNAL_LABELS["STRONG_BUY"] or "강력 분할매수" in sig:
+        return "STRONG_BUY"
+
+    fund_score = _safe(row.get("Fundamental_Score"))
+    min_fund = float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])
+    if (pd.notna(fund_score) and fund_score >= min_fund) or sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]:
+        return "QUALITY_WATCH"
+
+    track = str(row.get("Track", "Standard"))
+    per_disc = _safe(row.get("PER_5Y_Discount_Pct"))
+    sec_disc = _safe(row.get("PBR_5Y_Discount_Pct")) if track == "Financial" else _safe(row.get("EV_EBITDA_5Y_Discount_Pct"))
+    val_score = _safe(row.get("Valuation_Score"))
+    bb40_pct_b = _safe(row.get("BB40_pct_b"))
+    sma_diff = _safe(row.get("SMA_200_diff_pct"))
+
+    is_overvalued_5y = (
+        (pd.notna(per_disc) and per_disc <= -15.0)
+        or (pd.notna(sec_disc) and sec_disc <= -15.0)
+        or (pd.notna(val_score) and val_score < 14.0)
+    )
+    is_tech_hot = (pd.notna(bb40_pct_b) and bb40_pct_b >= 0.85) or (pd.notna(sma_diff) and sma_diff >= 15.0)
+    if is_overvalued_5y or is_tech_hot:
+        return "OVERVALUED_HOT"
+
+    return "NEUTRAL_HOLD"
+
+
+def _fmt_score_raw_num(val: Any, prefix: str = "", suffix: str = "", decimals: int = 1, signed: bool = False) -> str:
+    f = _safe(val)
+    if pd.isna(f):
+        return "N/A"
+    fmt = f"{f:+.{decimals}f}" if signed else f"{f:,.{decimals}f}"
+    return f"{prefix}{fmt}{suffix}"
+
+
+def build_score_breakdown(
+    row: pd.Series | dict[str, Any],
+    fin_track: bool,
+    q_parts: dict[str, float],
+    v_parts: dict[str, float],
+    t_parts: dict[str, float],
+    sector_gm_med: float = np.nan,
+    sector_om_med: float = np.nan,
+) -> list[dict[str, Any]]:
+    """Build 9 transparent score contribution items summing to 100 base points (40 / 40 / 20)."""
+    def _qp(k: str) -> float:
+        return float(q_parts.get(k, 0.0) or 0.0)
+
+    def _vp(k: str) -> float:
+        return float(v_parts.get(k, 0.0) or 0.0)
+
+    def _tp(k: str) -> float:
+        return float(t_parts.get(k, 0.0) or 0.0)
+
+    items: list[dict[str, Any]] = []
+
+    if not fin_track:
+        gm_txt = _fmt_score_raw_num(row.get("Gross_Margin_Pct"), suffix="%")
+        om_txt = _fmt_score_raw_num(row.get("Oper_Margin_Pct"), suffix="%")
+        roic_txt = _fmt_score_raw_num(row.get("ROIC_Pct"), suffix="%")
+        roe_txt = _fmt_score_raw_num(row.get("ROE_Pct"), suffix="%")
+        gm_b = _fmt_score_raw_num(sector_gm_med if pd.notna(sector_gm_med) else 45.0, suffix="%")
+        om_b = _fmt_score_raw_num(sector_om_med if pd.notna(sector_om_med) else 20.0, suffix="%")
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "수익성·해자",
+            "score": round(_qp("sector_margin_adv") + _qp("roic_roe"), 2),
+            "max_score": 12.0,
+            "raw_text": f"OM {om_txt} · ROIC {roic_txt}",
+            "rule_tip": (
+                f"섹터 대비 마진 우위 {_qp('sector_margin_adv'):.1f}/6점 (GM {gm_txt} vs 중앙 {gm_b}, OM {om_txt} vs 중앙 {om_b}) · "
+                f"자본효율성 {_qp('roic_roe'):.1f}/6점 (ROIC {roic_txt} ≥12%, ROE {roe_txt} ≥15% 기준)"
+            ),
+        })
+
+        rev_txt = _fmt_score_raw_num(row.get("Rev_YoY_Pct"), suffix="%", signed=True)
+        gm_d = _fmt_score_raw_num(row.get("GM_YoY_Diff_Pct"), suffix="%p", signed=True)
+        om_d = _fmt_score_raw_num(row.get("OM_YoY_Diff_Pct"), suffix="%p", signed=True)
+        fcf_txt = _fmt_score_raw_num(row.get("TTM_FCF_B"), prefix="$", suffix="B")
+        fcf_g = _fmt_score_raw_num(row.get("FCF_YoY_Pct"), suffix="%", signed=True)
+        eb_g = _fmt_score_raw_num(row.get("EBITDA_YoY_Pct"), suffix="%", signed=True)
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "실적 3단계 추세",
+            "score": round(_qp("rev_yoy") + _qp("margin_trend") + _qp("fcf_ebitda_growth"), 2),
+            "max_score": 12.0,
+            "raw_text": f"매출 {rev_txt} · FCF {fcf_txt}",
+            "rule_tip": (
+                f"TTM 매출 성장 {_qp('rev_yoy'):.1f}/4점 ({rev_txt}) · "
+                f"마진 안정/확대 {_qp('margin_trend'):.1f}/4점 (GM {gm_d}, OM {om_d}) · "
+                f"현금창출 {_qp('fcf_ebitda_growth'):.1f}/4점 (FCF {fcf_txt}, FCF YoY {fcf_g}, EBITDA YoY {eb_g})"
+            ),
+        })
+
+        eps5_txt = _fmt_score_raw_num(row.get("EPS_Next_5Y_Pct"), suffix="%", signed=True)
+        fwd_g = _implied_fwd_eps_growth_pct(row)
+        fwd_g_txt = _fmt_score_raw_num(fwd_g, suffix="%", signed=True)
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "미래 성장·전망",
+            "score": round(_qp("eps_next_5y") + _qp("fwd_eps_trend"), 2),
+            "max_score": 10.0,
+            "raw_text": f"5Y {eps5_txt} · Fwd {fwd_g_txt}",
+            "rule_tip": (
+                f"향후 5년 연평균 EPS 성장 {_qp('eps_next_5y'):.1f}/5점 ({eps5_txt}, ≥10% 고득점) · "
+                f"선행 EPS 추세 {_qp('fwd_eps_trend'):.1f}/5점 (내년/선행 implied {fwd_g_txt})"
+            ),
+        })
+
+        de_val = _safe(row.get("Debt_Eq"))
+        lt_de = _fmt_score_raw_num(row.get("LT_Debt_Eq"), suffix="x", decimals=2)
+        de_txt = _fmt_score_raw_num(de_val, suffix="x", decimals=2)
+        qr_txt = _fmt_score_raw_num(row.get("Quick_Ratio"), suffix="x", decimals=2)
+        nd_val = _safe(row.get("Net_Debt_B"))
+        sh_txt = _fmt_score_raw_num(row.get("Shares_3Y_Change_Pct"), suffix="%", signed=True)
+        fin_pos = "순현금" if (pd.notna(nd_val) and nd_val <= 0) else f"D/E {de_txt}"
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "재무 건전성·주주환원",
+            "score": round(_qp("debt_liquidity") + _qp("share_reduction_3y"), 2),
+            "max_score": 6.0,
+            "raw_text": f"{fin_pos} · 주식수 {sh_txt}",
+            "rule_tip": (
+                f"부채·유동성 {_qp('debt_liquidity'):.1f}/3점 (장기D/E {lt_de} ≤0.5, 총D/E {de_txt} ≤1.0, 당좌비율 {qr_txt} ≥1.0) · "
+                f"3년 발행주식수 변화 {_qp('share_reduction_3y'):.1f}/3점 ({sh_txt}, 감소 시 가점)"
+            ),
+        })
+
+        p5_txt = _fmt_score_raw_num(row.get("PER_5Y_Discount_Pct"), suffix="%", signed=True)
+        p1_txt = _fmt_score_raw_num(row.get("PER_1Y_Discount_Pct"), suffix="%", signed=True)
+        curr_pe = _fmt_score_raw_num(row.get("Current_PER"), suffix="x")
+        med_pe5 = _fmt_score_raw_num(row.get("PER_5Y_Median"), suffix="x")
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "5Y·1Y PER 할인율",
+            "score": round(_vp("per_5y_discount") + _vp("per_1y_discount"), 2),
+            "max_score": 12.0,
+            "raw_text": f"5Y {p5_txt} · 1Y {p1_txt}",
+            "rule_tip": (
+                f"5년 중앙값 PER 할인 {_vp('per_5y_discount'):.1f}/8점 (현재 {curr_pe} vs 5Y {med_pe5}, 할인율 {p5_txt}) · "
+                f"1년 중앙값 PER 할인 {_vp('per_1y_discount'):.1f}/4점 (할인율 {p1_txt}, 양수=저평가)"
+            ),
+        })
+
+        ev_d = _fmt_score_raw_num(row.get("EV_EBITDA_5Y_Discount_Pct"), suffix="%", signed=True)
+        curr_ev = _fmt_score_raw_num(row.get("Current_EV_EBITDA"), suffix="x")
+        med_ev5 = _fmt_score_raw_num(row.get("EV_EBITDA_5Y_Median"), suffix="x")
+        pfcf_txt = _fmt_score_raw_num(row.get("Current_PFCF"), suffix="x")
+        pfcf_d = _fmt_score_raw_num(row.get("PFCF_5Y_Discount_Pct"), suffix="%", signed=True)
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "EV/EBITDA·P/FCF 현금흐름 할인",
+            "score": round(_vp("ev_ebitda_5y_discount") + _vp("pfcf_and_bonus"), 2),
+            "max_score": 16.0,
+            "raw_text": f"EV {ev_d} · P/FCF {pfcf_txt}",
+            "rule_tip": (
+                f"5년 EV/EBITDA 할인 {_vp('ev_ebitda_5y_discount'):.1f}/10점 (현재 {curr_ev} vs 5Y {med_ev5}, 할인율 {ev_d}) · "
+                f"P/FCF 및 현금흐름 보너스 {_vp('pfcf_and_bonus'):.1f}/6점 (P/FCF {pfcf_txt}, 5Y 할인율 {pfcf_d})"
+            ),
+        })
+
+        fpe_txt = _fmt_score_raw_num(row.get("Fwd_PER"), suffix="x")
+        peg_txt = _fmt_score_raw_num(row.get("Fwd_PEG"), decimals=2)
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "성장성 대비 가치 Fwd PER·PEG",
+            "score": round(_vp("fwd_per_vs_ttm") + _vp("fwd_peg"), 2),
+            "max_score": 12.0,
+            "raw_text": f"Fwd {fpe_txt} · PEG {peg_txt}",
+            "rule_tip": (
+                f"Fwd PER < TTM PER {_vp('fwd_per_vs_ttm'):.1f}/4점 (선행 {fpe_txt} vs 현재 {curr_pe}) · "
+                f"Fwd PEG {_vp('fwd_peg'):.1f}/8점 ({peg_txt}, 1.5 이하 우수·2.0 이하 양호)"
+            ),
+        })
+    else:
+        roe_txt = _fmt_score_raw_num(row.get("ROE_Pct"), suffix="%")
+        roa_txt = _fmt_score_raw_num(row.get("ROA_Pct"), suffix="%", decimals=2)
+        nm_txt = _fmt_score_raw_num(row.get("Profit_Margin_Pct"), suffix="%")
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "자본수익성 ROE·ROA",
+            "score": round(_qp("roe") + _qp("roa_net_margin"), 2),
+            "max_score": 14.0,
+            "raw_text": f"ROE {roe_txt} · ROA {roa_txt}",
+            "rule_tip": (
+                f"금융주 ROE {_qp('roe'):.1f}/8점 ({roe_txt}, ≥12~15% 고득점) · "
+                f"ROA·순이익률 {_qp('roa_net_margin'):.1f}/6점 (ROA {roa_txt} ≥1.0%, 순이익률 {nm_txt})"
+            ),
+        })
+
+        rev_txt = _fmt_score_raw_num(row.get("Rev_YoY_Pct"), suffix="%", signed=True)
+        ni_txt = _fmt_score_raw_num(row.get("NI_YoY_Pct"), suffix="%", signed=True)
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "매출·순이익 성장 추세",
+            "score": round(_qp("rev_ni_yoy"), 2),
+            "max_score": 10.0,
+            "raw_text": f"매출 {rev_txt} · 순익 {ni_txt}",
+            "rule_tip": f"TTM 매출 YoY ({rev_txt}) 5점 + 순이익 YoY ({ni_txt}) 5점 합산 ({_qp('rev_ni_yoy'):.1f}/10점)",
+        })
+
+        eps5_txt = _fmt_score_raw_num(row.get("EPS_Next_5Y_Pct"), suffix="%", signed=True)
+        fwd_g = _implied_fwd_eps_growth_pct(row)
+        fwd_g_txt = _fmt_score_raw_num(fwd_g, suffix="%", signed=True)
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "미래 EPS 성장 전망",
+            "score": round(_qp("eps_next_5y") + _qp("fwd_eps_trend"), 2),
+            "max_score": 10.0,
+            "raw_text": f"5Y {eps5_txt} · Fwd {fwd_g_txt}",
+            "rule_tip": (
+                f"향후 5년 EPS 성장률 {_qp('eps_next_5y'):.1f}/5점 ({eps5_txt}) · "
+                f"선행 EPS 성장 추세 {_qp('fwd_eps_trend'):.1f}/5점 ({fwd_g_txt})"
+            ),
+        })
+
+        sh_txt = _fmt_score_raw_num(row.get("Shares_3Y_Change_Pct"), suffix="%", signed=True)
+        div_txt = _fmt_score_raw_num(row.get("Dividend_Pct"), suffix="%", decimals=2)
+        items.append({
+            "category": "QUALITY",
+            "category_label": "우량도",
+            "label": "자사주 소각·배당 환원",
+            "score": round(_qp("buyback_dividend_3y"), 2),
+            "max_score": 6.0,
+            "raw_text": f"주식수 {sh_txt} · 배당 {div_txt}",
+            "rule_tip": f"3년 자사주 소각({sh_txt}) 3.5점 + 배당수익률({div_txt}) 안정성 2.5점 합산 ({_qp('buyback_dividend_3y'):.1f}/6점)",
+        })
+
+        p5_txt = _fmt_score_raw_num(row.get("PER_5Y_Discount_Pct"), suffix="%", signed=True)
+        p1_txt = _fmt_score_raw_num(row.get("PER_1Y_Discount_Pct"), suffix="%", signed=True)
+        curr_pe = _fmt_score_raw_num(row.get("Current_PER"), suffix="x")
+        med_pe5 = _fmt_score_raw_num(row.get("PER_5Y_Median"), suffix="x")
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "5Y·1Y PER 할인율",
+            "score": round(_vp("per_5y_1y_discount"), 2),
+            "max_score": 12.0,
+            "raw_text": f"5Y {p5_txt} · 1Y {p1_txt}",
+            "rule_tip": f"5Y 중앙 PER 할인(8점, 현재 {curr_pe} vs 5Y {med_pe5}, {p5_txt}) + 1Y 중앙 PER 할인(4점, {p1_txt})",
+        })
+
+        b5_txt = _fmt_score_raw_num(row.get("PBR_5Y_Discount_Pct"), suffix="%", signed=True)
+        b1_txt = _fmt_score_raw_num(row.get("PBR_1Y_Discount_Pct"), suffix="%", signed=True)
+        curr_pb = _fmt_score_raw_num(row.get("Current_PBR"), suffix="x", decimals=2)
+        med_pb5 = _fmt_score_raw_num(row.get("PBR_5Y_Median"), suffix="x", decimals=2)
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "5Y·1Y PBR 자본가치 할인",
+            "score": round(_vp("pbr_5y_discount"), 2),
+            "max_score": 16.0,
+            "raw_text": f"PBR {curr_pb} ({b5_txt})",
+            "rule_tip": f"금융주 핵심 PBR 할인율: 5Y 중앙({med_pb5}) 대비 {b5_txt} (12점) + 1Y 중앙 대비 {b1_txt} (4점)",
+        })
+
+        fpe_txt = _fmt_score_raw_num(row.get("Fwd_PER"), suffix="x")
+        peg_txt = _fmt_score_raw_num(row.get("Fwd_PEG"), decimals=2)
+        items.append({
+            "category": "VALUATION",
+            "category_label": "저평가도",
+            "label": "선행 가치 Fwd PER·PEG",
+            "score": round(_vp("fwd_per_peg"), 2),
+            "max_score": 12.0,
+            "raw_text": f"Fwd {fpe_txt} · PEG {peg_txt}",
+            "rule_tip": f"선행 PER 절대 매력·축소(5점, 현재 {fpe_txt}) + Fwd PEG 성장 대비 가치(7점, {peg_txt})",
+        })
+
+    # Category 3: Technical Proximity (Identical for Both Tracks: 10 + 10 = 20 pts)
+    sma_diff_txt = _fmt_score_raw_num(row.get("SMA_200_diff_pct"), suffix="%", signed=True)
+    sma_price_txt = _fmt_score_raw_num(row.get("Target_SMA200"), prefix="$", decimals=2)
+    items.append({
+        "category": "TIMING",
+        "category_label": "목표가 근접도",
+        "label": "200일선 이격도",
+        "score": round(_tp("sma_200_pts"), 2),
+        "max_score": 10.0,
+        "raw_text": f"{sma_diff_txt} ({sma_price_txt})",
+        "rule_tip": "200일선 대비 -10% 이하 10점 · -10~0% 6~9.5점 · 0~+10% 1~5점 · +10% 초과 0점",
+    })
+
+    pct_b_txt = _fmt_score_raw_num(row.get("BB40_pct_b"), decimals=2)
+    bb_low_txt = _fmt_score_raw_num(row.get("Target_BB40_Lower"), prefix="$", decimals=2)
+    items.append({
+        "category": "TIMING",
+        "category_label": "목표가 근접도",
+        "label": "볼린저(40,2) 하단 근접도",
+        "score": round(_tp("bb40_pct_b_pts"), 2),
+        "max_score": 10.0,
+        "raw_text": f"%B {pct_b_txt} ({bb_low_txt})",
+        "rule_tip": "BB(40,2) %B ≤0.00 10점 · 0~0.25 6~9.5점 · 0.25~0.50 2~5점 · 0.50 초과 0점",
+    })
+
+    return items
+
+
+def generate_rule_based_commentary(row: pd.Series | dict[str, Any]) -> str:
+    """Generate a natural 0-second 2-sentence Korean rule-based summary for the stock detail header."""
+    track = str(row.get("Track", "Standard"))
+    is_warn = bool(row.get("Is_Earnings_Warning", False))
+    sig = str(row.get("Action_Signal", "") or "")
+
+    dd = _safe(row.get("High_52W_Drawdown_Pct"))
+    if pd.isna(dd):
+        dd = _safe(row.get("High_52W_DD_Pct"))
+    sma_diff = _safe(row.get("SMA_200_diff_pct"))
+    per_disc = _safe(row.get("PER_5Y_Discount_Pct"))
+    pbr_disc = _safe(row.get("PBR_5Y_Discount_Pct"))
+
+    # Sentence 1: Price position + Historical valuation posture
+    if pd.notna(dd):
+        if dd <= -20.0:
+            dd_phrase = f"52주 고점 대비 {dd:.1f}% 깊은 조정을 겪으며"
+        elif dd <= -10.0:
+            dd_phrase = f"52주 고점 대비 {dd:.1f}% 조정을 받은 상태로"
+        elif dd <= -4.0:
+            dd_phrase = f"52주 고점 대비 {dd:.1f}% 소폭 눌린 자리에서"
+        else:
+            dd_phrase = f"52주 고점 부근({dd:+.1f}%)의 강세 흐름을 유지하며"
+    else:
+        dd_phrase = "현재 주가 흐름을 유지하며"
+
+    if pd.notna(sma_diff):
+        sma_phrase = f"200일선보다 {abs(sma_diff):.1f}% {'아래' if sma_diff < 0 else '위'}에 위치해 있습니다"
+    else:
+        sma_phrase = "장기 추세선 부근에서 거래 중입니다"
+
+    val_bits: list[str] = []
+    if pd.notna(per_disc):
+        if per_disc >= 10.0:
+            val_bits.append(f"5년 중앙값 PER보다 {per_disc:.1f}% 저렴한 할인 구간")
+        elif per_disc > 0.0:
+            val_bits.append(f"5년 중앙값 PER 대비 {per_disc:.1f}% 소폭 할인")
+        elif per_disc <= -15.0:
+            val_bits.append(f"5년 중앙값 PER보다 {abs(per_disc):.1f}% 높은 프리미엄 구간")
+        else:
+            val_bits.append("5년 중앙값 PER 부근의 적정 수준")
+    if track == "Financial" and pd.notna(pbr_disc):
+        if pbr_disc >= 8.0:
+            val_bits.append(f"PBR은 {pbr_disc:.1f}% 할인")
+        elif pbr_disc <= -10.0:
+            val_bits.append(f"PBR은 {abs(pbr_disc):.1f}% 할증")
+
+    if val_bits:
+        sent1 = f"{dd_phrase} {sma_phrase} ({', '.join(val_bits)})."
+    else:
+        sent1 = f"{dd_phrase} {sma_phrase}."
+
+    # Sentence 2: Earnings health / warning + Forward EPS outlook & action stance
+    if is_warn:
+        reason = str(row.get("Warning_Reason", "") or "매출·마진·선행 EPS 동반 둔화")
+        sent2 = f"다만 {reason}로 실적 하향 주의 신호가 켜져 있어 성급한 저점 매수보다 본업 회복 여부 확인이 우선입니다."
+        return f"{sent1} {sent2}"
+
+    roe = _safe(row.get("ROE_Pct"))
+    om = _safe(row.get("Oper_Margin_Pct"))
+    de = _safe(row.get("Debt_Eq"))
+    nd_b = _safe(row.get("Net_Debt_B"))
+    eps5 = _safe(row.get("EPS_Next_5Y_Pct"))
+    fwd_g = _implied_fwd_eps_growth_pct(row)
+
+    health_parts: list[str] = []
+    if track == "Financial":
+        if pd.notna(roe):
+            health_parts.append(f"ROE {roe:.1f}%")
+    else:
+        if pd.notna(om):
+            health_parts.append(f"영업이익률 {om:.1f}%")
+        if pd.notna(nd_b) and nd_b <= 0:
+            health_parts.append("순현금 구조")
+        elif pd.notna(de):
+            if de <= 0.6:
+                health_parts.append(f"낮은 부채비율(D/E {de:.2f}x)")
+            elif de >= 1.5:
+                health_parts.append(f"다소 높은 부채비율(D/E {de:.2f}x)")
+            else:
+                health_parts.append(f"양호한 부채비율(D/E {de:.2f}x)")
+
+    growth_val = eps5 if pd.notna(eps5) else fwd_g
+    if pd.notna(growth_val):
+        growth_phrase = f"향후 연평균 EPS {growth_val:+.1f}% 성장이 기대되어" if pd.notna(eps5) else f"선행 EPS {growth_val:+.1f}% 변동이 예상되어"
+    else:
+        growth_phrase = "실적 체력이 유지되고 있어"
+
+    if "강력 분할매수" in sig:
+        act_phrase = "거시 환경 허용 시 목표 매수가 분할 진입을 검토할 구간입니다."
+    elif "Top 5" in sig or (pd.notna(_safe(row.get("Fundamental_Score"))) and _safe(row.get("Fundamental_Score")) >= float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])):
+        trig = _safe(row.get("Mechanical_Buy_Trigger"))
+        trig_txt = f"(${trig:,.2f})" if pd.notna(trig) else ""
+        act_phrase = f"조급한 추격보다 목표 매수가{trig_txt}까지 인내하며 대기하는 전략이 유리합니다."
+    else:
+        act_phrase = "추가 밸류에이션 할인 또는 목표 매수가 근접 시까지 보유·관망이 적절합니다."
+
+    prefix_health = f"{', '.join(health_parts)} 등 기초 체력이 확인되며 " if health_parts else ""
+    sent2 = f"{prefix_health}{growth_phrase} {act_phrase}"
+    return f"{sent1} {sent2}"
+
+
 def score_universe(
     metrics_df: pd.DataFrame,
     custom_weights: dict[str, float] | None = None,
@@ -520,6 +942,7 @@ def score_universe(
     warnings: list[bool] = []
     warning_reasons: list[str] = []
     breakdowns: list[dict[str, Any]] = []
+    score_breakdowns: list[list[dict[str, Any]]] = []
 
     for _, row in df.iterrows():
         fin_track = is_financial_track(
@@ -529,15 +952,19 @@ def score_universe(
         )
         tracks.append("Financial" if fin_track else "Standard")
 
+        sec_gm_med = np.nan
+        sec_om_med = np.nan
         if fin_track:
             q_raw, q_parts = _score_quality_financial(row)
             v_raw, v_parts = _score_valuation_financial(row)
         else:
             sec = str(row.get("Sector", ""))
+            sec_gm_med = sector_gm_medians.get(sec, np.nan)
+            sec_om_med = sector_om_medians.get(sec, np.nan)
             q_raw, q_parts = _score_quality_standard(
                 row,
-                sector_gm_med=sector_gm_medians.get(sec, np.nan),
-                sector_om_med=sector_om_medians.get(sec, np.nan),
+                sector_gm_med=sec_gm_med,
+                sector_om_med=sec_om_med,
             )
             v_raw, v_parts = _score_valuation_standard(row)
 
@@ -555,6 +982,17 @@ def score_universe(
         warnings.append(is_warn)
         warning_reasons.append(warn_msg)
         breakdowns.append({"quality": q_parts, "valuation": v_parts, "timing": t_parts})
+        score_breakdowns.append(
+            build_score_breakdown(
+                row=row,
+                fin_track=fin_track,
+                q_parts=q_parts,
+                v_parts=v_parts,
+                t_parts=t_parts,
+                sector_gm_med=sec_gm_med,
+                sector_om_med=sec_om_med,
+            )
+        )
 
     df["Track"] = tracks
     df["Quality_Score"] = quality_scores
@@ -565,6 +1003,7 @@ def score_universe(
     df["Is_Earnings_Warning"] = warnings
     df["Warning_Reason"] = warning_reasons
     df["Score_Details"] = breakdowns
+    df["Score_Breakdown"] = score_breakdowns
 
     # Mechanical Target Entry Prices (SMA 200, BB(40,2) Lower Band, and Strict Dual-Condition Trigger)
     df["Target_SMA200"] = df["SMA_200"].round(2)
@@ -603,6 +1042,7 @@ def score_universe(
     signals.loc[top_watch_idx] = ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]
 
     df["Action_Signal"] = signals
+    df["Bento_Bucket"] = [classify_bento_bucket(r) for _, r in df.iterrows()]
     df = df.sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False]).reset_index(drop=True)
     df["Rank"] = np.arange(1, len(df) + 1)
     return df

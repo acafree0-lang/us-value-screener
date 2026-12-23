@@ -34,6 +34,8 @@ PRICE_CACHE_PREFIX = "prices:daily_5y_v1:"
 FIN_CACHE_PREFIX = "financials:quarterly_5y_v1:"
 FX_CACHE_PREFIX = "fx:daily_5y_v1:"
 EARNINGS_CACHE_PREFIX = "earnings:next_v1:"
+CONSENSUS_CACHE_PREFIX = "consensus:fy_est_v1:"
+CONSENSUS_PER_CAP = 45.0
 
 _EDGAR_INITIALIZED = False
 
@@ -801,7 +803,8 @@ def _extract_yfinance_quarterly(ticker: str, cache_mgr: SQLiteCacheManager) -> p
         return pd.DataFrame()
 
     if not q_df.empty and not a_df.empty:
-        earliest_q = q_df["period_end"].min() - pd.Timedelta(days=45)
+        q_flow_valid = q_df[q_df["revenue"].notna() | q_df["net_income"].notna() | q_df["ocf"].notna()]
+        earliest_q = (q_flow_valid["period_end"].min() if not q_flow_valid.empty else q_df["period_end"].min()) - pd.Timedelta(days=45)
         older_a = a_df[a_df["period_end"] < earliest_q]
         merged = pd.concat([older_a, q_df], ignore_index=True)
         merged["source"] = "yfinance_Fallback"
@@ -1019,11 +1022,71 @@ def _yoy_growth_pct(curr: float, prev: float) -> float:
     return float((curr / prev - 1.0) * 100.0)
 
 
+def _compute_price_return_stats(price_df: pd.DataFrame | None) -> dict[str, float]:
+    """Compute 52W High, 52W drawdown %, YTD %, and 1Y return % from daily OHLCV DataFrame."""
+    out = {
+        "high_52w": np.nan,
+        "high_52w_dd_pct": np.nan,
+        "ytd_pct": np.nan,
+        "return_1y_pct": np.nan,
+    }
+    if price_df is None or price_df.empty or "Close" not in price_df.columns:
+        return out
+
+    df = price_df.copy()
+    if not isinstance(df.index, pd.DatetimeIndex):
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            df = df.dropna(subset=["Date"]).set_index("Date")
+        else:
+            df.index = pd.to_datetime(df.index, errors="coerce")
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.sort_index(ascending=True)
+    df = df[~df.index.duplicated(keep="last")]
+
+    close = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    if close.empty:
+        return out
+    curr_c = float(close.iloc[-1])
+    last_dt = close.index[-1]
+
+    # 52W High (252 trading days)
+    tail_252 = df.loc[close.index].tail(252)
+    high_col = tail_252["High"] if "High" in tail_252.columns else tail_252["Close"]
+    h_52w = pd.to_numeric(high_col, errors="coerce").max()
+    if pd.notna(h_52w) and float(h_52w) > 0:
+        out["high_52w"] = float(h_52w)
+        out["high_52w_dd_pct"] = (curr_c / float(h_52w) - 1.0) * 100.0
+
+    # YTD % (last close of previous calendar year vs latest close)
+    prev_yr = close[close.index.year < last_dt.year]
+    if not prev_yr.empty:
+        base_ytd = float(prev_yr.iloc[-1])
+        if base_ytd > 0:
+            out["ytd_pct"] = (curr_c / base_ytd - 1.0) * 100.0
+
+    # 1Y Return % (1 calendar year ago via backward lookup, fallback 252 trading days)
+    target_1y = last_dt - pd.DateOffset(years=1)
+    hist_1y = close[close.index <= target_1y]
+    if not hist_1y.empty:
+        base_1y = float(hist_1y.iloc[-1])
+        if base_1y > 0:
+            out["return_1y_pct"] = (curr_c / base_1y - 1.0) * 100.0
+    elif len(close) >= 253:
+        base_1y = float(close.iloc[-253])
+        if base_1y > 0:
+            out["return_1y_pct"] = (curr_c / base_1y - 1.0) * 100.0
+
+    return out
+
+
 def build_ticker_analytics(
     ticker: str,
     snap_row: dict[str, Any],
     price_df: pd.DataFrame,
     q_fin_df: pd.DataFrame,
+    sp500_ret_1y_pct: float = np.nan,
 ) -> dict[str, Any]:
     """Combine Finviz snapshot, 5Y daily technicals, and 5Y quarterly fundamentals into TTM & valuation bands."""
     sym = normalize_ticker(ticker)
@@ -1031,7 +1094,8 @@ def build_ticker_analytics(
     industry = str(snap_row.get("Industry", "Unknown"))
     fin_track = is_financial_track(sym, sector, industry)
 
-    # Latest Price & Technicals
+    # Latest Price, Technicals & Relative Returns
+    p_stats = _compute_price_return_stats(price_df)
     if price_df is not None and not price_df.empty:
         last_p = price_df.iloc[-1]
         close_price = float(last_p["Close"])
@@ -1044,6 +1108,13 @@ def build_ticker_analytics(
     else:
         close_price = float(snap_row.get("Price", np.nan))
         sma_200 = sma_200_diff = bb40_mid = bb40_upper = bb40_lower = bb40_pct_b = np.nan
+
+    snap_ytd = pd.to_numeric(snap_row.get("Perf_YTD_Pct"), errors="coerce")
+    eff_ytd = float(p_stats["ytd_pct"]) if pd.notna(p_stats["ytd_pct"]) else (float(snap_ytd) if pd.notna(snap_ytd) else np.nan)
+    eff_perf_ytd = float(snap_ytd) if pd.notna(snap_ytd) else (float(p_stats["ytd_pct"]) if pd.notna(p_stats["ytd_pct"]) else np.nan)
+    ret_1y = p_stats["return_1y_pct"]
+    sp_ret_1y = float(sp500_ret_1y_pct) if pd.notna(sp500_ret_1y_pct) else np.nan
+    vs_sp500_1y = (ret_1y - sp_ret_1y) if (pd.notna(ret_1y) and pd.notna(sp_ret_1y)) else np.nan
 
     mcap_snap = float(snap_row.get("Market_Cap", np.nan))
     implied_shares = (mcap_snap / close_price) if (pd.notna(mcap_snap) and mcap_snap > 0 and pd.notna(close_price) and close_price > 0) else None
@@ -1092,6 +1163,8 @@ def build_ticker_analytics(
         qf["ttm_op_income"] = _roll4("operating_income")
         qf["ttm_net_income"] = _roll4("net_income")
         qf["ttm_ebitda"] = _roll4("ebitda")
+        qf["ttm_ocf"] = _roll4("ocf")
+        qf["ttm_capex"] = _roll4("capex")
         qf["ttm_fcf"] = _roll4("fcf")
         qf["ttm_buybacks"] = _roll4("buybacks")
         qf["ttm_dividends"] = _roll4("dividends")
@@ -1242,7 +1315,13 @@ def build_ticker_analytics(
         "Quarters_Count": quarters_count,
         "Market_Cap_B": snap_row.get("Market_Cap_B", np.nan),
         "Close": round(close_price, 2) if pd.notna(close_price) else np.nan,
-        "Perf_YTD_Pct": snap_row.get("Perf_YTD_Pct", np.nan),
+        "Perf_YTD_Pct": round(eff_perf_ytd, 2) if pd.notna(eff_perf_ytd) else np.nan,
+        "YTD_Return_Pct": round(eff_ytd, 2) if pd.notna(eff_ytd) else np.nan,
+        "High_52W": round(p_stats["high_52w"], 2) if pd.notna(p_stats["high_52w"]) else np.nan,
+        "High_52W_Drawdown_Pct": round(p_stats["high_52w_dd_pct"], 2) if pd.notna(p_stats["high_52w_dd_pct"]) else np.nan,
+        "Return_1Y_Pct": round(ret_1y, 2) if pd.notna(ret_1y) else np.nan,
+        "SP500_Return_1Y_Pct": round(sp_ret_1y, 2) if pd.notna(sp_ret_1y) else np.nan,
+        "VS_SP500_1Y_Pct": round(vs_sp500_1y, 2) if pd.notna(vs_sp500_1y) else np.nan,
         # Technicals
         "SMA_200": round(sma_200, 2) if pd.notna(sma_200) else np.nan,
         "SMA_200_diff_pct": round(sma_200_diff, 2) if pd.notna(sma_200_diff) else np.nan,
@@ -1813,6 +1892,552 @@ def build_short_term_timing_summary(
 
 
 # ---------------------------------------------------------------------------
+# 4C. Consensus Estimates (FY1 / FY2) & Implied Target Price (5Y PER Med, 45x Cap)
+# ---------------------------------------------------------------------------
+def _extract_period_row(df: Any, period_key: str) -> dict[str, Any]:
+    """Safely extract a single period ('0y' or '+1y') row from yfinance estimate DataFrames."""
+    if not isinstance(df, pd.DataFrame) or df.empty or period_key not in df.index:
+        return {}
+    row = df.loc[period_key]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+
+    def _f(col: str) -> float | None:
+        if col not in row.index:
+            return None
+        v = pd.to_numeric(row.get(col), errors="coerce")
+        return None if (pd.isna(v) or np.isinf(float(v))) else float(v)
+
+    ccy = row.get("currency") if "currency" in row.index else None
+    ccy_str = str(ccy).upper().strip() if (ccy is not None and pd.notna(ccy) and str(ccy).strip()) else ""
+    analysts_raw = _f("numberOfAnalysts")
+    return {
+        "avg": _f("avg"),
+        "low": _f("low"),
+        "high": _f("high"),
+        "growth_pct": (_f("growth") * 100.0) if _f("growth") is not None else None,
+        "analysts": int(round(analysts_raw)) if analysts_raw is not None else None,
+        "currency": ccy_str,
+    }
+
+
+def _snap_adr_eps_scale(eps_usd: float | None, implied_fwd_eps: float | None) -> float:
+    """Detect multi-share ADR bundle ratio (e.g. 1 ADR = 5 local shares) and return adjustment multiplier."""
+    if eps_usd is None or implied_fwd_eps is None or eps_usd <= 0 or implied_fwd_eps <= 0:
+        return 1.0
+    ratio = implied_fwd_eps / eps_usd
+    if 0.55 <= ratio <= 1.80:
+        return 1.0
+    candidates = [0.1, 0.2, 0.25, 0.5, 2.0, 4.0, 5.0, 8.0, 10.0]
+    nearest = min(candidates, key=lambda c: abs(c - ratio))
+    if abs(nearest - ratio) / nearest <= 0.22:
+        return float(nearest)
+    return 1.0
+
+
+def _compute_consensus_payload(
+    ticker: str,
+    raw_est: dict[str, Any],
+    stock_row: dict[str, Any] | pd.Series | None,
+    cache_mgr: SQLiteCacheManager,
+) -> dict[str, Any]:
+    """Convert raw FY1/FY2 consensus estimates to USD, apply 45x PER cap, and compute implied prices."""
+    row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
+    curr_close = pd.to_numeric(row_dict.get("Close"), errors="coerce")
+    curr_close_f = float(curr_close) if (pd.notna(curr_close) and float(curr_close) > 0) else None
+    raw_per_5y = pd.to_numeric(row_dict.get("PER_5Y_Median"), errors="coerce")
+    raw_per_5y_f = float(raw_per_5y) if (pd.notna(raw_per_5y) and float(raw_per_5y) > 0) else None
+    fwd_pe = pd.to_numeric(row_dict.get("Fwd_PER"), errors="coerce")
+    fwd_pe_f = float(fwd_pe) if (pd.notna(fwd_pe) and float(fwd_pe) > 0) else None
+
+    is_capped = bool(raw_per_5y_f is not None and raw_per_5y_f > CONSENSUS_PER_CAP)
+    base_multiple = min(raw_per_5y_f, CONSENSUS_PER_CAP) if raw_per_5y_f is not None else None
+
+    src_ccy = str(raw_est.get("currency") or "USD").upper().strip() or "USD"
+    fx_rate = 1.0
+    fx_converted = False
+    if src_ccy != "USD":
+        fx_obj = _get_fx_series(src_ccy, "USD", cache_mgr)
+        if isinstance(fx_obj, pd.Series) and not fx_obj.empty:
+            last_fx = pd.to_numeric(fx_obj.iloc[-1], errors="coerce")
+            if pd.notna(last_fx) and float(last_fx) > 0:
+                fx_rate = float(last_fx)
+                fx_converted = True
+        elif isinstance(fx_obj, (int, float)) and float(fx_obj) > 0 and float(fx_obj) != 1.0:
+            fx_rate = float(fx_obj)
+            fx_converted = True
+
+    fy1_raw = raw_est.get("fy1") or {}
+    fy2_raw = raw_est.get("fy2") or {}
+
+    # Cross-check ADR share bundle ratio against Close / Fwd_PER
+    fy1_eps_usd_pre = (fy1_raw.get("eps_avg") * fx_rate) if fy1_raw.get("eps_avg") is not None else None
+    implied_fwd_eps = (curr_close_f / fwd_pe_f) if (curr_close_f is not None and fwd_pe_f is not None) else None
+    adr_scale = _snap_adr_eps_scale(fy1_eps_usd_pre, implied_fwd_eps)
+
+    periods_out: list[dict[str, Any]] = []
+    any_target_ok = False
+    has_any_eps = False
+    has_neg_eps = False
+
+    for code, label, src in (("FY1", "FY1 (올해)", fy1_raw), ("FY2", "FY2 (내년)", fy2_raw)):
+        rev_raw = src.get("rev_avg")
+        eps_raw = src.get("eps_avg")
+        rev_usd_b = ((rev_raw * fx_rate) / 1e9) if rev_raw is not None else None
+        eps_usd = (eps_raw * fx_rate * adr_scale) if eps_raw is not None else None
+
+        if eps_usd is not None:
+            has_any_eps = True
+            if eps_usd <= 0:
+                has_neg_eps = True
+
+        implied_price = None
+        upside_pct = None
+        if base_multiple is not None and eps_usd is not None and eps_usd > 0:
+            implied_price = round(base_multiple * eps_usd, 2)
+            any_target_ok = True
+            if curr_close_f is not None and curr_close_f > 0:
+                upside_pct = round((implied_price / curr_close_f - 1.0) * 100.0, 2)
+
+        periods_out.append({
+            "period": code,
+            "label": label,
+            "revenue_b": round(rev_usd_b, 2) if rev_usd_b is not None else None,
+            "rev_growth_pct": round(src["rev_growth_pct"], 2) if src.get("rev_growth_pct") is not None else None,
+            "eps_usd": round(eps_usd, 2) if eps_usd is not None else None,
+            "eps_growth_pct": round(src["eps_growth_pct"], 2) if src.get("eps_growth_pct") is not None else None,
+            "analysts": src.get("eps_analysts") or src.get("rev_analysts"),
+            "implied_price": implied_price,
+            "upside_pct": upside_pct,
+        })
+
+    skip_reason = ""
+    if not any_target_ok:
+        if not has_any_eps or has_neg_eps:
+            skip_reason = "컨센서스 EPS 추정치 미제공(또는 적자 전망)으로 예상 주가 산출 생략"
+        elif base_multiple is None:
+            skip_reason = "과거 5년 중앙값 PER 미확인으로 예상 주가 산출 생략"
+        else:
+            skip_reason = "유효한 컨센서스 EPS 추정치 부족으로 예상 주가 산출 생략"
+
+    return {
+        "ticker": ticker,
+        "available": bool(raw_est.get("available", False)),
+        "source_currency": src_ccy,
+        "fx_converted": fx_converted,
+        "fx_rate_to_usd": round(fx_rate, 4),
+        "adr_scale_applied": float(adr_scale),
+        "current_price": round(curr_close_f, 2) if curr_close_f is not None else None,
+        "raw_per_5y_median": round(raw_per_5y_f, 2) if raw_per_5y_f is not None else None,
+        "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
+        "is_capped_at_45": is_capped,
+        "can_estimate_price": any_target_ok,
+        "skip_reason": skip_reason,
+        "periods": periods_out,
+    }
+
+
+def fetch_consensus_estimates(
+    ticker: str,
+    stock_row: dict[str, Any] | pd.Series | None = None,
+    force_refresh: bool = False,
+    cache: SQLiteCacheManager | None = None,
+) -> dict[str, Any]:
+    """Fetch FY1/FY2 consensus Revenue & EPS estimates from yfinance (12h cached, FX/ADR-safe)."""
+    sym = normalize_ticker(ticker)
+    cache_mgr = cache or default_cache
+    if not sym:
+        return _compute_consensus_payload("", {"available": False}, stock_row, cache_mgr)
+
+    cache_key = f"{CONSENSUS_CACHE_PREFIX}{sym}"
+    raw_est: dict[str, Any] | None = None
+
+    if not force_refresh:
+        cached = cache_mgr.get(cache_key, max_age_seconds=TTL_DAILY_DATA)
+        if isinstance(cached, dict) and "fy1" in cached and "fy2" in cached:
+            raw_est = cached
+
+    if raw_est is None:
+        raw_est = {"available": False, "currency": "USD", "fy1": {}, "fy2": {}}
+        try:
+            tk = yf.Ticker(sym)
+            ee = getattr(tk, "earnings_estimate", None)
+            re_df = getattr(tk, "revenue_estimate", None)
+
+            fy1_e = _extract_period_row(ee, "0y")
+            fy2_e = _extract_period_row(ee, "+1y")
+            fy1_r = _extract_period_row(re_df, "0y")
+            fy2_r = _extract_period_row(re_df, "+1y")
+
+            ccy = fy1_e.get("currency") or fy1_r.get("currency") or fy2_e.get("currency") or fy2_r.get("currency") or "USD"
+            raw_est = {
+                "available": bool(fy1_e or fy2_e or fy1_r or fy2_r),
+                "currency": ccy,
+                "fy1": {
+                    "eps_avg": fy1_e.get("avg"),
+                    "eps_growth_pct": fy1_e.get("growth_pct"),
+                    "eps_analysts": fy1_e.get("analysts"),
+                    "rev_avg": fy1_r.get("avg"),
+                    "rev_growth_pct": fy1_r.get("growth_pct"),
+                    "rev_analysts": fy1_r.get("analysts"),
+                },
+                "fy2": {
+                    "eps_avg": fy2_e.get("avg"),
+                    "eps_growth_pct": fy2_e.get("growth_pct"),
+                    "eps_analysts": fy2_e.get("analysts"),
+                    "rev_avg": fy2_r.get("avg"),
+                    "rev_growth_pct": fy2_r.get("growth_pct"),
+                    "rev_analysts": fy2_r.get("analysts"),
+                },
+            }
+            cache_mgr.set(cache_key, raw_est, ttl_seconds=TTL_DAILY_DATA)
+        except Exception as exc:
+            logger.debug("Consensus estimates unavailable for %s: %s", sym, exc)
+            stale = cache_mgr.get(cache_key, allow_stale=True)
+            if isinstance(stale, dict) and "fy1" in stale:
+                raw_est = stale
+
+    return _compute_consensus_payload(sym, raw_est, stock_row, cache_mgr)
+
+
+# ---------------------------------------------------------------------------
+# 4D. Structured Financial Statement Tables (Annual 5Y+TTM & Quarterly 8Q)
+# ---------------------------------------------------------------------------
+def _fmt_fin_cell(val: float | None, unit: str) -> str:
+    """Format a financial table cell into human-readable $B / $M / % / $ strings."""
+    if val is None or (isinstance(val, float) and (np.isnan(val) or np.isinf(val))):
+        return "-"
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return "-"
+    if unit == "pct":
+        return f"{v:+.1f}%"
+    if unit == "eps":
+        return f"-${abs(v):,.2f}" if v < 0 else f"${v:,.2f}"
+    # money
+    sign = "-" if v < 0 else ""
+    av = abs(v)
+    if av >= 1e9:
+        return f"{sign}${av / 1e9:,.2f}B"
+    if av >= 1e6:
+        return f"{sign}${av / 1e6:,.1f}M"
+    return f"{sign}${av:,.0f}"
+
+
+def _clean_opt_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+        return None if (np.isnan(f) or np.isinf(f)) else f
+    except (TypeError, ValueError):
+        return None
+
+
+def _extract_fiscal_year(fiscal_label: str, period_end: pd.Timestamp) -> int:
+    """Parse fiscal year integer from edgartools / yfinance labels."""
+    lbl = str(fiscal_label or "").strip()
+    if lbl.startswith("Q") and " " in lbl:
+        parts = lbl.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            return int(parts[1])
+    if lbl.startswith("YF_FY") and "_" in lbl:
+        yr_part = lbl.replace("YF_FY", "").split("_")[0]
+        if yr_part.isdigit():
+            return int(yr_part)
+    if pd.notna(period_end):
+        return int(pd.Timestamp(period_end).year)
+    return 0
+
+
+def _format_quarter_col_label(fiscal_label: str, period_end: pd.Timestamp) -> str:
+    """Format quarter column header compactly (e.g. \"'26 Q3\")."""
+    lbl = str(fiscal_label or "").strip()
+    if lbl.startswith("Q") and " " in lbl:
+        parts = lbl.split()
+        if len(parts) == 2 and parts[1].isdigit():
+            return f"'{parts[1][-2:]} {parts[0]}"
+    if lbl.startswith("YF_FY") and "_Q" in lbl:
+        yr_part, q_part = lbl.replace("YF_FY", "").split("_", 1)
+        if yr_part.isdigit():
+            return f"'{yr_part[-2:]} {q_part}"
+    if pd.notna(period_end):
+        ts = pd.Timestamp(period_end)
+        q_num = (ts.month - 1) // 3 + 1
+        return f"'{str(ts.year)[-2:]} Q{q_num}"
+    return lbl or "Q?"
+
+
+def _build_stmt_bundle(
+    period_cols: list[str],
+    metric_specs: list[tuple[str, str, list[float | None]]],
+) -> dict[str, Any]:
+    """Assemble display DataFrame and raw numeric rows for one (period_mode, stmt_mode) view."""
+    rows_meta: list[dict[str, Any]] = []
+    table_records: list[dict[str, Any]] = []
+    for name, unit, vals in metric_specs:
+        clean_vals = [_clean_opt_float(v) for v in vals]
+        fmt_vals = [_fmt_fin_cell(v, unit) for v in clean_vals]
+        rows_meta.append({
+            "metric": name,
+            "unit": unit,
+            "values": clean_vals,
+            "formatted": fmt_vals,
+        })
+        rec: dict[str, Any] = {"항목": name}
+        for col_lbl, f_str in zip(period_cols, fmt_vals):
+            rec[col_lbl] = f_str
+        table_records.append(rec)
+
+    disp_df = pd.DataFrame(table_records, columns=["항목"] + period_cols) if table_records else pd.DataFrame(columns=["항목"] + period_cols)
+    return {
+        "columns": period_cols,
+        "display_df": disp_df,
+        "rows": rows_meta,
+    }
+
+
+def build_financial_statement_tables(
+    ttm_df: pd.DataFrame | None,
+    stock_row: dict[str, Any] | pd.Series | None = None,
+) -> dict[str, Any]:
+    """Build Annual (5Y+TTM) and Quarterly (up to 8Q) Income Statement & Cash Flow tables from cached `quarterly_ttm_df`."""
+    row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
+    track = str(row_dict.get("Track", "Standard"))
+    is_fin = track == "Financial"
+
+    empty_stmt = {"columns": [], "display_df": pd.DataFrame(columns=["항목"]), "rows": []}
+    if ttm_df is None or ttm_df.empty:
+        return {
+            "available": False,
+            "is_financial": is_fin,
+            "source": "N/A",
+            "annual": {"income": empty_stmt, "cashflow": empty_stmt},
+            "quarterly": {"income": empty_stmt, "cashflow": empty_stmt},
+        }
+
+    df = ttm_df.copy()
+    df["period_end"] = pd.to_datetime(df["period_end"], errors="coerce")
+    for col in ("revenue", "gross_profit", "operating_income", "net_income", "ebitda", "ocf", "capex", "fcf", "shares_aligned", "shares"):
+        if col in df.columns:
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        else:
+            df[col] = np.nan
+
+    if df["shares_aligned"].isna().all():
+        df["shares_aligned"] = df["shares"]
+
+    valid_mask = df["revenue"].notna() | df["net_income"].notna() | df["ocf"].notna()
+    vdf = df.loc[valid_mask].sort_values("period_end", ascending=True).reset_index(drop=True)
+    if vdf.empty:
+        return {
+            "available": False,
+            "is_financial": is_fin,
+            "source": "N/A",
+            "annual": {"income": empty_stmt, "cashflow": empty_stmt},
+            "quarterly": {"income": empty_stmt, "cashflow": empty_stmt},
+        }
+
+    # Effective CAPEX fallback when capex is missing but OCF & FCF both exist and differ
+    capex_eff = vdf["capex"].copy()
+    derive_mask = capex_eff.isna() & vdf["ocf"].notna() & vdf["fcf"].notna() & ((vdf["ocf"] - vdf["fcf"]).abs() > 1e5)
+    capex_eff.loc[derive_mask] = (vdf.loc[derive_mask, "ocf"] - vdf.loc[derive_mask, "fcf"]).abs()
+    vdf["capex_eff"] = capex_eff
+
+    sh_pos = vdf["shares_aligned"].where(vdf["shares_aligned"] > 0, np.nan)
+    vdf["diluted_eps"] = vdf["net_income"] / sh_pos
+    vdf["fy_num"] = [_extract_fiscal_year(lbl, pe) for lbl, pe in zip(vdf["fiscal_label"], vdf["period_end"])]
+
+    src_label = str(vdf["source"].iloc[-1]) if "source" in vdf.columns else "Cached"
+
+    # ---------------- 1) ANNUAL (Latest 5 Completed FY + TTM) ----------------
+    fy_groups: list[dict[str, Any]] = []
+    valid_fys = sorted(int(y) for y in vdf["fy_num"].unique() if y > 0)
+    max_fy = max(valid_fys) if valid_fys else 0
+
+    for fy in valid_fys:
+        g = vdf[vdf["fy_num"] == fy]
+        n_q = len(g)
+        if n_q >= 4:
+            scale = 1.0
+            min_cnt = 3
+            g_use = g.tail(4)
+            rev_s = g_use["revenue"].sum(min_count=min_cnt)
+            gp_s = g_use["gross_profit"].sum(min_count=min_cnt)
+            op_s = g_use["operating_income"].sum(min_count=min_cnt)
+            ni_s = g_use["net_income"].sum(min_count=min_cnt)
+            eb_s = g_use["ebitda"].sum(min_count=min_cnt)
+            ocf_s = g_use["ocf"].sum(min_count=min_cnt)
+            cap_s = g_use["capex_eff"].sum(min_count=min_cnt)
+            fcf_s = g_use["fcf"].sum(min_count=min_cnt)
+            sh_avg = g_use["shares_aligned"].mean()
+            eps_s = (ni_s / sh_avg) if (pd.notna(ni_s) and pd.notna(sh_avg) and sh_avg > 0) else np.nan
+        elif fy < max_fy and n_q >= 2:
+            scale = 4.0
+            rev_s = g["revenue"].mean() * scale if g["revenue"].notna().any() else np.nan
+            gp_s = g["gross_profit"].mean() * scale if g["gross_profit"].notna().any() else np.nan
+            op_s = g["operating_income"].mean() * scale if g["operating_income"].notna().any() else np.nan
+            ni_s = g["net_income"].mean() * scale if g["net_income"].notna().any() else np.nan
+            eb_s = g["ebitda"].mean() * scale if g["ebitda"].notna().any() else np.nan
+            ocf_s = g["ocf"].mean() * scale if g["ocf"].notna().any() else np.nan
+            cap_s = g["capex_eff"].mean() * scale if g["capex_eff"].notna().any() else np.nan
+            fcf_s = g["fcf"].mean() * scale if g["fcf"].notna().any() else np.nan
+            sh_avg = g["shares_aligned"].mean()
+            eps_s = (ni_s / sh_avg) if (pd.notna(ni_s) and pd.notna(sh_avg) and sh_avg > 0) else np.nan
+        else:
+            continue
+
+        fy_groups.append({
+            "label": f"FY{str(fy)[-2:]}",
+            "fy": fy,
+            "revenue": _clean_opt_float(rev_s),
+            "rev_growth": None,
+            "gross_profit": _clean_opt_float(gp_s),
+            "operating_income": _clean_opt_float(op_s),
+            "net_income": _clean_opt_float(ni_s),
+            "diluted_eps": _clean_opt_float(eps_s),
+            "ebitda": _clean_opt_float(eb_s),
+            "ocf": _clean_opt_float(ocf_s),
+            "capex": _clean_opt_float(cap_s),
+            "fcf": _clean_opt_float(fcf_s),
+        })
+
+    # Compute YoY revenue growth across consecutive FYs before slicing to 5 displayed years
+    for i in range(1, len(fy_groups)):
+        c_r = fy_groups[i]["revenue"]
+        p_r = fy_groups[i - 1]["revenue"]
+        if c_r is not None and p_r is not None and p_r > 0:
+            fy_groups[i]["rev_growth"] = (c_r / p_r - 1.0) * 100.0
+
+    ann_records = fy_groups[-5:]
+
+    # Build TTM column (latest 4 valid quarters)
+    tail4 = vdf.tail(4)
+    last_row = vdf.iloc[-1]
+
+    def _ttm_pick(ttm_col: str, raw_col: str) -> float | None:
+        if ttm_col in vdf.columns and pd.notna(last_row.get(ttm_col)):
+            return _clean_opt_float(last_row.get(ttm_col))
+        if len(tail4) >= 3 and tail4[raw_col].notna().sum() >= 3:
+            return _clean_opt_float(tail4[raw_col].mean() * 4.0)
+        return None
+
+    ttm_rev = _ttm_pick("ttm_revenue", "revenue")
+    ttm_gp = _ttm_pick("ttm_gross_profit", "gross_profit")
+    ttm_op = _ttm_pick("ttm_op_income", "operating_income")
+    ttm_ni = _ttm_pick("ttm_net_income", "net_income")
+    ttm_eb = _ttm_pick("ttm_ebitda", "ebitda")
+    ttm_ocf = _ttm_pick("ttm_ocf", "ocf")
+    ttm_cap = _ttm_pick("ttm_capex", "capex_eff")
+    ttm_fcf = _ttm_pick("ttm_fcf", "fcf")
+
+    ttm_eps = _clean_opt_float(last_row.get("ttm_eps"))
+    if ttm_eps is None and ttm_ni is not None:
+        sh_latest = _clean_opt_float(last_row.get("shares_aligned"))
+        if sh_latest is not None and sh_latest > 0:
+            ttm_eps = ttm_ni / sh_latest
+
+    ttm_rev_g = _clean_opt_float(row_dict.get("Rev_YoY_Pct"))
+    if ttm_rev_g is None and len(vdf) >= 5 and "ttm_revenue" in vdf.columns:
+        prev_ttm_r = _clean_opt_float(vdf.iloc[-5].get("ttm_revenue"))
+        if ttm_rev is not None and prev_ttm_r is not None and prev_ttm_r > 0:
+            ttm_rev_g = (ttm_rev / prev_ttm_r - 1.0) * 100.0
+
+    ann_records.append({
+        "label": "TTM",
+        "fy": 9999,
+        "revenue": ttm_rev,
+        "rev_growth": ttm_rev_g,
+        "gross_profit": ttm_gp,
+        "operating_income": ttm_op,
+        "net_income": ttm_ni,
+        "diluted_eps": ttm_eps,
+        "ebitda": ttm_eb,
+        "ocf": ttm_ocf,
+        "capex": ttm_cap,
+        "fcf": ttm_fcf,
+    })
+
+    ann_cols = [r["label"] for r in ann_records]
+
+    def _income_specs_for(recs: list[dict[str, Any]]) -> list[tuple[str, str, list[float | None]]]:
+        specs: list[tuple[str, str, list[float | None]]] = [
+            ("매출", "money", [r["revenue"] for r in recs]),
+            ("매출성장률(%)", "pct", [r["rev_growth"] for r in recs]),
+        ]
+        gp_vals = [r["gross_profit"] for r in recs]
+        if not is_fin or any(v is not None for v in gp_vals):
+            if any(v is not None for v in gp_vals) or not is_fin:
+                specs.append(("매출총이익", "money", gp_vals))
+        specs.extend([
+            ("영업이익", "money", [r["operating_income"] for r in recs]),
+            ("순이익", "money", [r["net_income"] for r in recs]),
+            ("희석 EPS($)", "eps", [r["diluted_eps"] for r in recs]),
+        ])
+        eb_vals = [r["ebitda"] for r in recs]
+        if not is_fin:
+            specs.append(("EBITDA", "money", eb_vals))
+        return specs
+
+    def _cf_specs_for(recs: list[dict[str, Any]]) -> list[tuple[str, str, list[float | None]]]:
+        return [
+            ("영업현금흐름(OCF)", "money", [r["ocf"] for r in recs]),
+            ("CAPEX", "money", [r["capex"] for r in recs]),
+            ("잉여현금흐름(FCF)", "money", [r["fcf"] for r in recs]),
+        ]
+
+    # ---------------- 2) QUARTERLY (Latest 8 Quarters) ----------------
+    real_q = vdf[~vdf["fiscal_label"].astype(str).str.startswith("YF_FY")].copy()
+    q_src = real_q if len(real_q) >= 4 else vdf.copy()
+    q_tail = q_src.tail(8).reset_index(drop=True)
+
+    q_records: list[dict[str, Any]] = []
+    for _, qr in q_tail.iterrows():
+        pe = qr["period_end"]
+        rev_q = _clean_opt_float(qr["revenue"])
+        rev_g_yoy = None
+        if rev_q is not None and pd.notna(pe):
+            target_pe = pe - pd.Timedelta(days=365)
+            diffs = (vdf["period_end"] - target_pe).abs()
+            matches = vdf.loc[diffs <= pd.Timedelta(days=45)]
+            if not matches.empty:
+                best_idx = diffs.loc[matches.index].idxmin()
+                prev_r = _clean_opt_float(vdf.loc[best_idx, "revenue"])
+                if prev_r is not None and prev_r > 0:
+                    rev_g_yoy = (rev_q / prev_r - 1.0) * 100.0
+        q_records.append({
+            "label": _format_quarter_col_label(str(qr["fiscal_label"]), pe),
+            "revenue": rev_q,
+            "rev_growth": rev_g_yoy,
+            "gross_profit": _clean_opt_float(qr["gross_profit"]),
+            "operating_income": _clean_opt_float(qr["operating_income"]),
+            "net_income": _clean_opt_float(qr["net_income"]),
+            "diluted_eps": _clean_opt_float(qr["diluted_eps"]),
+            "ebitda": _clean_opt_float(qr["ebitda"]),
+            "ocf": _clean_opt_float(qr["ocf"]),
+            "capex": _clean_opt_float(qr["capex_eff"]),
+            "fcf": _clean_opt_float(qr["fcf"]),
+        })
+
+    q_cols = [r["label"] for r in q_records]
+
+    return {
+        "available": True,
+        "is_financial": is_fin,
+        "source": src_label,
+        "annual": {
+            "income": _build_stmt_bundle(ann_cols, _income_specs_for(ann_records)),
+            "cashflow": _build_stmt_bundle(ann_cols, _cf_specs_for(ann_records)),
+        },
+        "quarterly": {
+            "income": _build_stmt_bundle(q_cols, _income_specs_for(q_records)),
+            "cashflow": _build_stmt_bundle(q_cols, _cf_specs_for(q_records)),
+        },
+    }
+
+
+# ---------------------------------------------------------------------------
 # 5. Universe-Wide Batch Pipeline Entry Point
 # ---------------------------------------------------------------------------
 def build_universe_dataset(
@@ -1832,7 +2457,10 @@ def build_universe_dataset(
     _ensure_edgar_identity()
 
     tickers = [normalize_ticker(t) for t in universe_df["Ticker"].tolist()]
-    price_map = fetch_batch_prices(tickers, force_refresh=force_refresh, cache=cache_mgr)
+    fetch_syms = list(dict.fromkeys(tickers + ["^GSPC"]))
+    price_map = fetch_batch_prices(fetch_syms, force_refresh=force_refresh, cache=cache_mgr)
+    sp500_stats = _compute_price_return_stats(price_map.get("^GSPC", pd.DataFrame()))
+    sp500_ret_1y_pct = sp500_stats["return_1y_pct"]
 
     # Fetch 5Y quarterly financials concurrently (4 workers stays politely within SEC 10 req/s rate limit)
     fin_map: dict[str, pd.DataFrame] = {}
@@ -1865,6 +2493,7 @@ def build_universe_dataset(
             snap_row=snap_dict,
             price_df=price_map.get(sym, pd.DataFrame()),
             q_fin_df=fin_map.get(sym, pd.DataFrame()),
+            sp500_ret_1y_pct=sp500_ret_1y_pct,
         )
         rows.append(bundle["metrics"])
         histories[sym] = {

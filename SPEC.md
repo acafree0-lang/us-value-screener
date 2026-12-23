@@ -92,15 +92,27 @@ us-value-screener/
   - `👀 저평가 우량 Top 5 (목표 매수가 대기)`: Top 5 non-warning stocks ranked by **(Quality + Valuation score)** when not yet in `🟢`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
   - `⚪ 보유/관망`: All remaining stocks.
 
-## 5. Streamlit 3-Tier Top-Down UI Layout (`app.py`)
-- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, custom watchlist ticker input, and scoring category weight sliders (no manual macro inputs).
-- **Top Composite Action Banner**: Priority-tree verdict (`🔴` / `🟣` / `🔵` / `🟠` / `🟢`), 1-line tactical guidance, recommended deployment multiplier (`100%` / `50%` / `30~50%` / `0%`), and active warning & bottom-signal chips.
-- **Section 1 — 1단계 매크로 게이트 (6 Cards)**: `macro_status` badge + `🌟 매크로 바닥 전환` badge (when active) + Group A (3 columns: HY Spread, MOVE, 10Y Term Premium) & Group B (3 columns: NFCI, Sahm Rule, PPI vs CPI YoY) with release frequency `[일간]`/`[주간]`/`[월간]`, as-of date, current value, delta, risk light, and separate `🔵` bottom badge.
-- **Section 2 — 2단계 시장 전술·타이밍 (4 Cards)**: 4-column layout (`VIX`, `S&P 500 52W Drawdown`, `S&P 500 RSI(14)`, `SKEW`), visually displaying `🔒 매크로 경보로 매수 잠금 중` on VIX during `LOCK_DEFENSE`.
-- **Section 3 — 3단계 개별 종목 스크리너 (Tab 1~3 Auto-Linked to Macro Verdict)**:
-  - `LOCK_DEFENSE`: Pin `🔴 매크로 경보로 신규 매수 잠금(관심종목 모니터링 전용, 권장 비중 0%)` warning banner at the top of Tab 1.
-  - `BOTTOM_SCOUT` / `BUY_STEP_1~4`: Display recommended deployment scale (`100%` / `50%` / `30~50%`) directly on Tab 1 recommendation & Top 5 cards.
-  - `OVERHEATED_CAUTION`: Display `🟠 시장 단기 과열 구간 — 신규 추격매수 자제, 목표 매수가까지 인내` caution bar at the top of Tab 1 and Tab 2.
-  - **Tab 1**: User Custom Watchlist cards (if entered) + Section A (`🟢 강력 분할매수`) + Section B (`👀 상시 저평가 우량 Top 5`) + Warning Expander.
-  - **Tab 2**: Filterable/sortable color-highlighted ~45-stock scoreboard + CSV download + beginner-friendly 30-column legend cards.
-  - **Tab 3**: 3 institutional Plotly Deep-Dive charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + Compact Short-Term Entry Timing Summary Box (`[1줄 상태 배너 + 미니 지표 4칸]`: BB(20,2) %B, 종목 RSI(14) 방향, MACD(12,26,9) 모멘텀, 20일 평균 대비 거래량·양/음봉, 5일·20일선 위치, 다음 실적 발표 D-Day) + recent news + `[🤖 Gemini AI 심층 진단 실행]` (4-part report using fixed `gemini-4-neon`, cached under `ai_report:v4:`).
+## 5. Streamlit Fintech 3-View UI Layout (`app.py`)
+- **Global UI System**:
+  - `US Mega-Cap Screener` header with data timestamp and 1-click **`st.segmented_control`** navigation bar: **`시그널 보드` | `종목 상세` | `밸류·마진 비교`** (`st.session_state["active_view"]` & `["selected_ticker"]` synced).
+  - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF export polish, and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`).
+- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, custom watchlist ticker input, and scoring category weight sliders (dynamically recomputing all scores, 5-stage distribution counts, and `Score_Breakdown`).
+- **Smart-Compressed Top Strategy Banner & Macro/Timing Strip**:
+  - Always-visible wide **오늘의 투자 전략** banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `50%` / `30~50%` / `0%`, 1-line guidance, hover trigger explanation).
+  - 1-line 10-chip **mini traffic-light strip** (hover tooltip shows current value, threshold, and interpretation) + `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`).
+- **View 1 — `시그널 보드` (3-Column Bento Summary + Actionable Cards)**:
+  - **Left**: 5-stage universe distribution tiles (`강력 분할매수`, `목표가 대기 (우량·저평가)`, `중립 · 보유`, `고평가 · 과열 주의`, `실적 하향 주의`) with hover criteria tooltips.
+  - **Center**: Clickable priority stock chips (`강력 분할매수`, else `상시 저평가 우량 Top 5`) opening `종목 상세` in 1 click.
+  - **Right**: Compact market summary mini panel (`1단계 거시 상태`, `S&P 500 52W 낙폭`, `VIX`, `S&P 500 RSI(14)`, `권장 매수 예산 %`).
+  - **Below**: Macro alert banners (`LOCK_DEFENSE` / `OVERHEATED_CAUTION`), Custom Watchlist cards, `강력 분할매수` cards, `상시 저평가 우량 Top 5` cards (with target entry prices & `[종목 상세 보기 →]`), and `실적 하향 주의` expander.
+- **View 2 — `종목 상세` (`01` → `05` Institutional Flow)**:
+  - Ticker selector + `[← 시그널 보드]` + quick-jump anchor pills (`01 종합 판단` · `02 가치·퀄리티` · `03 차트·단기시점` · `04 재무제표` · `05 전망·AI진단`).
+  - **`01 종합 판단`**: Left card (badges, total score, 2×2 snapshot tiles including `52주 고점` & `VS S&P 500 (1Y)`, 5-stage horizontal position gauge, 0-second 2-sentence rule-based Korean summary) + Right card (`왜 이 점수인가`: 3 category progress bars + 9-item `Score_Breakdown` with hover scoring criteria).
+  - **`02 가치 · 퀄리티`**: Left Valuation card (`Forward PER` vs `5Y Median PER` hero banner + 8 tiles; auto-switches to `PBR` & `배당수익률` for Pure Financials) + Right Quality & Financial Health card (6 profitability + 3 health/buyback tiles with health tinting).
+  - **`03 핵심 차트 3종 & 단기 차트 시점 요약`**: 3 interactive Plotly charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + compact Short-Term Entry Timing Summary Box (`BB(20,2) %B`, `종목 RSI(14)`, `MACD(12,26,9)`, `20일 평균 대비 거래량·양/음봉`, `5·20일선`, `실적 발표 D-Day`).
+  - **`04 재무제표 (표 항목 클릭 연동 차트)`**: Zero-extra-API structured tables from 7-day cached `SEC EDGAR XBRL` / `yfinance` statements with **`[연간 (5Y+TTM) | 분기별]`** and **`[손익계산서 | 현금흐름표]`** toggles. Left (62%) `st.dataframe` (`on_select="rerun"`, `selection_mode="single-row"`) bidsirectionally synced with Right (38%) `st.pills` + Light/Dark-adaptive Plotly trend bar chart (`$B`/`$M`/`%`/`$` auto-scaled, bank omission of `Gross Profit`/`EBITDA`, `"-"` for missing `CAPEX`).
+  - **`05 미래 실적 기반 예상 주가 & Gemini AI 심층 진단`**: Left 5-column `FY1(올해)`/`FY2(내년)` consensus table (`예상 매출 (성장률)`, `예상 EPS (성장률)`, `예상 주가`, `기대 상승률`, `5Y 중앙값 PER` basis with `45배 상한 캡`, EUR→USD FX & ADR ratio safeguards, negative/missing EPS skip box) + Right 3-bar Plotly chart (`현재 주가` → `FY1` → `FY2`, 2-line labels) + News headlines + `[🤖 Gemini AI 심층 진단 실행]` (4-part report using fixed `gemini-4-neon`, cached 24h under `ai_report:v4:`).
+- **View 3 — `밸류·마진 비교` (Scoreboard & Sector Health Heatmap)**:
+  - Sector/Index/Track filters, CSV download (excluding internal dict/list breakdown columns), and **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch.
+  - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 할인율(%) < 0` (undervalued) with theme-safe emerald/coral RGBA fills.
+  - Every column includes `st.column_config` `help` tooltips, row-click navigation opens `종목 상세`, and full column interpretation guide sits in a collapsible expander.

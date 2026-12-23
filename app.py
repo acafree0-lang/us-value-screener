@@ -28,9 +28,18 @@ if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
 if getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v4:":
     _ai_mod = importlib.reload(_ai_mod)
-if not hasattr(_stock_mod, "build_short_term_timing_summary"):
+if (
+    not hasattr(_stock_mod, "build_short_term_timing_summary")
+    or not hasattr(_stock_mod, "fetch_consensus_estimates")
+    or not hasattr(_stock_mod, "build_financial_statement_tables")
+):
     _stock_mod = importlib.reload(_stock_mod)
-if "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", ""):
+if (
+    not hasattr(_scorer_mod, "classify_bento_bucket")
+    or not hasattr(_scorer_mod, "build_score_breakdown")
+    or not hasattr(_scorer_mod, "generate_rule_based_commentary")
+    or "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
+):
     _scorer_mod = importlib.reload(_scorer_mod)
 
 from ai_analyst import (
@@ -44,15 +53,25 @@ from config import (
     DEFAULT_CATEGORY_WEIGHTS,
 )
 from db_cache import clear_all_cache, default_cache
-from scorer import score_universe
-from stock_engine import build_short_term_timing_summary, build_universe_dataset
+from scorer import (
+    build_score_breakdown,
+    classify_bento_bucket,
+    generate_rule_based_commentary,
+    score_universe,
+)
+from stock_engine import (
+    build_financial_statement_tables,
+    build_short_term_timing_summary,
+    build_universe_dataset,
+    fetch_consensus_estimates,
+)
 from universe import build_universe, parse_custom_tickers
 
 # ---------------------------------------------------------------------------
 # Page Configuration & Custom CSS
 # ---------------------------------------------------------------------------
 st.set_page_config(
-    page_title="US Mega-Cap Quality & Value Screener",
+    page_title="US Mega-Cap Screener",
     page_icon="📊",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -60,28 +79,50 @@ st.set_page_config(
 
 CUSTOM_CSS = """
 <style>
-    .block-container {
-        padding-top: 1.3rem;
+    .block-container,
+    [data-testid="stMainBlockContainer"] {
+        padding-top: 1.15rem;
         padding-bottom: 2.5rem;
+        max-width: 1520px;
+        width: 100%;
     }
+    /* Ensure tooltips can escape Streamlit markdown containers cleanly */
+    [data-testid="stMarkdownContainer"],
+    .element-container {
+        overflow: visible !important;
+    }
+
+    /* Tabular Numerals for Crisp Vertical Alignment */
+    .uv-num,
+    .macro-val,
+    .bento-count,
+    .m-kv-val,
+    .pick-score,
+    .pick-grid,
+    .target-box,
+    .st-mini-val,
+    .strip-val,
+    [data-testid="stMetricValue"],
+    [data-testid="stDataFrame"] {
+        font-variant-numeric: tabular-nums;
+    }
+
     /* Global Typography Hierarchy & Light/Dark Contrast */
     h1 {
-        font-size: 1.85rem !important;
+        font-size: 1.78rem !important;
         font-weight: 800 !important;
-        letter-spacing: -0.02em;
+        letter-spacing: -0.025em;
         color: var(--text-color) !important;
+        margin-bottom: 0.15rem !important;
     }
-    .stTabs [data-baseweb="tab-list"] button p {
-        font-size: 0.96rem !important;
-        font-weight: 700 !important;
-    }
-    .stTabs h3 {
-        font-size: 1.12rem !important;
-        font-weight: 700 !important;
+    h3 {
+        font-size: 1.10rem !important;
+        font-weight: 750 !important;
         color: var(--text-color) !important;
+        letter-spacing: -0.01em;
     }
-    .stTabs h4 {
-        font-size: 1.02rem !important;
+    h4 {
+        font-size: 1.00rem !important;
         font-weight: 700 !important;
         color: var(--text-color) !important;
     }
@@ -90,8 +131,8 @@ CUSTOM_CSS = """
     [data-testid="stSidebar"] [data-testid="stCaptionContainer"],
     [data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
         color: var(--text-color) !important;
-        opacity: 0.84 !important;
-        font-size: 0.84rem !important;
+        opacity: 0.80 !important;
+        font-size: 0.83rem !important;
         line-height: 1.48 !important;
     }
     [data-testid="stSidebar"] label,
@@ -99,165 +140,435 @@ CUSTOM_CSS = """
         color: var(--text-color);
     }
     [data-testid="stSidebar"] h2 {
-        font-size: 1.18rem !important;
+        font-size: 1.14rem !important;
         font-weight: 800 !important;
         color: var(--text-color) !important;
     }
     [data-testid="stSidebar"] h3 {
-        font-size: 1.00rem !important;
+        font-size: 0.98rem !important;
         font-weight: 700 !important;
         color: var(--text-color) !important;
     }
     [data-testid="stMetricLabel"] p {
-        font-size: 0.84rem !important;
+        font-size: 0.82rem !important;
         font-weight: 600 !important;
         color: var(--text-color) !important;
-        opacity: 0.88 !important;
+        opacity: 0.85 !important;
     }
     [data-testid="stMetricValue"] {
-        font-size: 1.28rem !important;
+        font-size: 1.24rem !important;
+        font-weight: 750 !important;
+    }
+    /* Crisp segmented control & pills styling (wrap cleanly on narrow/mobile screens) */
+    [data-testid="stButtonGroup"] {
+        display: flex !important;
+        justify-content: flex-start !important;
+        flex-wrap: wrap !important;
+        gap: 4px !important;
+    }
+    [data-testid="stButtonGroup"] button {
         font-weight: 700 !important;
+        border-radius: 10px !important;
+        white-space: nowrap !important;
+        padding-left: 11px !important;
+        padding-right: 11px !important;
     }
 
-    /* Unified Stage 1~3 Headers */
+    /* Global Black Hover Tooltip (.uv-tooltip) */
+    .uv-tip {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        cursor: help;
+        outline: none;
+        z-index: 1;
+    }
+    .uv-tip:hover,
+    .uv-tip:focus,
+    .uv-tip:focus-within {
+        z-index: 10001 !important;
+    }
+    .uv-tip-block {
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 100%;
+    }
+    .uv-tooltip {
+        position: absolute;
+        bottom: calc(100% + 9px);
+        left: 50%;
+        transform: translateX(-50%) translateY(4px);
+        background: #111827 !important;
+        color: #F9FAFB !important;
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.45;
+        padding: 8px 12px;
+        border-radius: 8px;
+        border: 1px solid rgba(255, 255, 255, 0.20);
+        box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
+        z-index: 10002 !important;
+        width: max-content;
+        max-width: 250px;
+        white-space: normal;
+        text-align: left;
+        pointer-events: none;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity 0.12s ease, transform 0.12s ease;
+    }
+    [data-testid="stExpander"] {
+        position: relative;
+        z-index: 1;
+    }
+    .uv-tooltip b,
+    .uv-tooltip strong {
+        color: #FFFFFF !important;
+    }
+    .uv-tooltip::after {
+        content: "";
+        position: absolute;
+        top: 100%;
+        left: 50%;
+        transform: translateX(-50%);
+        border: 5px solid transparent;
+        border-top-color: #111827;
+    }
+    .uv-tip:hover > .uv-tooltip,
+    .uv-tip:focus > .uv-tooltip,
+    .uv-tip:focus-within > .uv-tooltip {
+        opacity: 1;
+        visibility: visible;
+        transform: translateX(-50%) translateY(0);
+    }
+    /* Edge-safe Left & Right Tooltip Modifiers */
+    .uv-tip-left > .uv-tooltip {
+        left: 0;
+        right: auto;
+        transform: translateY(4px);
+    }
+    .uv-tip-left > .uv-tooltip::after {
+        left: 18px;
+        transform: none;
+    }
+    .uv-tip-left:hover > .uv-tooltip,
+    .uv-tip-left:focus > .uv-tooltip,
+    .uv-tip-left:focus-within > .uv-tooltip {
+        transform: translateY(0);
+    }
+    .uv-tip-right > .uv-tooltip {
+        left: auto;
+        right: 0;
+        transform: translateY(4px);
+    }
+    .uv-tip-right > .uv-tooltip::after {
+        left: auto;
+        right: 18px;
+        transform: none;
+    }
+    .uv-tip-right:hover > .uv-tooltip,
+    .uv-tip-right:focus > .uv-tooltip,
+    .uv-tip-right:focus-within > .uv-tooltip {
+        transform: translateY(0);
+    }
+    /* Downward Tooltip Modifier for Top-Edge Elements */
+    .uv-tip-down > .uv-tooltip {
+        bottom: auto;
+        top: calc(100% + 9px);
+    }
+    .uv-tip-down > .uv-tooltip::after {
+        top: auto;
+        bottom: 100%;
+        border-top-color: transparent;
+        border-bottom-color: #111827;
+    }
+
+    /* Fintech Surface Card Token (Light & Dark Adaptive) */
+    .uv-card {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 14px;
+        padding: 16px 18px;
+        color: var(--text-color);
+        overflow: visible !important;
+        box-sizing: border-box;
+    }
+    .uv-card-title {
+        font-size: 0.90rem;
+        font-weight: 800;
+        color: var(--text-color);
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 6px;
+        margin-bottom: 11px;
+        word-break: keep-all;
+    }
+    .uv-card-sub {
+        font-size: 0.76rem;
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.76;
+        white-space: nowrap;
+    }
+
+    /* Unified Stage Headers */
     .tier-header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin: 18px 0 10px 0;
+        margin: 12px 0 8px 0;
         padding-bottom: 6px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.24);
     }
     .tier-title {
-        font-size: 1.30rem;
+        font-size: 1.16rem;
         font-weight: 800;
         line-height: 1.3;
         color: var(--text-color);
-        letter-spacing: -0.01em;
+        letter-spacing: -0.015em;
     }
     .group-header {
-        font-size: 0.94rem;
+        font-size: 0.89rem;
         font-weight: 700;
         color: var(--text-color);
+        opacity: 0.92;
         margin: 10px 0 6px 0;
     }
 
-    /* High-Contrast Top Strategy Banner */
-    .action-banner {
-        border-radius: 12px;
-        padding: 15px 19px;
-        margin-bottom: 16px;
-        border: 1px solid #94a3b8;
-        color: #0f172a;
-    }
-    .banner-red { background: linear-gradient(135deg, #fef2f2 0%, #fee2e2 100%); border-left: 6px solid #dc2626; }
-    .banner-purple { background: linear-gradient(135deg, #faf5ff 0%, #eff6ff 100%); border-left: 6px solid #7c3aed; }
-    .banner-blue { background: linear-gradient(135deg, #eff6ff 0%, #ecfdf5 100%); border-left: 6px solid #2563eb; }
-    .banner-orange { background: linear-gradient(135deg, #fff7ed 0%, #ffedd5 100%); border-left: 6px solid #ea580c; }
-    .banner-yellow { background: linear-gradient(135deg, #fffbeb 0%, #fefce8 100%); border-left: 6px solid #d97706; }
-    .banner-green { background: linear-gradient(135deg, #f0fdf4 0%, #f8fafc 100%); border-left: 6px solid #16a34a; }
-    .banner-title {
-        font-size: 1.12rem;
-        font-weight: 800;
-        color: #0f172a;
-    }
-    .banner-budget {
-        font-size: 0.94rem;
-        font-weight: 800;
-        color: #0f172a;
-        background: #ffffff;
-        padding: 5px 12px;
-        border-radius: 8px;
-        border: 1px solid #94a3b8;
-    }
-    .banner-guide {
-        font-size: 0.90rem;
-        color: #0f172a;
-        margin-top: 8px;
-        font-weight: 500;
-        line-height: 1.5;
-    }
-    .banner-meta-row {
-        margin-top: 7px;
+    /* Top Header Meta */
+    .app-meta-line {
         font-size: 0.82rem;
-        color: #1e293b;
-        line-height: 1.45;
+        color: var(--text-color);
+        opacity: 0.78;
+        margin-top: 2px;
     }
 
-    /* High-Contrast Macro & Timing Cards */
-    .macro-card {
-        background: #f8fafc;
-        border: 1px solid #cbd5e1;
-        border-radius: 10px;
-        padding: 12px 14px;
-        margin-bottom: 10px;
-        min-height: 136px;
-        color: #0f172a;
+    /* Theme-Adaptive Top Strategy Wide Banner */
+    .action-banner {
+        border-radius: 14px;
+        padding: 15px 19px;
+        margin: 8px 0 10px 0;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: var(--secondary-background-color);
+        color: var(--text-color);
+        overflow: visible !important;
     }
-    .macro-card-red { border-left: 4px solid #dc2626; background: #fef2f2; }
-    .macro-card-yellow { border-left: 4px solid #d97706; background: #fffbeb; }
-    .macro-card-green { border-left: 4px solid #16a34a; background: #f0fdf4; }
-    .macro-card-blue { border-left: 4px solid #2563eb; background: #eff6ff; }
-    .macro-card-orange { border-left: 4px solid #ea580c; background: #fff7ed; }
-    .macro-card-redblue { border-left: 4px solid #dc2626; border-right: 4px solid #2563eb; background: linear-gradient(135deg, #fef2f2 0%, #eff6ff 100%); }
-    .macro-title {
-        font-size: 0.88rem;
-        font-weight: 700;
-        color: #0f172a;
+    .banner-red { background: rgba(239, 68, 68, 0.11); border-color: rgba(239, 68, 68, 0.42); border-left: 5px solid #ef4444; }
+    .banner-purple { background: rgba(139, 92, 246, 0.12); border-color: rgba(139, 92, 246, 0.42); border-left: 5px solid #8b5cf6; }
+    .banner-blue { background: rgba(59, 130, 246, 0.11); border-color: rgba(59, 130, 246, 0.42); border-left: 5px solid #3b82f6; }
+    .banner-orange { background: rgba(249, 115, 22, 0.12); border-color: rgba(249, 115, 22, 0.42); border-left: 5px solid #f97316; }
+    .banner-yellow { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.44); border-left: 5px solid #f59e0b; }
+    .banner-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.40); border-left: 5px solid #10b981; }
+    .banner-title {
+        font-size: 1.08rem;
+        font-weight: 800;
+        color: var(--text-color);
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        flex-wrap: wrap;
+    }
+    .banner-budget {
+        font-size: 0.90rem;
+        font-weight: 800;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.16);
+        padding: 5px 12px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.34);
+    }
+    .banner-guide {
+        font-size: 0.89rem;
+        color: var(--text-color);
+        opacity: 0.93;
+        margin-top: 7px;
+        font-weight: 500;
+        line-height: 1.48;
+    }
+
+    /* Compact 1-Line Macro & Timing Mini Traffic-Light Strip */
+    .signal-strip {
+        position: relative;
+        z-index: 50;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin: 0 0 10px 0;
+        overflow: visible !important;
+    }
+    .strip-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 8px;
+        border-radius: 999px;
+        font-size: 0.74rem;
+        font-weight: 600;
+        color: var(--text-color);
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        white-space: nowrap;
+        transition: border-color 0.12s ease;
+    }
+    .strip-chip:hover {
+        border-color: rgba(148, 163, 184, 0.70);
+    }
+    .strip-chip-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.36); }
+    .strip-chip-yellow { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.42); }
+    .strip-chip-red { background: rgba(239, 68, 68, 0.13); border-color: rgba(239, 68, 68, 0.42); }
+    .strip-chip-blue { background: rgba(59, 130, 246, 0.13); border-color: rgba(59, 130, 246, 0.42); }
+    .strip-chip-orange { background: rgba(249, 115, 22, 0.13); border-color: rgba(249, 115, 22, 0.44); }
+    .strip-chip-redblue { background: linear-gradient(135deg, rgba(239, 68, 68, 0.13), rgba(59, 130, 246, 0.13)); border-color: rgba(139, 92, 246, 0.44); }
+    .strip-name { opacity: 0.88; }
+    .strip-val { font-weight: 800; }
+
+    /* Bento Summary Grid (5-Stage Distribution Tiles + Market Mini Panel) */
+    .bento-tiles {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+        gap: 8px;
+        overflow: visible !important;
+    }
+    .bento-tile {
+        border-radius: 12px;
+        padding: 12px 10px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(148, 163, 184, 0.08);
+        color: var(--text-color);
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        min-height: 112px;
+        width: 100%;
+        box-sizing: border-box;
+        transition: transform 0.12s ease, border-color 0.12s ease;
+    }
+    .bento-tile:hover { transform: translateY(-2px); }
+    .bento-green { background: rgba(16, 185, 129, 0.13); border-color: rgba(16, 185, 129, 0.42); }
+    .bento-mint { background: rgba(14, 165, 233, 0.12); border-color: rgba(14, 165, 233, 0.40); }
+    .bento-gray { background: rgba(148, 163, 184, 0.11); border-color: rgba(148, 163, 184, 0.34); }
+    .bento-amber { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.44); }
+    .bento-coral { background: rgba(244, 63, 94, 0.13); border-color: rgba(244, 63, 94, 0.42); }
+    .bento-top {
+        font-size: 0.72rem;
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.78;
+        line-height: 1.3;
+    }
+    .bento-name {
+        font-size: 0.85rem;
+        font-weight: 800;
+        color: var(--text-color);
+        margin: 6px 0;
+        line-height: 1.28;
+    }
+    .bento-count {
+        font-size: 1.15rem;
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.2;
+    }
+    .bento-unit {
+        font-size: 0.76rem;
+        font-weight: 600;
+        opacity: 0.78;
+        margin-left: 2px;
+    }
+    .m-kv-row {
         display: flex;
         justify-content: space-between;
         align-items: center;
-        gap: 4px;
+        padding: 6px 0;
+        border-bottom: 1px dashed rgba(148, 163, 184, 0.24);
+        font-size: 0.83rem;
+        color: var(--text-color);
+    }
+    .m-kv-row:last-child { border-bottom: none; padding-bottom: 0; }
+    .m-kv-label { opacity: 0.82; font-weight: 600; }
+    .m-kv-val { font-weight: 800; }
+
+    /* Theme-Adaptive Macro & Timing Detail Cards */
+    .macro-card {
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 14px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+        min-height: 132px;
+        color: var(--text-color);
+        overflow: visible !important;
+    }
+    .macro-card-red { border-left: 4px solid #ef4444; background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.34); }
+    .macro-card-yellow { border-left: 4px solid #f59e0b; background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.36); }
+    .macro-card-green { border-left: 4px solid #10b981; background: rgba(16, 185, 129, 0.09); border-color: rgba(16, 185, 129, 0.32); }
+    .macro-card-blue { border-left: 4px solid #3b82f6; background: rgba(59, 130, 246, 0.10); border-color: rgba(59, 130, 246, 0.34); }
+    .macro-card-orange { border-left: 4px solid #f97316; background: rgba(249, 115, 22, 0.10); border-color: rgba(249, 115, 22, 0.36); }
+    .macro-card-redblue { border-left: 4px solid #ef4444; border-right: 4px solid #3b82f6; background: linear-gradient(135deg, rgba(239, 68, 68, 0.10) 0%, rgba(59, 130, 246, 0.10) 100%); border-color: rgba(139, 92, 246, 0.38); }
+    .macro-title {
+        font-size: 0.86rem;
+        font-weight: 750;
+        color: var(--text-color);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 6px;
         flex-wrap: wrap;
     }
     .freq-tag {
         display: inline-block;
-        font-size: 0.74rem;
+        font-size: 0.70rem;
         font-weight: 700;
-        color: #0f172a;
-        background: #cbd5e1;
-        border-radius: 4px;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.24);
+        border-radius: 5px;
         padding: 1px 6px;
         margin-right: 5px;
     }
     .bottom-pill {
         display: inline-block;
-        font-size: 0.74rem;
+        font-size: 0.72rem;
         font-weight: 700;
-        color: #1e3a8a;
-        background: #dbeafe;
-        border: 1px solid #60a5fa;
+        color: var(--text-color);
+        background: rgba(59, 130, 246, 0.18);
+        border: 1px solid rgba(59, 130, 246, 0.45);
         border-radius: 999px;
         padding: 1px 7px;
         margin-left: 4px;
     }
     .lock-pill {
         display: inline-block;
-        font-size: 0.78rem;
+        font-size: 0.77rem;
         font-weight: 700;
-        color: #7f1d1d;
-        background: #fee2e2;
-        border: 1px solid #f87171;
-        border-radius: 6px;
+        color: var(--text-color);
+        background: rgba(239, 68, 68, 0.15);
+        border: 1px solid rgba(239, 68, 68, 0.42);
+        border-radius: 7px;
         padding: 3px 8px;
-        margin-top: 5px;
+        margin-top: 6px;
     }
     .macro-val {
-        font-size: 1.22rem;
+        font-size: 1.24rem;
         font-weight: 800;
-        color: #0f172a;
+        color: var(--text-color);
         margin: 6px 0 3px 0;
     }
     .macro-sub {
         font-size: 0.80rem;
-        color: #1e293b;
+        color: var(--text-color);
+        opacity: 0.90;
         line-height: 1.42;
     }
     .macro-sub-muted {
-        font-size: 0.78rem;
-        color: #334155;
+        font-size: 0.76rem;
+        color: var(--text-color);
+        opacity: 0.76;
         line-height: 1.40;
     }
 
@@ -266,61 +577,73 @@ CUSTOM_CSS = """
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.78rem;
-        font-weight: 600;
+        font-size: 0.76rem;
+        font-weight: 650;
         margin: 3px 5px 0 0;
-        background: #ffe4e6;
-        color: #881337;
-        border: 1px solid #fda4af;
+        background: rgba(244, 63, 94, 0.14);
+        color: var(--text-color);
+        border: 1px solid rgba(244, 63, 94, 0.40);
     }
     .chip-btm {
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.78rem;
-        font-weight: 600;
+        font-size: 0.76rem;
+        font-weight: 650;
         margin: 3px 5px 0 0;
-        background: #dbeafe;
-        color: #1e3a8a;
-        border: 1px solid #93c5fd;
+        background: rgba(59, 130, 246, 0.14);
+        color: var(--text-color);
+        border: 1px solid rgba(59, 130, 246, 0.40);
     }
     .chip-tag {
         display: inline-block;
         padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.78rem;
+        font-size: 0.76rem;
         font-weight: 600;
         margin: 3px 5px 0 0;
-        background: #e2e8f0;
-        color: #0f172a;
-        border: 1px solid #94a3b8;
+        background: rgba(148, 163, 184, 0.18);
+        color: var(--text-color);
+        border: 1px solid rgba(148, 163, 184, 0.36);
     }
-    .gate-badge-green { background: #dcfce7; color: #14532d; border: 1px solid #86efac; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
-    .gate-badge-yellow { background: #fef3c7; color: #78350f; border: 1px solid #fcd34d; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
-    .gate-badge-red { background: #fee2e2; color: #7f1d1d; border: 1px solid #fca5a5; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; }
-    .gate-badge-turn { background: #ede9fe; color: #4c1d95; border: 1px solid #a78bfa; padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.84rem; margin-left: 6px; }
+    .gate-badge-green { background: rgba(16, 185, 129, 0.16); color: var(--text-color); border: 1px solid rgba(16, 185, 129, 0.44); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-yellow { background: rgba(245, 158, 11, 0.16); color: var(--text-color); border: 1px solid rgba(245, 158, 11, 0.46); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-red { background: rgba(239, 68, 68, 0.16); color: var(--text-color); border: 1px solid rgba(239, 68, 68, 0.46); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
+    .gate-badge-turn { background: rgba(139, 92, 246, 0.16); color: var(--text-color); border: 1px solid rgba(139, 92, 246, 0.44); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; margin-left: 6px; }
     .scale-pill {
         display: inline-block;
         padding: 3px 9px;
-        border-radius: 6px;
-        font-size: 0.78rem;
+        border-radius: 7px;
+        font-size: 0.77rem;
         font-weight: 700;
-        background: #dbeafe;
-        color: #1e3a8a;
-        border: 1px solid #93c5fd;
-        margin-top: 5px;
+        background: rgba(59, 130, 246, 0.15);
+        color: var(--text-color);
+        border: 1px solid rgba(59, 130, 246, 0.38);
+        margin-top: 6px;
     }
 
-    /* High-Contrast Stock Pick Cards */
+    /* Theme-Adaptive Stock Pick Cards */
     .pick-card {
         box-sizing: border-box;
-        overflow: hidden;
-        border: 1px solid #94a3b8;
-        border-radius: 12px;
+        overflow: visible !important;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 14px;
         padding: 16px 18px;
-        margin-bottom: 14px;
-        background: #ffffff;
-        color: #0f172a;
+        margin-bottom: 10px;
+        background: var(--secondary-background-color);
+        color: var(--text-color);
+    }
+    .pick-card-buy {
+        border-top: 4px solid #10b981;
+        background: rgba(16, 185, 129, 0.06);
+    }
+    .pick-card-watch {
+        border-top: 4px solid #3b82f6;
+        background: rgba(59, 130, 246, 0.06);
+    }
+    .pick-card-custom {
+        border-top: 4px solid #f59e0b;
+        background: rgba(245, 158, 11, 0.07);
     }
     .pick-header-row {
         display: flex;
@@ -334,112 +657,106 @@ CUSTOM_CSS = """
         margin-left: auto;
         max-width: 100%;
     }
-    .pick-card-buy {
-        border-top: 4px solid #16a34a;
-        background: #fcfdfc;
-    }
-    .pick-card-watch {
-        border-top: 4px solid #2563eb;
-        background: #fafcff;
-    }
-    .pick-card-custom {
-        border-top: 4px solid #f59e0b;
-        background: #fffdf7;
-    }
     .pick-ticker {
-        font-size: 1.20rem;
+        font-size: 1.22rem;
         font-weight: 800;
-        color: #0f172a;
+        color: var(--text-color);
     }
     .pick-company {
-        font-size: 0.92rem;
+        font-size: 0.91rem;
         font-weight: 600;
-        color: #1e293b;
+        color: var(--text-color);
+        opacity: 0.85;
         margin-left: 6px;
     }
     .pick-meta {
-        font-size: 0.81rem;
-        color: #334155;
+        font-size: 0.80rem;
+        color: var(--text-color);
+        opacity: 0.80;
         margin-top: 3px;
     }
     .pick-score {
-        font-size: 1.24rem;
+        font-size: 1.26rem;
         font-weight: 800;
-        color: #1d4ed8;
+        color: #3b82f6;
     }
     .pick-score-sub {
-        font-size: 0.79rem;
-        color: #334155;
+        font-size: 0.77rem;
+        color: var(--text-color);
+        opacity: 0.80;
         font-weight: 600;
     }
     .pick-grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
         gap: 8px;
-        margin-top: 10px;
-        font-size: 0.86rem;
-        color: #0f172a;
+        margin-top: 11px;
+        font-size: 0.85rem;
+        color: var(--text-color);
         line-height: 1.45;
     }
     .target-box {
-        background: #f1f5f9;
-        border: 1px solid #94a3b8;
-        border-radius: 8px;
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        border-radius: 10px;
         padding: 9px 12px;
         margin: 10px 0 2px 0;
-        font-size: 0.86rem;
-        color: #0f172a;
+        font-size: 0.84rem;
+        color: var(--text-color);
         line-height: 1.45;
     }
+
+    /* Deep-Dive Chart Guide Box */
     .chart-guide-box {
         background: rgba(59, 130, 246, 0.08);
-        border: 1px solid rgba(148, 163, 184, 0.38);
+        border: 1px solid rgba(148, 163, 184, 0.30);
         border-left: 4px solid #3b82f6;
-        border-radius: 10px;
-        padding: 12px 15px;
+        border-radius: 14px;
+        padding: 13px 16px;
         margin: 4px 0 12px 0;
-        font-size: 0.86rem;
+        font-size: 0.85rem;
         line-height: 1.55;
         color: var(--text-color);
+        overflow: visible !important;
     }
     .chart-guide-status {
         margin-top: 7px;
         padding-top: 7px;
-        border-top: 1px dashed rgba(148, 163, 184, 0.42);
-        font-size: 0.85rem;
+        border-top: 1px dashed rgba(148, 163, 184, 0.36);
+        font-size: 0.84rem;
         color: var(--text-color);
     }
 
     /* Scoreboard Column Legend Cards (Light & Dark Adaptive) */
     .legend-card {
         background: var(--secondary-background-color);
-        border: 1px solid rgba(148, 163, 184, 0.42);
-        border-radius: 10px;
-        padding: 14px 16px;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 14px;
+        padding: 15px 17px;
         margin-bottom: 12px;
         color: var(--text-color);
     }
     .legend-cat {
-        font-size: 0.95rem;
+        font-size: 0.93rem;
         font-weight: 800;
         color: var(--text-color);
         margin-bottom: 8px;
         padding-bottom: 5px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.35);
+        border-bottom: 1px solid rgba(148, 163, 184, 0.26);
     }
     .legend-item {
-        font-size: 0.83rem;
+        font-size: 0.82rem;
         line-height: 1.52;
         color: var(--text-color);
         margin-bottom: 4px;
     }
     .legend-col {
         font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 0.79rem;
+        font-size: 0.78rem;
         font-weight: 700;
         padding: 1px 6px;
-        border-radius: 4px;
-        background: rgba(148, 163, 184, 0.24);
+        border-radius: 5px;
+        background: rgba(148, 163, 184, 0.22);
         color: var(--text-color);
         margin-right: 6px;
     }
@@ -447,17 +764,18 @@ CUSTOM_CSS = """
     /* Tab 3 Compact Short-Term Timing Summary Box (Light & Dark Adaptive) */
     .st-timing-wrap {
         background: var(--secondary-background-color);
-        border: 1px solid rgba(148, 163, 184, 0.45);
-        border-radius: 12px;
-        padding: 13px 16px;
-        margin: 12px 0 6px 0;
+        border: 1px solid rgba(148, 163, 184, 0.26);
+        border-radius: 14px;
+        padding: 16px 18px;
+        margin: 12px 0 8px 0;
         color: var(--text-color);
+        overflow: visible !important;
     }
     .st-timing-head {
         font-size: 0.94rem;
         font-weight: 800;
         color: var(--text-color);
-        margin-bottom: 8px;
+        margin-bottom: 9px;
         display: flex;
         flex-wrap: wrap;
         justify-content: space-between;
@@ -470,23 +788,23 @@ CUSTOM_CSS = """
         justify-content: space-between;
         align-items: center;
         gap: 8px;
-        border-radius: 9px;
+        border-radius: 10px;
         padding: 10px 13px;
-        border: 1px solid #cbd5e1;
-        color: #0f172a;
-        font-size: 0.87rem;
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        color: var(--text-color);
+        font-size: 0.86rem;
         line-height: 1.45;
     }
-    .st-bar-blocked { background: #fef2f2; border-left: 5px solid #dc2626; }
-    .st-bar-orange { background: #fff7ed; border-left: 5px solid #ea580c; }
-    .st-bar-red { background: #fff1f2; border-left: 5px solid #e11d48; }
-    .st-bar-green { background: #f0fdf4; border-left: 5px solid #16a34a; }
-    .st-bar-yellow { background: #fffbeb; border-left: 5px solid #d97706; }
-    .st-bar-neutral { background: #f8fafc; border-left: 5px solid #64748b; }
+    .st-bar-blocked { background: rgba(239, 68, 68, 0.13); border-left: 5px solid #ef4444; border-color: rgba(239, 68, 68, 0.40); }
+    .st-bar-orange { background: rgba(249, 115, 22, 0.13); border-left: 5px solid #f97316; border-color: rgba(249, 115, 22, 0.40); }
+    .st-bar-red { background: rgba(244, 63, 94, 0.13); border-left: 5px solid #f43f5e; border-color: rgba(244, 63, 94, 0.40); }
+    .st-bar-green { background: rgba(16, 185, 129, 0.13); border-left: 5px solid #10b981; border-color: rgba(16, 185, 129, 0.40); }
+    .st-bar-yellow { background: rgba(245, 158, 11, 0.13); border-left: 5px solid #f59e0b; border-color: rgba(245, 158, 11, 0.42); }
+    .st-bar-neutral { background: rgba(148, 163, 184, 0.12); border-left: 5px solid #64748b; border-color: rgba(148, 163, 184, 0.34); }
     .st-verdict-badge {
         font-weight: 800;
         font-size: 0.90rem;
-        color: #0f172a;
+        color: var(--text-color);
         margin-right: 6px;
     }
     .st-dday-warn {
@@ -495,9 +813,9 @@ CUSTOM_CSS = """
         border-radius: 999px;
         font-size: 0.77rem;
         font-weight: 700;
-        background: #fef3c7;
-        color: #92400e;
-        border: 1px solid #f59e0b;
+        background: rgba(245, 158, 11, 0.18);
+        color: var(--text-color);
+        border: 1px solid rgba(245, 158, 11, 0.50);
     }
     .st-dday-info {
         display: inline-block;
@@ -505,28 +823,30 @@ CUSTOM_CSS = """
         border-radius: 999px;
         font-size: 0.77rem;
         font-weight: 600;
-        background: #e2e8f0;
-        color: #1e293b;
-        border: 1px solid #94a3b8;
+        background: rgba(148, 163, 184, 0.18);
+        color: var(--text-color);
+        border: 1px solid rgba(148, 163, 184, 0.36);
     }
     .st-mini-grid {
         display: grid;
         grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
         gap: 9px;
         margin-top: 10px;
+        overflow: visible !important;
     }
     .st-mini-cell {
-        background: var(--background-color);
-        border: 1px solid rgba(148, 163, 184, 0.38);
-        border-radius: 8px;
-        padding: 9px 11px;
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 10px;
+        padding: 10px 12px;
         color: var(--text-color);
+        overflow: visible !important;
     }
     .st-mini-label {
         font-size: 0.78rem;
         font-weight: 700;
         color: var(--text-color);
-        opacity: 0.86;
+        opacity: 0.85;
         margin-bottom: 3px;
     }
     .st-mini-val {
@@ -536,11 +856,601 @@ CUSTOM_CSS = """
         line-height: 1.35;
     }
     .st-mini-sub {
-        font-size: 0.78rem;
+        font-size: 0.77rem;
         color: var(--text-color);
-        opacity: 0.84;
+        opacity: 0.80;
         margin-top: 2px;
         line-height: 1.35;
+    }
+
+    /* Step B: Stock Detail View (01 -> 02 -> 03 -> 05) Fintech Components */
+    .sec-anchor {
+        display: block;
+        position: relative;
+        top: -12px;
+        scroll-margin-top: 76px;
+        visibility: hidden;
+        height: 0;
+    }
+    .sec-jump-bar {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin: 2px 0 12px 0;
+    }
+    .sec-jump-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 11px;
+        border-radius: 999px;
+        font-size: 0.77rem;
+        font-weight: 700;
+        text-decoration: none !important;
+        color: var(--text-color) !important;
+        background: var(--secondary-background-color);
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .sec-jump-pill:hover {
+        border-color: rgba(59, 130, 246, 0.65);
+        background: rgba(59, 130, 246, 0.12);
+    }
+    .sec-jump-num {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.71rem;
+        font-weight: 800;
+        opacity: 0.75;
+    }
+    .step-sec-head {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin: 18px 0 10px 0;
+        padding-bottom: 6px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.24);
+    }
+    .step-sec-title {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 1.06rem;
+        font-weight: 800;
+        color: var(--text-color);
+        letter-spacing: -0.015em;
+    }
+    .step-num-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 28px;
+        height: 22px;
+        padding: 0 7px;
+        border-radius: 7px;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-size: 0.74rem;
+        font-weight: 800;
+        color: var(--text-color);
+        background: rgba(59, 130, 246, 0.16);
+        border: 1px solid rgba(59, 130, 246, 0.36);
+    }
+    .det-head-row {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: flex-start;
+        gap: 10px;
+        margin-bottom: 12px;
+    }
+    .det-ticker {
+        font-size: 1.48rem;
+        font-weight: 850;
+        line-height: 1.15;
+        color: var(--text-color);
+        letter-spacing: -0.025em;
+    }
+    .det-company {
+        font-size: 0.87rem;
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.82;
+        margin-top: 2px;
+    }
+    .det-meta-badges {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 5px;
+        margin-top: 6px;
+    }
+    .det-tag {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.15);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .det-score-big {
+        font-size: 1.56rem;
+        font-weight: 850;
+        color: var(--text-color);
+        line-height: 1.1;
+        text-align: right;
+    }
+    .det-score-sub {
+        font-size: 0.76rem;
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.78;
+        text-align: right;
+        margin-top: 3px;
+    }
+    .snap-grid-4 {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 8px;
+        margin: 10px 0 12px 0;
+        overflow: visible !important;
+    }
+    .snap-tile {
+        display: block;
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        border-radius: 10px;
+        padding: 9px 11px;
+        color: var(--text-color);
+        overflow: visible !important;
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+    }
+    .snap-lbl {
+        display: block;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: var(--text-color);
+        opacity: 0.76;
+        margin-bottom: 4px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .snap-val {
+        display: block;
+        font-size: 1.04rem;
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.25;
+        white-space: nowrap;
+    }
+    .snap-sub {
+        display: block;
+        font-size: 0.72rem;
+        font-weight: 700;
+        color: var(--text-color);
+        opacity: 0.86;
+        margin-top: 3px;
+        line-height: 1.3;
+        word-break: keep-all;
+    }
+    .txt-pos { color: #10b981 !important; opacity: 1 !important; }
+    .txt-neg { color: #f43f5e !important; opacity: 1 !important; }
+    .txt-warn { color: #f59e0b !important; opacity: 1 !important; }
+
+    /* 5-Stage Horizontal Position Gauge */
+    .pos-gauge-wrap {
+        margin: 10px 0 11px 0;
+        overflow: visible !important;
+    }
+    .pos-gauge-lbl {
+        font-size: 0.73rem;
+        font-weight: 700;
+        opacity: 0.76;
+        margin-bottom: 5px;
+    }
+    .pos-gauge-bar {
+        display: grid;
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        gap: 4px;
+        overflow: visible !important;
+    }
+    .pg-seg {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        border-radius: 8px;
+        padding: 7px 3px;
+        font-size: 0.69rem;
+        font-weight: 700;
+        line-height: 1.22;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.10);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        opacity: 0.58;
+        width: 100%;
+        min-width: 0;
+        min-height: 40px;
+        box-sizing: border-box;
+        word-break: keep-all;
+    }
+    .pg-seg.pg-active {
+        opacity: 1;
+        font-weight: 850;
+        box-shadow: 0 2px 10px rgba(0, 0, 0, 0.16);
+    }
+    .pg-seg-red.pg-active { background: rgba(244, 63, 94, 0.22); border-color: #f43f5e; border-width: 1.5px; }
+    .pg-seg-orange.pg-active { background: rgba(245, 158, 11, 0.24); border-color: #f59e0b; border-width: 1.5px; }
+    .pg-seg-gray.pg-active { background: rgba(100, 116, 139, 0.24); border-color: #94a3b8; border-width: 1.5px; }
+    .pg-seg-blue.pg-active { background: rgba(59, 130, 246, 0.22); border-color: #3b82f6; border-width: 1.5px; }
+    .pg-seg-green.pg-active { background: rgba(16, 185, 129, 0.24); border-color: #10b981; border-width: 1.5px; }
+
+    /* 0-Second Rule-Based Auto Commentary Box */
+    .auto-comm-box {
+        background: rgba(59, 130, 246, 0.08);
+        border: 1px solid rgba(59, 130, 246, 0.26);
+        border-left: 4px solid #3b82f6;
+        border-radius: 10px;
+        padding: 10px 13px;
+        font-size: 0.83rem;
+        line-height: 1.52;
+        color: var(--text-color);
+    }
+    .auto-comm-box.comm-warn {
+        background: rgba(244, 63, 94, 0.09);
+        border-color: rgba(244, 63, 94, 0.30);
+        border-left-color: #f43f5e;
+    }
+    .auto-comm-tag {
+        font-size: 0.72rem;
+        font-weight: 800;
+        opacity: 0.82;
+        margin-bottom: 3px;
+    }
+
+    /* Right Panel: Why This Score (3 Cat Bars + 9-Item Breakdown List) */
+    .cat-bar-grid {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 6px;
+        margin-bottom: 11px;
+    }
+    .cat-bar-card {
+        background: rgba(148, 163, 184, 0.08);
+        border: 1px solid rgba(148, 163, 184, 0.20);
+        border-radius: 10px;
+        padding: 7px 8px;
+        min-width: 0;
+        box-sizing: border-box;
+    }
+    .cat-bar-top {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 2px;
+        font-size: 0.70rem;
+        font-weight: 700;
+        color: var(--text-color);
+        margin-bottom: 4px;
+        word-break: keep-all;
+    }
+    .bd-track {
+        display: block;
+        width: 100%;
+        height: 6px;
+        border-radius: 999px;
+        background: rgba(148, 163, 184, 0.22);
+        overflow: hidden;
+    }
+    .bd-fill {
+        display: block;
+        height: 100%;
+        border-radius: 999px;
+    }
+    .bd-fill-q { background: #10b981; }
+    .bd-fill-v { background: #3b82f6; }
+    .bd-fill-t { background: #8b5cf6; }
+    .bd-fill-low { background: #f43f5e; }
+    .bd-fill-mid { background: #f59e0b; }
+    .bd-fill-hi { background: #10b981; }
+
+    .bd-list {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+        overflow: visible !important;
+    }
+    .bd-row {
+        display: grid;
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) 74px;
+        align-items: center;
+        gap: 6px;
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        padding: 6px 9px;
+        border-radius: 9px;
+        background: rgba(148, 163, 184, 0.06);
+        border: 1px solid rgba(148, 163, 184, 0.16);
+        font-size: 0.76rem;
+        color: var(--text-color);
+        transition: border-color 0.12s ease, background 0.12s ease;
+    }
+    .bd-row:hover {
+        border-color: rgba(148, 163, 184, 0.50);
+        background: rgba(148, 163, 184, 0.12);
+    }
+    .bd-name {
+        display: block;
+        font-weight: 700;
+        color: var(--text-color);
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .bd-raw {
+        display: block;
+        font-size: 0.70rem;
+        color: var(--text-color);
+        opacity: 0.78;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .bd-pts-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        align-items: flex-end;
+        width: 74px;
+        min-width: 74px;
+        box-sizing: border-box;
+    }
+    .bd-pts-txt {
+        display: block;
+        font-size: 0.71rem;
+        font-weight: 800;
+        color: var(--text-color);
+        white-space: nowrap;
+    }
+
+    /* Section 02: Valuation & Quality Metric Cards */
+    .val-hero {
+        border-radius: 12px;
+        padding: 12px 14px;
+        margin-bottom: 11px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(148, 163, 184, 0.09);
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: space-between;
+        align-items: center;
+        gap: 10px;
+    }
+    .val-hero-good { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.38); }
+    .val-hero-bad { background: rgba(244, 63, 94, 0.10); border-color: rgba(244, 63, 94, 0.36); }
+    .val-hero-pair {
+        font-size: 1.24rem;
+        font-weight: 850;
+        color: var(--text-color);
+        line-height: 1.2;
+    }
+    .val-hero-lbl {
+        font-size: 0.73rem;
+        font-weight: 700;
+        opacity: 0.78;
+        margin-bottom: 2px;
+    }
+    .val-hero-badge {
+        padding: 5px 11px;
+        border-radius: 999px;
+        font-size: 0.80rem;
+        font-weight: 800;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.16);
+        border: 1px solid rgba(148, 163, 184, 0.34);
+    }
+    .mq-grid-4 {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+        gap: 8px;
+        overflow: visible !important;
+    }
+    .mq-grid-3 {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+        gap: 8px;
+        overflow: visible !important;
+    }
+    .mq-tile {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        border-radius: 10px;
+        padding: 9px 10px;
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        background: rgba(148, 163, 184, 0.07);
+        color: var(--text-color);
+        overflow: visible !important;
+    }
+    .mq-tile-good { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.34); }
+    .mq-tile-warn { background: rgba(245, 158, 11, 0.11); border-color: rgba(245, 158, 11, 0.34); }
+    .mq-tile-bad { background: rgba(244, 63, 94, 0.11); border-color: rgba(244, 63, 94, 0.34); }
+    .mq-lbl {
+        display: block;
+        font-size: 0.71rem;
+        font-weight: 700;
+        opacity: 0.78;
+        margin-bottom: 4px;
+        line-height: 1.25;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .mq-val {
+        display: block;
+        font-size: 0.99rem;
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.25;
+        white-space: nowrap;
+    }
+    .mq-sub-lbl {
+        font-size: 0.74rem;
+        font-weight: 700;
+        opacity: 0.78;
+        margin: 10px 0 6px 0;
+    }
+
+    /* Section 05: Consensus Target Table */
+    .uv-card-clip {
+        overflow: hidden !important;
+        min-width: 0;
+    }
+    .cons-table-wrap {
+        width: 100%;
+        max-width: 100%;
+        overflow-x: auto;
+        box-sizing: border-box;
+        margin-top: 6px;
+    }
+    .cons-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.77rem;
+        color: var(--text-color);
+    }
+    .cons-table th,
+    .cons-table td {
+        padding: 7px 6px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.22);
+        text-align: right;
+        white-space: nowrap;
+    }
+    .cons-table th:first-child,
+    .cons-table td:first-child {
+        text-align: left;
+        font-weight: 800;
+    }
+    .cons-table th {
+        font-size: 0.71rem;
+        font-weight: 700;
+        opacity: 0.80;
+        background: rgba(148, 163, 184, 0.08);
+    }
+    .cons-meta-row {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        align-items: center;
+        margin-bottom: 8px;
+    }
+    .cons-pill {
+        display: inline-block;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 0.73rem;
+        font-weight: 700;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.14);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .cons-pill-cap {
+        background: rgba(245, 158, 11, 0.16);
+        border-color: rgba(245, 158, 11, 0.44);
+    }
+    .cons-footnote {
+        font-size: 0.74rem;
+        color: var(--text-color);
+        opacity: 0.74;
+        margin-top: 8px;
+        line-height: 1.45;
+    }
+
+    @media (max-width: 980px) {
+        .bento-tiles {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .snap-grid-4,
+        .mq-grid-4 {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .mq-grid-3,
+        .cat-bar-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+        .pos-gauge-bar {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+
+    @media (max-width: 640px) {
+        .block-container {
+            padding-top: 0.75rem;
+            padding-left: 0.75rem;
+            padding-right: 0.75rem;
+        }
+        .sec-jump-bar {
+            gap: 5px;
+        }
+        .sec-jump-pill {
+            font-size: 0.72rem;
+            padding: 3px 9px;
+        }
+        .snap-grid-4,
+        .mq-grid-4,
+        .mq-grid-3,
+        .cat-bar-grid,
+        .pos-gauge-bar {
+            grid-template-columns: 1fr;
+        }
+        .bd-row {
+            grid-template-columns: minmax(0, 1fr) 68px;
+        }
+        .bd-raw {
+            display: none;
+        }
+        .fin-ctrl-bar [data-testid="stButtonGroup"] {
+            justify-content: flex-start !important;
+            flex-wrap: wrap !important;
+        }
+    }
+
+    /* Clean Browser PDF / Print Compatibility */
+    @media print {
+        [data-testid="stSidebar"],
+        [data-testid="stToolbar"],
+        [data-testid="stDecoration"],
+        .sec-jump-bar,
+        button {
+            display: none !important;
+        }
+        .block-container {
+            max-width: 100% !important;
+            padding: 0.3cm !important;
+        }
+        .uv-card,
+        .action-banner,
+        .st-timing-wrap,
+        .chart-guide-box {
+            break-inside: avoid !important;
+            page-break-inside: avoid !important;
+            border: 1px solid #cbd5e1 !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+        }
+        .uv-tooltip {
+            display: none !important;
+        }
     }
 </style>
 """
@@ -554,8 +1464,10 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 def load_core_screener_data(
     custom_tickers_str: str,
     force_flag: int,
+    schema_ver: str = "step_c_v1",
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
     """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
+    _ = schema_ver
     do_force = force_flag > 0 and st.session_state.get("_trigger_hard_refresh", False)
     _, universe_df = build_universe(
         custom_tickers=custom_tickers_str,
@@ -1176,6 +2088,201 @@ def build_technical_entry_chart(
     return fig
 
 
+def build_consensus_target_chart(consensus_data: dict[str, Any]) -> go.Figure:
+    """Build 3-bar Plotly chart: 현재 주가 -> FY1 예상 주가 -> FY2 예상 주가."""
+    fig = go.Figure()
+    curr_p = consensus_data.get("current_price")
+    periods = consensus_data.get("periods") or []
+    fy1 = periods[0] if len(periods) > 0 else {}
+    fy2 = periods[1] if len(periods) > 1 else {}
+
+    labels: list[str] = ["현재 주가"]
+    values: list[float] = [float(curr_p) if curr_p is not None else 0.0]
+    texts: list[str] = [f"${float(curr_p):,.2f}" if curr_p is not None else "N/A"]
+    colors: list[str] = ["#64748b"]
+
+    for item in (fy1, fy2):
+        lbl = str(item.get("label") or item.get("period") or "")
+        ip = item.get("implied_price")
+        up = item.get("upside_pct")
+        if ip is not None and float(ip) > 0:
+            labels.append(lbl)
+            values.append(float(ip))
+            up_str = f"<br>({float(up):+.1f}%)" if up is not None else ""
+            texts.append(f"${float(ip):,.2f}{up_str}")
+            colors.append("#10b981" if (up is not None and float(up) >= 0) else "#f43f5e")
+
+    if len(values) <= 1:
+        fig.add_annotation(text="산출 가능한 컨센서스 예상 주가가 없습니다.", showarrow=False)
+        fig.update_layout(height=280, template="plotly_white")
+        return fig
+
+    y_max = max(values) * 1.28 if values else 100.0
+    fig.add_trace(
+        go.Bar(
+            x=labels,
+            y=values,
+            text=texts,
+            textposition="outside",
+            textfont=dict(size=12),
+            marker=dict(color=colors, line=dict(width=0)),
+            hovertemplate="<b>%{x}</b><br>%{text}<extra></extra>",
+        )
+    )
+    if curr_p is not None and float(curr_p) > 0:
+        fig.add_hline(
+            y=float(curr_p),
+            line_dash="dot",
+            line_color="#94a3b8",
+            line_width=1.5,
+        )
+    fig.update_layout(
+        height=300,
+        margin=dict(l=48, r=18, t=26, b=36),
+        yaxis=dict(title="주가 ($)", range=[0, y_max], automargin=True, showgrid=True, gridcolor="rgba(148,163,184,0.18)"),
+        xaxis=dict(tickfont=dict(size=12)),
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def build_financial_metric_bar_chart(
+    ticker: str,
+    metric_row: dict[str, Any],
+    columns: list[str],
+    period_label: str,
+) -> go.Figure:
+    """Build Light/Dark-adaptive Plotly bar chart for the selected financial statement metric."""
+    fig = go.Figure()
+    m_name = str(metric_row.get("metric", ""))
+    unit = str(metric_row.get("unit", "money"))
+    raw_vals = list(metric_row.get("values") or [])
+
+    valid_vals = [float(v) for v in raw_vals if v is not None and pd.notna(v)]
+    if not columns or not valid_vals:
+        fig.add_annotation(
+            text=f"{ticker} · '{m_name}' 데이터가 제공되지 않습니다.",
+            showarrow=False,
+            font=dict(size=13),
+        )
+        fig.update_layout(
+            height=295,
+            margin=dict(l=24, r=24, t=40, b=24),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        return fig
+
+    # Auto-scale money unit ($B vs $M)
+    if unit == "money":
+        max_abs = max(abs(v) for v in valid_vals)
+        if max_abs >= 1e9:
+            scale = 1e9
+            y_title = "금액 ($B)"
+            fmt_fn = lambda x: f"${x:,.1f}B" if x >= 0 else f"-${abs(x):,.1f}B"
+        else:
+            scale = 1e6
+            y_title = "금액 ($M)"
+            fmt_fn = lambda x: f"${x:,.0f}M" if x >= 0 else f"-${abs(x):,.0f}M"
+    elif unit == "pct":
+        scale = 1.0
+        y_title = "성장률 (%)"
+        fmt_fn = lambda x: f"{x:+.1f}%"
+    else:
+        scale = 1.0
+        y_title = "희석 EPS ($)"
+        fmt_fn = lambda x: f"${x:,.2f}" if x >= 0 else f"-${abs(x):,.2f}"
+
+    plot_y: list[float | None] = []
+    texts: list[str] = []
+    colors: list[str] = []
+
+    if "CAPEX" in m_name:
+        pos_color = "#f59e0b"
+        ttm_color = "#fbbf24"
+    elif "현금흐름" in m_name or "성장률" in m_name:
+        pos_color = "#10b981"
+        ttm_color = "#34d399"
+    else:
+        pos_color = "#3b82f6"
+        ttm_color = "#60a5fa"
+
+    for lbl, v in zip(columns, raw_vals):
+        if v is None or pd.isna(v):
+            plot_y.append(None)
+            texts.append("")
+            colors.append("#64748b")
+        else:
+            sv = float(v) / scale
+            plot_y.append(sv)
+            texts.append(fmt_fn(sv))
+            if sv < 0:
+                colors.append("#f43f5e")
+            elif lbl == "TTM":
+                colors.append(ttm_color)
+            else:
+                colors.append(pos_color)
+
+    non_null_y = [y for y in plot_y if y is not None]
+    y_min = min(0.0, min(non_null_y))
+    y_max = max(0.0, max(non_null_y))
+    span = max(abs(y_max - y_min), 1e-6)
+    pad_top = span * 0.24 if y_max >= 0 else span * 0.08
+    pad_bot = span * 0.22 if y_min < 0 else 0.0
+
+    fig.add_trace(
+        go.Bar(
+            x=columns,
+            y=plot_y,
+            text=texts,
+            textposition="outside",
+            textfont=dict(size=11.5),
+            marker=dict(color=colors, line=dict(width=0)),
+            hovertemplate=f"<b>%{{x}}</b><br>{m_name}: %{{text}}<extra></extra>",
+        )
+    )
+    if y_min < 0:
+        fig.add_hline(y=0.0, line_color="rgba(148,163,184,0.45)", line_width=1.2)
+
+    fig.update_layout(
+        title=dict(text=f"<b>{ticker} {m_name}</b>", font=dict(size=13.5), x=0.02, y=0.96),
+        height=300,
+        margin=dict(l=46, r=14, t=44, b=46),
+        yaxis=dict(
+            title=y_title,
+            range=[y_min - pad_bot, y_max + pad_top],
+            automargin=True,
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.18)",
+        ),
+        xaxis=dict(type="category", title=dict(text=period_label, font=dict(size=11)), tickfont=dict(size=11.5)),
+        showlegend=False,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
+def _fmt_num_signed(val: Any, suffix: str = "", decimals: int = 1) -> str:
+    if val is None or pd.isna(val):
+        return "N/A"
+    try:
+        return f"{float(val):+.{decimals}f}{suffix}"
+    except (TypeError, ValueError):
+        return "N/A"
+
+
+def _fmt_mcap_smart(mcap_b: Any) -> str:
+    if mcap_b is None or pd.isna(mcap_b):
+        return "N/A"
+    v = float(mcap_b)
+    if v >= 1000.0:
+        return f"${v/1000.0:.2f}T"
+    return f"${v:,.1f}B"
+
+
 # ---------------------------------------------------------------------------
 # Sidebar UI
 # ---------------------------------------------------------------------------
@@ -1183,6 +2290,39 @@ if "ai_reports" not in st.session_state:
     st.session_state["ai_reports"] = {}
 if "_force_counter" not in st.session_state:
     st.session_state["_force_counter"] = 0
+
+VIEW_OPTIONS: list[str] = ["시그널 보드", "종목 상세", "밸류·마진 비교"]
+if "active_view" not in st.session_state or st.session_state["active_view"] not in VIEW_OPTIONS:
+    st.session_state["active_view"] = "시그널 보드"
+if "nav_view_ctrl" not in st.session_state or st.session_state["nav_view_ctrl"] not in VIEW_OPTIONS:
+    st.session_state["nav_view_ctrl"] = st.session_state["active_view"]
+
+
+def _navigate_to_ticker(sym: str) -> None:
+    """1-click callback to open `종목 상세` view focused on `sym`."""
+    st.session_state["selected_ticker"] = sym
+    st.session_state["deep_dive_ticker_select"] = sym
+    st.session_state["active_view"] = "종목 상세"
+    st.session_state["nav_view_ctrl"] = "종목 상세"
+
+
+def _navigate_to_view(view_name: str) -> None:
+    if view_name in VIEW_OPTIONS:
+        st.session_state["active_view"] = view_name
+        st.session_state["nav_view_ctrl"] = view_name
+
+
+def _on_nav_view_change() -> None:
+    picked = st.session_state.get("nav_view_ctrl")
+    if picked in VIEW_OPTIONS:
+        st.session_state["active_view"] = picked
+
+
+def _on_detail_ticker_change() -> None:
+    picked = st.session_state.get("deep_dive_ticker_select")
+    if picked:
+        st.session_state["selected_ticker"] = picked
+
 
 def _clear_custom_tickers() -> None:
     st.session_state["custom_tickers_raw"] = ""
@@ -1206,7 +2346,7 @@ with st.sidebar:
         "티커 입력 (쉼표 구분, Enter 또는 적용 클릭)",
         key="custom_tickers_raw",
         placeholder="예: AVGO, AZN, WFC, NKE",
-        help="기본 45개 유니버스 포함 종목(예: AVGO)이나 외부 미국 주식(예: NKE)을 입력하면 탭 1 최상단에 전용 진단 카드가 즉시 표시되고 탭 3 차트 기본 종목으로 선택됩니다.",
+        help="기본 45개 유니버스 포함 종목(예: AVGO)이나 외부 미국 주식(예: NKE)을 입력하면 시그널 보드 최상단에 전용 진단 카드가 즉시 표시되고 종목 상세 기본 종목으로 선택됩니다.",
     )
     btn_apply_col, btn_clear_col = st.columns(2)
     with btn_apply_col:
@@ -1253,14 +2393,33 @@ if hard_refresh_now:
 user_watchlist = parse_custom_tickers(custom_tickers_input)
 user_watchlist_set = set(user_watchlist)
 
-# Auto-focus Tab 3 Deep-Dive selector onto newly added user watchlist ticker
+# Auto-focus `종목 상세` selector onto newly added user watchlist ticker
 prev_wl = st.session_state.get("_last_watchlist_tuple", ())
 if tuple(user_watchlist) != prev_wl:
     new_added = [t for t in user_watchlist if t not in prev_wl]
     target_focus = new_added[0] if new_added else (user_watchlist[0] if user_watchlist else None)
     if target_focus and target_focus in set(scored_df["Ticker"]):
         st.session_state["deep_dive_ticker_select"] = target_focus
+        st.session_state["selected_ticker"] = target_focus
     st.session_state["_last_watchlist_tuple"] = tuple(user_watchlist)
+
+# Ensure selected_ticker always points to a valid ticker in scored_df
+valid_ticker_set = set(scored_df["Ticker"].tolist()) if not scored_df.empty else set()
+if valid_ticker_set:
+    if st.session_state.get("selected_ticker") not in valid_ticker_set:
+        st.session_state["selected_ticker"] = str(scored_df["Ticker"].iloc[0])
+    if st.session_state.get("deep_dive_ticker_select") not in valid_ticker_set:
+        st.session_state["deep_dive_ticker_select"] = st.session_state["selected_ticker"]
+
+# Apply deferred navigation (e.g. DataFrame row click) BEFORE rendering segmented_control
+_pending_tkr = st.session_state.pop("_pending_nav_ticker", None)
+_pending_vw = st.session_state.pop("_pending_nav_view", None)
+if _pending_tkr and _pending_tkr in valid_ticker_set:
+    st.session_state["selected_ticker"] = _pending_tkr
+    st.session_state["deep_dive_ticker_select"] = _pending_tkr
+if _pending_vw in VIEW_OPTIONS:
+    st.session_state["active_view"] = _pending_vw
+    st.session_state["nav_view_ctrl"] = _pending_vw
 
 if user_watchlist:
     with sidebar_watchlist_box:
@@ -1275,7 +2434,7 @@ if user_watchlist:
                 origin = "신규 추가" if r0["Index_Tag"] == "CUSTOM" else f"기본 유니버스({r0['Index_Tag']})"
                 matched_lines.append(f"- **{sym}**: {origin} · **{int(r0['Rank'])}위** ({r0['Total_Score']:.1f}점)")
         if matched_lines:
-            st.success("⭐ **관심 티커 반영됨 (탭 1 상단 표시)**\n" + "\n".join(matched_lines))
+            st.success("⭐ **관심 티커 반영됨 (시그널 보드 표시)**\n" + "\n".join(matched_lines))
         if invalid_syms:
             st.warning(f"⚠️ 시세 미확인 티커: `{', '.join(invalid_syms)}`")
 
@@ -1295,13 +2454,108 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Header, Top Strategy Banner, Stage 1 (Macro) & Stage 2 (Market Timing)
+# HTML / Black Hover Tooltip Helpers (CommonMark-Safe Single-Line Assembly)
 # ---------------------------------------------------------------------------
-st.markdown("# 🇺🇸 미국 우량 · 저평가 주식 스크리너")
-st.caption(
-    "3단계 투자 점검: 1단계 거시경제 점검 → 2단계 시장 타이밍 → "
-    "3단계 S&P 500 · Nasdaq-100 우량 저평가 종목 선별"
-)
+def _compact_html(raw_html: str) -> str:
+    """Collapse HTML onto a single line with zero leading indentation so Streamlit never emits <pre><code>."""
+    return " ".join(line.strip() for line in raw_html.splitlines() if line.strip())
+
+
+def _render_html(raw_html: str) -> None:
+    st.markdown(_compact_html(raw_html), unsafe_allow_html=True)
+
+
+def _esc_tip(text: Any) -> str:
+    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+def _tip_html(inner_html: str, tip_html: str, align: str = "center", block: bool = False, down: bool = False) -> str:
+    align_cls = "uv-tip-left" if align == "left" else ("uv-tip-right" if align == "right" else "")
+    block_cls = "uv-tip-block" if block else ""
+    down_cls = "uv-tip-down" if down else ""
+    cls_str = " ".join(c for c in ("uv-tip", align_cls, block_cls, down_cls) if c)
+    return f'<span class="{cls_str}" tabindex="0">{inner_html}<span class="uv-tooltip">{tip_html}</span></span>'
+
+
+def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, pd.DataFrame]]) -> pd.DataFrame:
+    """Attach 52W drawdown %, YTD % fallback, and PER 5Y premium % (negative = undervalued) from cached price_df."""
+    out = df.copy()
+    curr_year = pd.Timestamp.now().year
+    dd_list: list[float] = []
+    ytd_list: list[float] = []
+    per_prem_list: list[float] = []
+
+    for _, row in out.iterrows():
+        sym = str(row.get("Ticker", ""))
+        p_df = (histories.get(sym) or {}).get("price_df", pd.DataFrame())
+        dd_52w = np.nan
+        ytd_val = pd.to_numeric(row.get("Perf_YTD_Pct"), errors="coerce")
+
+        if p_df is not None and not p_df.empty and "Close" in p_df.columns:
+            p_tail = p_df.tail(252)
+            curr_c = pd.to_numeric(p_df["Close"].iloc[-1], errors="coerce")
+            high_col = p_tail["High"] if "High" in p_tail.columns else p_tail["Close"]
+            high_52w = pd.to_numeric(high_col, errors="coerce").max()
+            if pd.notna(curr_c) and pd.notna(high_52w) and float(high_52w) > 0:
+                dd_52w = round((float(curr_c) / float(high_52w) - 1.0) * 100.0, 2)
+
+            if pd.isna(ytd_val) and isinstance(p_df.index, pd.DatetimeIndex):
+                prev_yr = p_df[p_df.index.year < curr_year]
+                if not prev_yr.empty:
+                    base_c = pd.to_numeric(prev_yr["Close"].iloc[-1], errors="coerce")
+                    if pd.notna(base_c) and float(base_c) > 0 and pd.notna(curr_c):
+                        ytd_val = round((float(curr_c) / float(base_c) - 1.0) * 100.0, 2)
+
+        dd_list.append(dd_52w)
+        ytd_list.append(round(float(ytd_val), 2) if pd.notna(ytd_val) else np.nan)
+
+        # Convention for Value/Margin Comparison table: negative = historically cheaper than 5Y median
+        curr_pe = pd.to_numeric(row.get("Current_PER"), errors="coerce")
+        med_pe = pd.to_numeric(row.get("PER_5Y_Median"), errors="coerce")
+        if pd.notna(curr_pe) and pd.notna(med_pe) and float(curr_pe) > 0 and float(med_pe) > 0:
+            per_prem_list.append(round((float(curr_pe) / float(med_pe) - 1.0) * 100.0, 1))
+        else:
+            disc = pd.to_numeric(row.get("PER_5Y_Discount_Pct"), errors="coerce")
+            per_prem_list.append(round(-float(disc), 1) if pd.notna(disc) else np.nan)
+
+    out["High_52W_DD_Pct"] = dd_list
+    out["Display_YTD_Pct"] = ytd_list
+    out["PER_5Y_Gap_Pct"] = per_prem_list
+    if "High_52W_Drawdown_Pct" not in out.columns:
+        out["High_52W_Drawdown_Pct"] = dd_list
+    if "YTD_Return_Pct" not in out.columns:
+        out["YTD_Return_Pct"] = ytd_list
+    if "Bento_Bucket" not in out.columns:
+        out["Bento_Bucket"] = [classify_bento_bucket(r) for _, r in out.iterrows()]
+    return out
+
+
+scored_df = _compute_extra_price_stats(scored_df, histories_map)
+
+# ---------------------------------------------------------------------------
+# Header, Segmented Navigation, Strategy Banner & Smart Compressed Macro Strip
+# ---------------------------------------------------------------------------
+macro_ts_str = str(macro_dash.get("fetched_at", ""))[:19].replace("T", " ")
+hdr_col, nav_col = st.columns([1.08, 1.32], vertical_alignment="center")
+with hdr_col:
+    st.markdown("# US Mega-Cap Screener")
+    _render_html(
+        f'<div class="app-meta-line">S&amp;P 500 · Nasdaq-100 상위 <b class="uv-num">{len(scored_df)}</b>종목 &nbsp;·&nbsp; 매크로 기준 <span class="uv-num">{macro_ts_str}</span> UTC</div>'
+    )
+with nav_col:
+    nav_selected = st.segmented_control(
+        "화면 전환",
+        options=VIEW_OPTIONS,
+        key="nav_view_ctrl",
+        required=True,
+        on_change=_on_nav_view_change,
+        label_visibility="collapsed",
+        width="content",
+    )
+    if nav_selected in VIEW_OPTIONS:
+        st.session_state["active_view"] = nav_selected
+
+active_view = st.session_state.get("active_view", "시그널 보드")
 
 macro_status = str(macro_dash.get("macro_status", "GREEN"))
 macro_bottom_turn = bool(macro_dash.get("macro_bottom_turn", False))
@@ -1317,6 +2571,7 @@ sub_tags = tactical_details.get("sub_tags", [])
 is_buy_locked = tactical_action == "LOCK_DEFENSE"
 is_overheated = tactical_action == "OVERHEATED_CAUTION"
 is_active_buy_mode = tactical_action == "BOTTOM_SCOUT" or tactical_action.startswith("BUY_STEP_")
+t_cards = tactical_details.get("cards", tactical_details)
 
 banner_color_map = {
     "RED": "banner-red",
@@ -1328,48 +2583,111 @@ banner_color_map = {
 }
 banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREEN")), "banner-green")
 
-sub_tags_html = "".join(f'<span class="chip-tag">🏷️ {t}</span>' for t in sub_tags)
-warn_chips_html = (
-    "".join(f'<span class="chip-warn">{w}</span>' for w in active_warnings)
-    if active_warnings
-    else '<span class="chip-tag">현재 주의·경고 지표 없음</span>'
-)
-btm_chips_html = (
-    "".join(f'<span class="chip-btm">{b}</span>' for b in active_bottom_signals)
-    if active_bottom_signals
-    else '<span class="chip-tag">현재 고점 통과·분할매수 신호 없음</span>'
-)
+TRIGGER_RULE_TIPS: dict[str, str] = {
+    "BOTTOM_SCOUT": "<b>발동 조건</b><br/>거시경제 위험(RED) + 중기 지표 고점 통과 전환 + (VIX 35 이상 하락 전환 또는 S&amp;P 500 -20% 하락)",
+    "LOCK_DEFENSE": "<b>발동 조건</b><br/>1단계 그룹 A(채권·신용) 위험 1개 이상 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 잠금",
+    "OVERHEATED_CAUTION": "<b>발동 조건</b><br/>거시경제 비위험 상태에서 S&amp;P 500 RSI(14) 75 이상 또는 (VIX 15 미만 &amp; SKEW 150 이상)",
+    "NORMAL_HOLD": "<b>발동 조건</b><br/>주의/정상 구간에서 VIX·낙폭 분할매수 및 과열 경보 기준에 아직 도달하지 않은 상태",
+}
+if tactical_action.startswith("BUY_STEP_"):
+    _stage_tip = "<b>발동 조건</b><br/>거시경제 안정(VIX 20+ 또는 S&amp;P -10%) / 주의(VIX 25+ 또는 S&amp;P -10%) 진입 시 분할매수 단계 가동"
+else:
+    _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
 
-def _render_html(raw_html: str) -> None:
-    """Render compact HTML safely in Streamlit without blank-line / 4-space CommonMark code-block artifacts."""
-    compact = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
-    st.markdown(compact, unsafe_allow_html=True)
-
+_badge_text = tactical_details.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지")
+_strategy_badge_html = _tip_html(
+    f'🧭 오늘의 투자 전략: {_esc_tip(_badge_text)} ⓘ',
+    _stage_tip,
+    align="left",
+    down=True,
+)
+_budget_tip = (
+    f"<b>권장 매수 예산</b><br/>평시 대비 <b>{int(round(position_scale * 100))}%</b> 규모로 분할 접근을 권장합니다. "
+    "주의 구간은 50% 축소, 위험·과열 구간은 0% 보류됩니다."
+)
+_budget_pill_html = _tip_html(
+    f'💰 권장 매수 금액: <span class="uv-num" style="margin-left:4px;">{_esc_tip(scale_label)}</span>',
+    _budget_tip,
+    align="right",
+    down=True,
+)
+sub_tags_html = "".join(f'<span class="chip-tag">🏷️ {_esc_tip(t)}</span>' for t in sub_tags)
 
 _render_html(
     f"""
     <div class="action-banner {banner_cls}">
         <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
-            <div class="banner-title">
-                🧭 오늘의 투자 전략: {tactical_details.get('action_badge', '🟢 정상 구간 — 기존 보유 및 적립 유지')}
-            </div>
-            <div class="banner-budget">
-                💰 권장 매수 금액: <span style="color:#1d4ed8;">{scale_label}</span>
-            </div>
+            <div class="banner-title">{_strategy_badge_html}</div>
+            <div class="banner-budget">{_budget_pill_html}</div>
         </div>
         <div class="banner-guide">
-            📌 <b>전략 안내:</b> {tactical_details.get('one_line_guide', '')}
+            📌 <b>한 줄 지침:</b> {_esc_tip(tactical_details.get('one_line_guide', ''))}
         </div>
         {f'<div style="margin-top:7px;">{sub_tags_html}</div>' if sub_tags_html else ''}
-        <div class="banner-meta-row">
-            <b>주의·경고 지표:</b> {warn_chips_html}
-        </div>
-        <div class="banner-meta-row" style="margin-top:5px;">
-            <b>고점 통과·분할매수 신호:</b> {btm_chips_html}
-        </div>
     </div>
     """
 )
+
+# --- Compact 1-Line Mini Traffic-Light Strip (10 Indicators with Black Hover Tooltips) ---
+INDICATOR_THRESHOLDS_TIP: dict[str, str] = {
+    "hy_spread": "안정 &lt;4.0% · 주의 4.0~5.0% · 위험 ≥5.0%",
+    "move": "안정 &lt;100 · 주의 100~130 · 위험 ≥130",
+    "term_premium_10y": "안정 &lt;0.5% · 주의 0.5~1.0%(또는 21일 +0.30%p) · 위험 ≥1.0%",
+    "nfci": "안정 &lt;0.0 · 주의 0.0~+0.5 · 위험 ≥+0.5",
+    "sahm": "안정 &lt;0.30%p · 주의 0.30~0.50%p · 위험 ≥0.50%p",
+    "inflation_cross": "안정 CPI&lt;3% &amp; PPI≤CPI · 위험 CPI≥3.5% &amp; PPI 상승",
+    "vix": "정상 &lt;20 · 분할매수 1단(20+) / 2단(25+) / 3단(30+) / 4단(40+)",
+    "sp500_drawdown": "정상 &gt;-5% · 초입 -5~-10% · 조정 -10~-20% · 약세 ≤-20%",
+    "sp500_rsi14": "과매도 ≤30 · 중립 30~70 · 주의 70~75 · 과열 ≥75",
+    "skew": "VIX&lt;15일 때만 작동: 주의 140~150 · 경보 ≥150",
+}
+_STRIP_SHORT_NAMES: dict[str, str] = {
+    "hy_spread": "HY Spread",
+    "move": "MOVE",
+    "term_premium_10y": "10Y Term P.",
+    "nfci": "NFCI",
+    "sahm": "Sahm Rule",
+    "inflation_cross": "PPI/CPI",
+    "vix": "VIX",
+    "sp500_drawdown": "S&P 낙폭",
+    "sp500_rsi14": "S&P RSI",
+    "skew": "SKEW",
+}
+_tone_dot_map = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴", "BLUE": "🔵", "ORANGE": "🟠", "RED_BLUE": "🔴"}
+_strip_cls_map = {
+    "GREEN": "strip-chip-green",
+    "YELLOW": "strip-chip-yellow",
+    "RED": "strip-chip-red",
+    "BLUE": "strip-chip-blue",
+    "ORANGE": "strip-chip-orange",
+    "RED_BLUE": "strip-chip-redblue",
+}
+
+ordered_strip_keys = ("hy_spread", "move", "term_premium_10y", "nfci", "sahm", "inflation_cross", "vix", "sp500_drawdown", "sp500_rsi14", "skew")
+strip_items: list[str] = []
+_present_strip = [(k, macro_details[k] if k in macro_details else t_cards.get(k)) for k in ordered_strip_keys]
+_present_strip = [(k, c) for k, c in _present_strip if isinstance(c, dict)]
+
+for idx, (ik, ic) in enumerate(_present_strip):
+    tone = str(ic.get("display_tone", ic.get("risk_level", "GREEN")))
+    s_cls = _strip_cls_map.get(tone, "strip-chip-green")
+    dot = _tone_dot_map.get(tone, "🟢")
+    short_nm = _STRIP_SHORT_NAMES.get(ik, str(ic.get("name", ik)))
+    short_val = str(ic.get("display_value", "-"))
+    if ik == "inflation_cross" and ic.get("cpi_yoy") is not None:
+        short_val = f"CPI {ic['cpi_yoy']:+.1f}%"
+    tip_body = (
+        f"<b>{_esc_tip(ic.get('name', short_nm))}</b> ({_esc_tip(ic.get('frequency', ''))})<br/>"
+        f"현재: <b>{_esc_tip(ic.get('display_value', '-'))}</b> ({_esc_tip(ic.get('delta_text', ''))})<br/>"
+        f"기준일: {_esc_tip(ic.get('as_of', '-'))}<br/>"
+        f"임계치: {INDICATOR_THRESHOLDS_TIP.get(ik, '-')}<br/>"
+        f"{_esc_tip(ic.get('interpretation', ''))}"
+    )
+    edge_align = "left" if idx <= 1 else ("right" if idx >= len(_present_strip) - 2 else "center")
+    chip_inner = f'<span class="strip-chip {s_cls}"><span>{dot}</span><span class="strip-name">{_esc_tip(short_nm)}</span><span class="strip-val">{_esc_tip(short_val)}</span></span>'
+    strip_items.append(_tip_html(chip_inner, tip_body, align=edge_align, down=False))
+
+_render_html(f'<div class="signal-strip">{"".join(strip_items)}</div>')
 
 tone_css_map = {
     "RED": "macro-card-red",
@@ -1391,12 +2709,12 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         else ""
     )
     cooldown_html = (
-        f'<div class="macro-sub" style="color:#92400e; font-weight:700; margin-top:3px;">⏱️ {card["cooldown_note"]}</div>'
+        f'<div class="macro-sub" style="font-weight:700; margin-top:3px;">⏱️ {_esc_tip(card["cooldown_note"])}</div>'
         if card.get("cooldown_note")
         else ""
     )
     btm_note_html = (
-        f'<div class="macro-sub" style="color:#1e3a8a; font-weight:700; margin-top:3px;">🔵 {card["bottom_note"]}</div>'
+        f'<div class="macro-sub" style="font-weight:700; margin-top:3px;">🔵 {_esc_tip(card["bottom_note"])}</div>'
         if card.get("is_bottom_signal") and card.get("bottom_note") and card.get("group") in ("A", "B")
         else ""
     )
@@ -1404,12 +2722,12 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         f"""
         <div class="macro-card {cls}">
             <div class="macro-title">
-                <span><span class="freq-tag">{card['frequency']}</span>{card['name']}</span>
-                <span style="color:#0f172a;">{card['status_label']}{btm_html}</span>
+                <span><span class="freq-tag">{_esc_tip(card['frequency'])}</span>{_esc_tip(card['name'])}</span>
+                <span>{_esc_tip(card['status_label'])}{btm_html}</span>
             </div>
-            <div class="macro-val">{card['display_value']}</div>
-            <div class="macro-sub-muted"><b>{card['delta_text']}</b> · 기준일 {card['as_of']} · {card['source']}</div>
-            <div class="macro-sub" style="margin-top:4px;">{card['interpretation']}</div>
+            <div class="macro-val">{_esc_tip(card['display_value'])}</div>
+            <div class="macro-sub-muted"><b>{_esc_tip(card['delta_text'])}</b> · 기준일 {_esc_tip(card['as_of'])} · {_esc_tip(card['source'])}</div>
+            <div class="macro-sub" style="margin-top:4px;">{_esc_tip(card['interpretation'])}</div>
             {btm_note_html}
             {cooldown_html}
             {lock_html}
@@ -1418,12 +2736,9 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
     )
 
 
-# --- Section 1: 1단계: 거시경제 점검 ---
-gate_badge_cls = {
-    "GREEN": "gate-badge-green",
-    "YELLOW": "gate-badge-yellow",
-    "RED": "gate-badge-red",
-}.get(macro_status, "gate-badge-green")
+# Smart auto-expand rule: open by default on YELLOW / RED / OVERHEATED, collapsed on GREEN
+auto_expand_macro = bool((macro_status in ("RED", "YELLOW")) or is_overheated)
+gate_badge_cls = {"GREEN": "gate-badge-green", "YELLOW": "gate-badge-yellow", "RED": "gate-badge-red"}.get(macro_status, "gate-badge-green")
 gate_status_kr = {
     "GREEN": "🟢 경제 여건 양호",
     "YELLOW": "🟡 경제 지표 주의 — 매수 금액 50% 축소",
@@ -1431,79 +2746,42 @@ gate_status_kr = {
 }.get(macro_status, "🟢 경제 여건 양호")
 turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 고점 통과 · 완화 전환</span>' if macro_bottom_turn else ""
 
-_render_html(
-    f"""
-    <div class="tier-header">
-        <div class="tier-title">
-            🛡️ 1단계: 거시경제 점검
+with st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기", expanded=auto_expand_macro):
+    _render_html(
+        f"""
+        <div class="tier-header">
+            <div class="tier-title">🛡️ 1단계: 거시경제 점검</div>
+            <div><span class="{gate_badge_cls}">{gate_status_kr}</span>{turn_badge_html}</div>
         </div>
-        <div>
-            <span class="{gate_badge_cls}">{gate_status_kr}</span>
-            {turn_badge_html}
-        </div>
-    </div>
-    """
-)
+        """
+    )
+    _render_html('<div class="group-header">그룹 A — 채권 · 신용 위험 (High Yield Spread · MOVE · 10년물 Term Premium)</div>')
+    ga_cols = st.columns(3)
+    for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
+        if key in macro_details:
+            with ga_cols[idx]:
+                _render_indicator_card(macro_details[key])
 
-_render_html('<div class="group-header">그룹 A — 채권 · 신용 위험 (High Yield Spread · MOVE · 10년물 Term Premium)</div>')
-ga_cols = st.columns(3)
-for idx, key in enumerate(("hy_spread", "move", "term_premium_10y")):
-    if key in macro_details:
-        with ga_cols[idx]:
-            _render_indicator_card(macro_details[key])
+    _render_html('<div class="group-header">그룹 B — 금융 여건 · 고용 · 물가 추세 (NFCI · Sahm Rule · PPI vs CPI)</div>')
+    gb_cols = st.columns(3)
+    for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
+        if key in macro_details:
+            with gb_cols[idx]:
+                _render_indicator_card(macro_details[key])
 
-_render_html('<div class="group-header">그룹 B — 금융 여건 · 고용 · 물가 추세 (NFCI · Sahm Rule · PPI vs CPI)</div>')
-gb_cols = st.columns(3)
-for idx, key in enumerate(("nfci", "sahm", "inflation_cross")):
-    if key in macro_details:
-        with gb_cols[idx]:
-            _render_indicator_card(macro_details[key])
-
-# --- Section 2: 2단계: 시장 타이밍 ---
-_render_html(
-    """
-    <div class="tier-header">
-        <div class="tier-title">
-            🎯 2단계: 시장 타이밍
-        </div>
-    </div>
-    """
-)
-t_cards = tactical_details.get("cards", tactical_details)
-t_cols = st.columns(4)
-for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
-    if key in t_cards:
-        with t_cols[idx]:
-            _render_indicator_card(
-                t_cards[key],
-                lock_override=(key == "vix" and is_buy_locked),
-            )
-
-st.divider()
-_render_html(
-    """
-    <div class="tier-header">
-        <div class="tier-title">
-            💎 3단계: 우량 저평가 종목 선별
-        </div>
-    </div>
-    """
-)
-
-# ---------------------------------------------------------------------------
-# Main 3-Tab Interface
-# ---------------------------------------------------------------------------
-tab1, tab2, tab3 = st.tabs(
-    [
-        "🎯 핵심 추천 & 관심 Top 5",
-        f"📋 전체 유니버스 스코어보드 ({len(scored_df)}개)",
-        "📈 종목 딥다이브 차트 3종 & AI 분석",
-    ]
-)
+    _render_html('<div class="tier-header" style="margin-top:14px;"><div class="tier-title">🎯 2단계: 시장 타이밍</div></div>')
+    t_cols = st.columns(4)
+    for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
+        if key in t_cards:
+            with t_cols[idx]:
+                _render_indicator_card(
+                    t_cards[key],
+                    lock_override=(key == "vix" and is_buy_locked),
+                )
 
 
 def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
-    """Render an actionable pick, watchlist, or user-added custom ticker card with mechanical buy triggers and AI button."""
+    """Render an actionable pick, watchlist, or custom ticker card with tooltips, 1-click detail button, and AI button."""
     sym = str(row["Ticker"])
     track = str(row["Track"])
     if card_kind == "buy":
@@ -1518,11 +2796,13 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             f"PBR {_fmt_num(row.get('Current_PBR'), suffix='x')} "
             f"(5Y 중앙 {_fmt_num(row.get('PBR_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('PBR_5Y_Discount_Pct'))})"
         )
+        sec_tip = "금융주는 부채 구조 특성상 EV/EBITDA 대신 자기자본 대비 주가 배수(PBR)를 5년 중앙값과 비교합니다."
     else:
         sec_val_text = (
             f"EV/EBITDA {_fmt_num(row.get('Current_EV_EBITDA'), suffix='x')} "
             f"(5Y 중앙 {_fmt_num(row.get('EV_EBITDA_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('EV_EBITDA_5Y_Discount_Pct'))})"
         )
+        sec_tip = "기업가치(EV) 대비 현금영업이익(EBITDA) 배수로, 일회성 순이익 왜곡 없이 실제 현금창출력을 5년 중앙값과 비교합니다."
 
     rank_badge = (
         f"전체 {int(row['Rank'])}위 · {_display_signal(row.get('Action_Signal', ''))}"
@@ -1534,49 +2814,64 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     if is_buy_locked:
         macro_alloc_html = '<div class="lock-pill">🔒 신규 매수 중단 구간 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
     elif is_active_buy_mode:
-        macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {scale_label}</div>'
+        macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {_esc_tip(scale_label)}</div>'
     elif is_overheated:
-        macro_alloc_html = '<div class="lock-pill" style="background:#ffedd5;color:#9a3412;border-color:#fdba74;">🟠 단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</div>'
+        macro_alloc_html = '<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:rgba(249,115,22,0.46);">🟠 단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</div>'
     else:
-        macro_alloc_html = f'<div class="scale-pill" style="background:#e2e8f0;color:#0f172a;border-color:#94a3b8;">💰 목표 매수가 도달 시 권장 매수 금액: {scale_label}</div>'
+        macro_alloc_html = f'<div class="scale-pill" style="background:rgba(148,163,184,0.16);border-color:rgba(148,163,184,0.36);">💰 목표 매수가 도달 시 권장 매수 금액: {_esc_tip(scale_label)}</div>'
+
+    per_label_tip = _tip_html(
+        "<b>5년 평균 PER 비교</b>",
+        "양수(+) 할인율은 5년 중앙값보다 저렴함을, 음수(-)는 평소보다 비싼 프리미엄 구간임을 뜻합니다.",
+        align="left",
+    )
+    sec_label_tip = _tip_html("<b>보조 가치지표</b>", sec_tip, align="right")
 
     _render_html(
         f"""
         <div class="pick-card {card_cls}">
             <div class="pick-header-row">
                 <div style="min-width:0; flex:1 1 220px;">
-                    <span class="pick-ticker">{sym}</span>
-                    <span class="pick-company">{row.get('Company', '')}</span>
+                    <span class="pick-ticker">{_esc_tip(sym)}</span>
+                    <span class="pick-company">{_esc_tip(row.get('Company', ''))}</span>
                     <div class="pick-meta">
-                        {row.get('Sector', '')} · {track_kr} · 지수: <b>{row.get('Index_Tag', '')}</b> · <b>{rank_badge}</b>
+                        {_esc_tip(row.get('Sector', ''))} · {track_kr} · 지수: <b>{_esc_tip(row.get('Index_Tag', ''))}</b> · <b>{_esc_tip(rank_badge)}</b>
                     </div>
                     {macro_alloc_html}
                 </div>
                 <div class="pick-score-box">
                     <div class="pick-score">{row['Total_Score']:.1f}점</div>
-                    <div class="pick-score-sub">
+                    <div class="pick-score-sub uv-num">
                         우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 매수가 근접 {row['Timing_Score']:.1f}/20
                     </div>
                 </div>
             </div>
             <div class="pick-grid">
-                <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (올해 수익률 {_fmt_signed_pct(row.get('Perf_YTD_Pct'))})</div>
+                <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(row.get('Display_YTD_Pct', row.get('Perf_YTD_Pct')))})</div>
                 <div>📉 <b>현재 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | 밴드 위치(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
-                <div>📊 <b>5년 평균 PER 비교:</b> 현재 {_fmt_num(row.get('Current_PER'), suffix='배')} (5년 평균 {_fmt_num(row.get('PER_5Y_Median'), suffix='배')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
-                <div>🏢 <b>보조 가치지표:</b> {sec_val_text}</div>
+                <div>📊 {per_label_tip}: 현재 {_fmt_num(row.get('Current_PER'), suffix='배')} (5Y {_fmt_num(row.get('PER_5Y_Median'), suffix='배')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
+                <div>🏢 {sec_label_tip}: {_esc_tip(sec_val_text)}</div>
             </div>
             <div class="target-box">
                 🎯 <b>목표 매수가:</b>
-                ① 200일 이동평균선 <b>{_fmt_num(row.get('Target_SMA200'), prefix='$')}</b> &nbsp;|&nbsp;
-                ② 볼린저밴드(40,2) 하단 <b>{_fmt_num(row.get('Target_BB40_Lower'), prefix='$')}</b>
-                &nbsp;(두 기준 동시 충족 목표 매수가: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
+                ① 200일선 <b>{_fmt_num(row.get('Target_SMA200'), prefix='$')}</b> &nbsp;|&nbsp;
+                ② 볼린저(40,2) 하단 <b>{_fmt_num(row.get('Target_BB40_Lower'), prefix='$')}</b>
+                &nbsp;(동시 충족가: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
             </div>
         </div>
         """
     )
 
-    btn_col, status_col = st.columns([1, 2])
-    with btn_col:
+    btn_detail_col, btn_ai_col = st.columns([1.0, 1.35])
+    with btn_detail_col:
+        st.button(
+            "종목 상세 보기 →",
+            key=f"detail_btn_{key_prefix}_{sym}",
+            on_click=_navigate_to_ticker,
+            args=(sym,),
+            width="stretch",
+        )
+    with btn_ai_col:
         run_ai = st.button(
             f"🤖 {sym} AI 하락 원인 & 리스크 진단",
             key=f"ai_btn_{key_prefix}_{sym}",
@@ -1598,49 +2893,15 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
 
     if sym in st.session_state["ai_reports"]:
         rep = st.session_state["ai_reports"][sym]
-        with status_col:
-            cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
-            st.caption(f"모델: `{rep.get('model_used') or 'N/A'}` ({cache_tag})")
-        with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 보기", expanded=True):
+        cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
+        with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 ({rep.get('model_used') or 'N/A'} · {cache_tag})", expanded=True):
             st.markdown(rep["markdown"])
 
 
 # ===========================================================================
-# TAB 1: Actionable Strong Buys (🟢) & Top 5 Undervalued Watchlist (👀)
+# VIEW 1: 시그널 보드 (3-Column Bento Summary + Actionable & Watchlist Cards)
 # ===========================================================================
-with tab1:
-    if is_buy_locked:
-        st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
-    elif is_overheated:
-        st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
-    elif is_active_buy_mode:
-        st.info(
-            f"🔵 **{tactical_details.get('action_badge', '')}** — 아래 추천 및 관심 Top 5 종목 매수 시 **권장 매수 금액({scale_label})** 기준을 적용하세요."
-        )
-
-    if user_watchlist:
-        user_cards_df = scored_df[
-            scored_df["Ticker"].isin(user_watchlist_set) & scored_df["Close"].notna()
-        ].copy()
-        # Preserve the order in which the user typed tickers
-        order_map = {sym: i for i, sym in enumerate(user_watchlist)}
-        user_cards_df["_wl_order"] = user_cards_df["Ticker"].map(order_map)
-        user_cards_df = user_cards_df.sort_values("_wl_order")
-
-        st.markdown(f"### ⭐ 내 관심 티커 실시간 진단 ({len(user_cards_df)}종목)")
-        st.caption(
-            "사이드바에 직접 입력하신 관심 종목의 실시간 점수·5년 평균 대비 할인율·목표 매수가입니다. "
-            "(기본 45개 유니버스에 이미 포함된 종목도 이곳에 즉시 고정 표시됩니다.)"
-        )
-        if user_cards_df.empty:
-            st.warning("입력하신 티커의 시세 데이터를 찾을 수 없습니다. 미국 상장 티커 심볼(예: AVGO, NKE, BRK-B)을 확인해 주세요.")
-        else:
-            u_cols = st.columns(2)
-            for idx, (_, u_row) in enumerate(user_cards_df.iterrows()):
-                with u_cols[idx % 2]:
-                    _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="usr")
-        st.divider()
-
+if active_view == "시그널 보드":
     strong_buys_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["STRONG_BUY"]].copy()
     watchlist_df = (
         scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]]
@@ -1649,13 +2910,170 @@ with tab1:
     )
     warnings_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WARNING"]].copy()
 
-    st.markdown(f"### 🟢 Section A. 강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)")
-    st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 현재 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단 부근(%B ≤ 0.15) 도달")
+    # 5-stage universe distribution counts
+    b_counts = scored_df["Bento_Bucket"].value_counts().to_dict()
+    bento_specs = [
+        (
+            "STRONG_BUY",
+            "bento-green",
+            "펀더멘털 55+ · 도달",
+            "강력 분할매수",
+            "<b>강력 분할매수</b><br/>실적 하향 경고가 없고, 우량도+저평가 점수가 55/80점 이상이면서 200일선 아래 및 볼린저(40,2) 하단(%B ≤ 0.15)에 도달한 종목입니다.",
+            "left",
+        ),
+        (
+            "QUALITY_WATCH",
+            "bento-mint",
+            "우량·저평가 55+",
+            "목표가 대기",
+            "<b>목표가 대기 (우량·저평가)</b><br/>우량도+저평가 점수가 55/80점 이상이거나 관심 Top 5로 선정되었지만 아직 목표 매수가에 도달하지 않은 종목입니다.",
+            "center",
+        ),
+        (
+            "NEUTRAL_HOLD",
+            "bento-gray",
+            "적정 밸류 · 순항",
+            "중립 · 보유",
+            "<b>중립 · 보유</b><br/>실적 하향 경고나 과열·고평가 극단치 없이 적정 밸류에이션 범위에서 순항 중인 종목입니다.",
+            "center",
+        ),
+        (
+            "OVERVALUED_HOT",
+            "bento-amber",
+            "5Y 고평가 · 과열",
+            "고평가 · 과열",
+            "<b>고평가 · 과열 주의</b><br/>5년 중앙값 대비 15% 이상 할증되었거나, 200일선 +15% 이상·볼린저(40,2) %B ≥ 0.85인 단기 과열 종목입니다.",
+            "center",
+        ),
+        (
+            "EARNINGS_WARNING",
+            "bento-coral",
+            "실적·마진 약화",
+            "실적 하향",
+            "<b>실적 하향 주의</b><br/>매출 역성장, 마진 하락, 향후 EPS 추정치 하향이 동시에 발생해 밸류에이션과 무관하게 추천에서 제외된 종목입니다.",
+            "right",
+        ),
+    ]
+
+    tiles_html_list: list[str] = []
+    for b_key, b_cls, b_top, b_name, b_tip, b_align in bento_specs:
+        cnt = int(b_counts.get(b_key, 0))
+        tile_inner = (
+            f'<span class="bento-tile {b_cls}">'
+            f'<span class="bento-top">{b_top}</span>'
+            f'<span class="bento-name">{b_name}</span>'
+            f'<span class="bento-count">{cnt}<span class="bento-unit">종목</span></span>'
+            f'</span>'
+        )
+        tiles_html_list.append(_tip_html(tile_inner, b_tip, align=b_align, block=True))
+
+    b_col_left, b_col_mid, b_col_right = st.columns([2.72, 1.18, 1.18], gap="medium")
+
+    with b_col_left:
+        _render_html(
+            f"""
+            <div class="uv-card">
+                <div class="uv-card-title">
+                    <span>📊 오늘 판단 — 5단계 유니버스 분포</span>
+                    <span class="uv-card-sub uv-num">총 {len(scored_df)}종목</span>
+                </div>
+                <div class="bento-tiles">{"".join(tiles_html_list)}</div>
+            </div>
+            """
+        )
+
+    with b_col_mid:
+        if not strong_buys_df.empty:
+            prio_title = "🟢 우선 확인 — 강력 분할매수"
+            prio_df = strong_buys_df.sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False]).head(6)
+        else:
+            prio_title = "👀 우선 확인 — 저평가 우량 Top 5"
+            prio_df = watchlist_df.head(6)
+        _render_html(
+            f"""
+            <div class="uv-card" style="padding-bottom:10px; margin-bottom:6px;">
+                <div class="uv-card-title" style="margin-bottom:2px;">
+                    <span>{prio_title}</span>
+                    <span class="uv-card-sub">클릭 시 상세 이동</span>
+                </div>
+                <div class="uv-card-sub">종목 칩을 누르면 차트 3종·단기 시점·AI 분석으로 이동합니다.</div>
+            </div>
+            """
+        )
+        if prio_df.empty:
+            st.caption("현재 우선 확인 대상 종목이 없습니다.")
+        else:
+            chip_cols = st.columns(2)
+            for idx, (_, pr) in enumerate(prio_df.iterrows()):
+                p_sym = str(pr["Ticker"])
+                p_score = float(pr["Total_Score"])
+                p_sig_short = "강력" if "강력 분할매수" in str(pr["Action_Signal"]) else "대기"
+                with chip_cols[idx % 2]:
+                    st.button(
+                        f"{p_sym} {p_score:.0f}점",
+                        key=f"bento_chip_{p_sym}",
+                        on_click=_navigate_to_ticker,
+                        args=(p_sym,),
+                        help=f"{pr.get('Company', p_sym)} · {p_sig_short} · 우량 {pr['Quality_Score']:.1f} / 저평가 {pr['Valuation_Score']:.1f} / 매수가근접 {pr['Timing_Score']:.1f}",
+                        width="stretch",
+                    )
+
+    with b_col_right:
+        macro_short_kr = {"GREEN": "🟢 양호", "YELLOW": "🟡 주의 (50%)", "RED": "🔴 위험 (중단)"}.get(macro_status, "🟢 양호")
+        dd_disp = (t_cards.get("sp500_drawdown") or {}).get("display_value", "-")
+        vix_disp = (t_cards.get("vix") or {}).get("display_value", "-")
+        rsi_disp = (t_cards.get("sp500_rsi14") or {}).get("display_value", "-")
+        budget_pct_str = f"{int(round(position_scale * 100))}%"
+        _render_html(
+            f"""
+            <div class="uv-card">
+                <div class="uv-card-title">
+                    <span>🌐 시장 공통 요약</span>
+                    <span class="uv-card-sub">1·2단계 핵심</span>
+                </div>
+                <div class="m-kv-row"><span class="m-kv-label">1단계 거시 상태</span><span class="m-kv-val">{macro_short_kr}</span></div>
+                <div class="m-kv-row"><span class="m-kv-label">S&amp;P 500 52주 고점 대비</span><span class="m-kv-val">{_esc_tip(dd_disp)}</span></div>
+                <div class="m-kv-row"><span class="m-kv-label">VIX</span><span class="m-kv-val">{_esc_tip(vix_disp)}</span></div>
+                <div class="m-kv-row"><span class="m-kv-label">S&amp;P 500 RSI(14)</span><span class="m-kv-val">{_esc_tip(rsi_disp)}</span></div>
+                <div class="m-kv-row"><span class="m-kv-label">권장 매수 예산</span><span class="m-kv-val">{budget_pct_str}</span></div>
+            </div>
+            """
+        )
+
+    if is_buy_locked:
+        st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
+    elif is_overheated:
+        st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
+    elif is_active_buy_mode:
+        st.info(
+            f"🔵 **{_esc_tip(tactical_details.get('action_badge', ''))}** — 아래 추천 및 관심 Top 5 종목 매수 시 **권장 매수 금액({scale_label})** 기준을 적용하세요."
+        )
+
+    if user_watchlist:
+        user_cards_df = scored_df[
+            scored_df["Ticker"].isin(user_watchlist_set) & scored_df["Close"].notna()
+        ].copy()
+        order_map = {sym: i for i, sym in enumerate(user_watchlist)}
+        user_cards_df["_wl_order"] = user_cards_df["Ticker"].map(order_map)
+        user_cards_df = user_cards_df.sort_values("_wl_order")
+
+        _render_html(f'<div class="tier-header"><div class="tier-title">⭐ 내 관심 티커 실시간 진단 ({len(user_cards_df)}종목)</div></div>')
+        st.caption("사이드바에 직접 입력하신 관심 종목의 실시간 점수·5년 평균 대비 할인율·목표 매수가입니다.")
+        if user_cards_df.empty:
+            st.warning("입력하신 티커의 시세 데이터를 찾을 수 없습니다. 미국 상장 티커 심볼(예: AVGO, NKE, BRK-B)을 확인해 주세요.")
+        else:
+            u_cols = st.columns(2)
+            for idx, (_, u_row) in enumerate(user_cards_df.iterrows()):
+                with u_cols[idx % 2]:
+                    _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="usr")
+
+    _render_html(f'<div class="tier-header"><div class="tier-title">🟢 강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)</div></div>')
+    st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 200일선 아래이면서 볼린저밴드(40,2) 하단(%B ≤ 0.15) 도달")
 
     if strong_buys_df.empty:
         st.info(
             "현재 목표 매수가(200일선 아래 & 볼린저밴드 하단 부근)까지 충분히 조정받은 종목이 없습니다. "
-            "아래 **Section B (상시 저평가 우량주 Top 5)**의 목표 매수가에 가격 알림을 설정해 두세요."
+            "아래 **상시 저평가 우량주 Top 5**의 목표 매수가에 가격 알림을 설정해 두세요."
         )
     else:
         sb_cols = st.columns(2)
@@ -1663,8 +3081,7 @@ with tab1:
             with sb_cols[idx % 2]:
                 _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="sb")
 
-    st.divider()
-    st.markdown("### 👀 Section B. 상시 저평가 우량주 Top 5 — 목표 매수가 대기")
+    _render_html('<div class="tier-header" style="margin-top:20px;"><div class="tier-title">👀 상시 저평가 우량주 Top 5 — 목표 매수가 대기</div></div>')
     st.caption("선정 기준: 아직 목표 매수가에 도달하지 않은 우량 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목과 목표 매수가입니다.")
 
     if watchlist_df.empty:
@@ -1676,29 +3093,49 @@ with tab1:
                 _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="wl")
 
     if not warnings_df.empty:
-        st.divider()
         with st.expander(f"⚠️ 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
             st.dataframe(
                 warnings_df[
                     ["Ticker", "Company", "Sector", "Total_Score", "Rev_YoY_Pct", "OM_YoY_Diff_Pct", "EPS_Next_Y_Pct", "Warning_Reason"]
                 ],
+                column_config={
+                    "Ticker": st.column_config.TextColumn("티커", help="미국 증시 종목 코드"),
+                    "Company": st.column_config.TextColumn("기업명", help="종목 회사명"),
+                    "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
+                    "Total_Score": st.column_config.NumberColumn("종합 점수", format="%.1f", help="100점 만점 종합 점수"),
+                    "Rev_YoY_Pct": st.column_config.NumberColumn("매출 YoY(%)", format="%+.1f%%", help="최근 12개월 매출액 전년 동기 대비 증감률"),
+                    "OM_YoY_Diff_Pct": st.column_config.NumberColumn("영업이익률 변화(%p)", format="%+.1f%%p", help="전년 동기 대비 영업이익률 변화폭"),
+                    "EPS_Next_Y_Pct": st.column_config.NumberColumn("내년 EPS 성장(%)", format="%+.1f%%", help="컨센서스 내년 주당순이익 성장률"),
+                    "Warning_Reason": st.column_config.TextColumn("경고 사유", help="실적 하향 주의 분류 근거"),
+                },
                 width="stretch",
                 hide_index=True,
             )
 
 
 # ===========================================================================
-# TAB 2: Full ~45-Stock Universe Scoreboard
+# VIEW 3: 밸류·마진 비교 (종합 점수 보드 | 섹터별 밸류·마진 비교 전환)
 # ===========================================================================
-with tab2:
+elif active_view == "밸류·마진 비교":
     if is_overheated:
         st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
     elif is_buy_locked:
         st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
 
-    st.markdown("### 📋 전체 유니버스 멀티팩터 스코어보드")
+    top_ctrl1, top_ctrl2 = st.columns([2.2, 1.0], vertical_alignment="center")
+    with top_ctrl1:
+        board_mode = st.segmented_control(
+            "보기 모드",
+            options=["종합 점수 보드", "섹터별 밸류·마진 비교"],
+            default="섹터별 밸류·마진 비교",
+            key="board_mode_switch",
+            required=True,
+            label_visibility="collapsed",
+        )
+    if not board_mode:
+        board_mode = "섹터별 밸류·마진 비교"
 
-    f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.4, 2.2, 1.2])
+    f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.3, 2.1, 1.2])
     all_sectors = sorted(scored_df["Sector"].dropna().unique().tolist())
     all_signals = [
         ACTION_SIGNAL_LABELS["STRONG_BUY"],
@@ -1734,134 +3171,272 @@ with tab2:
     if sel_track != "전체":
         filtered_df = filtered_df[filtered_df["Track"] == sel_track]
 
-    board_cols = [
-        "Rank",
-        "Ticker",
-        "Company",
-        "Index_Tag",
-        "Sector",
-        "Track",
-        "Action_Signal",
-        "Total_Score",
-        "Quality_Score",
-        "Valuation_Score",
-        "Timing_Score",
-        "Close",
-        "Target_SMA200",
-        "Target_BB40_Lower",
-        "SMA_200_diff_pct",
-        "BB40_pct_b",
-        "Current_PER",
-        "PER_5Y_Median",
-        "PER_5Y_Discount_Pct",
-        "Current_EV_EBITDA",
-        "EV_EBITDA_5Y_Median",
-        "EV_EBITDA_5Y_Discount_Pct",
-        "Current_PBR",
-        "PBR_5Y_Median",
-        "Fwd_PER",
-        "Fwd_PEG",
-        "ROE_Pct",
-        "ROIC_Pct",
-        "Oper_Margin_Pct",
-        "Rev_YoY_Pct",
-    ]
-    view_df = filtered_df[[c for c in board_cols if c in filtered_df.columns]].copy()
-    if "Action_Signal" in view_df.columns:
-        view_df["Action_Signal"] = view_df["Action_Signal"].map(_display_signal)
-
-    def _style_signal(val: Any) -> str:
-        s = str(val)
-        if "강력 분할매수" in s:
-            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
-        if "Top 5" in s:
-            return "background-color: #dbeafe; color: #1e3a8a; font-weight: 700;"
-        if "주의" in s:
-            return "background-color: #fee2e2; color: #7f1d1d; font-weight: 700;"
-        return ""
-
-    def _style_total_score(val: Any) -> str:
-        if pd.isna(val):
-            return ""
-        v = float(val)
-        if v >= 80:
-            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
-        if v >= 65:
-            return "background-color: #f0fdf4; color: #166534; font-weight: 600;"
-        if v < 45:
-            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
-        return ""
-
-    def _style_discount(val: Any) -> str:
-        if pd.isna(val):
-            return ""
-        v = float(val)
-        if v >= 15:
-            return "background-color: #dcfce7; color: #14532d; font-weight: 700;"
-        if v <= -15:
-            return "background-color: #fee2e2; color: #991b1b; font-weight: 600;"
-        return ""
-
-    def _style_sma_diff(val: Any) -> str:
-        if pd.isna(val):
-            return ""
-        v = float(val)
-        if v < 0:
-            return "background-color: #eff6ff; color: #1d4ed8; font-weight: 600;"
-        return ""
-
-    styled_board = (
-        view_df.style.map(_style_signal, subset=["Action_Signal"])
-        .map(_style_total_score, subset=["Total_Score"])
-        .map(
-            _style_discount,
-            subset=[c for c in ["PER_5Y_Discount_Pct", "EV_EBITDA_5Y_Discount_Pct"] if c in view_df.columns],
-        )
-        .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
-        .format(
-            {
-                "Total_Score": "{:.1f}",
-                "Quality_Score": "{:.1f}",
-                "Valuation_Score": "{:.1f}",
-                "Timing_Score": "{:.1f}",
-                "Close": "${:,.2f}",
-                "Target_SMA200": "${:,.2f}",
-                "Target_BB40_Lower": "${:,.2f}",
-                "SMA_200_diff_pct": "{:+.1f}%",
-                "BB40_pct_b": "{:.2f}",
-                "Current_PER": "{:.1f}x",
-                "PER_5Y_Median": "{:.1f}x",
-                "PER_5Y_Discount_Pct": "{:+.1f}%",
-                "Current_EV_EBITDA": "{:.1f}x",
-                "EV_EBITDA_5Y_Median": "{:.1f}x",
-                "EV_EBITDA_5Y_Discount_Pct": "{:+.1f}%",
-                "Current_PBR": "{:.2f}x",
-                "PBR_5Y_Median": "{:.2f}x",
-                "Fwd_PER": "{:.1f}x",
-                "Fwd_PEG": "{:.2f}",
-                "ROE_Pct": "{:.1f}%",
-                "ROIC_Pct": "{:.1f}%",
-                "Oper_Margin_Pct": "{:.1f}%",
-                "Rev_YoY_Pct": "{:+.1f}%",
-            },
-            na_rep="-",
-        )
-    )
-
-    st.dataframe(styled_board, width="stretch", height=560, hide_index=True)
-
-    csv_bytes = filtered_df.drop(columns=["Score_Details"], errors="ignore").to_csv(index=False).encode("utf-8-sig")
-    dl_col, info_col = st.columns([1, 3])
-    with dl_col:
+    csv_bytes = filtered_df.drop(columns=["Score_Details", "Score_Breakdown"], errors="ignore").to_csv(index=False).encode("utf-8-sig")
+    with top_ctrl2:
         st.download_button(
-            label=f"📥 필터 결과 CSV 다운로드 ({len(filtered_df)}종목)",
+            label=f"📥 CSV 다운로드 ({len(filtered_df)}종목)",
             data=csv_bytes,
             file_name="us_value_screener_scoreboard.csv",
             mime="text/csv",
             width="stretch",
         )
-    with info_col:
-        st.caption("💡 5Y PER 할인율 양수(+)는 5년 역사적 중앙값 대비 저평가 할인율을, 음수(-)는 고평가 프리미엄을 의미합니다.")
+
+    def _handle_board_row_selection(ev: Any, source_df: pd.DataFrame, mode_tag: str) -> None:
+        sel_rows = []
+        try:
+            sel_rows = list(ev.selection.rows or [])
+        except Exception:
+            sel_rows = []
+        if sel_rows:
+            r_idx = sel_rows[0]
+            if 0 <= r_idx < len(source_df):
+                picked_sym = str(source_df.iloc[r_idx]["Ticker"])
+                sel_token = (mode_tag, picked_sym)
+                if st.session_state.get("_last_board_sel") != sel_token:
+                    st.session_state["_last_board_sel"] = sel_token
+                    st.session_state["_pending_nav_ticker"] = picked_sym
+                    st.session_state["_pending_nav_view"] = "종목 상세"
+                    st.rerun()
+                else:
+                    st.button(
+                        f"📈 {picked_sym} 종목 상세 열기 →",
+                        key=f"shortcut_open_{mode_tag}_{picked_sym}",
+                        type="primary",
+                        on_click=_navigate_to_ticker,
+                        args=(picked_sym,),
+                    )
+        else:
+            last_tok = st.session_state.get("_last_board_sel")
+            if isinstance(last_tok, tuple) and last_tok[0] == mode_tag:
+                st.session_state.pop("_last_board_sel", None)
+
+    if board_mode == "섹터별 밸류·마진 비교":
+        st.caption(
+            "마진·할인율 셀 건전성 색상 (Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 할인율 음수 = 역사적 저평가, 순수 금융주는 ROE·Profit 기준 적용)"
+        )
+        vm_df = filtered_df.copy().reset_index(drop=True)
+        vm_display = pd.DataFrame(
+            {
+                "종목": vm_df["Ticker"].astype(str),
+                "섹터/트랙": vm_df.apply(
+                    lambda r: f"{r['Sector']} ({'금융' if r['Track'] == 'Financial' else '일반'})",
+                    axis=1,
+                ),
+                "현재가": vm_df["Close"],
+                "시가총액": vm_df["Market_Cap_B"],
+                "52주 고점 대비(%)": vm_df["High_52W_DD_Pct"],
+                "YTD(%)": vm_df["Display_YTD_Pct"],
+                "PER": vm_df["Current_PER"],
+                "Forward PER": vm_df["Fwd_PER"],
+                "5Y PER 할인율(%)": vm_df["PER_5Y_Gap_Pct"],
+                "EV/EBITDA": vm_df["Current_EV_EBITDA"],
+                "P/FCF": vm_df["Current_PFCF"],
+                "Gross Margin(%)": vm_df["Gross_Margin_Pct"],
+                "Operating Margin(%)": vm_df["Oper_Margin_Pct"],
+                "Profit Margin(%)": vm_df["Profit_Margin_Pct"],
+            }
+        )
+        meta_tracks = vm_df["Track"].tolist()
+        meta_roes = pd.to_numeric(vm_df["ROE_Pct"], errors="coerce").tolist()
+
+        def _style_vm_row(row_vals: pd.Series) -> list[str]:
+            styles = [""] * len(row_vals)
+            cols = list(row_vals.index)
+            pos = row_vals.name
+            is_fin = (meta_tracks[pos] == "Financial") if isinstance(pos, int) and 0 <= pos < len(meta_tracks) else False
+            roe_v = meta_roes[pos] if isinstance(pos, int) and 0 <= pos < len(meta_roes) else np.nan
+
+            emerald = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
+            coral = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+
+            # 5Y PER 할인율(%): negative = cheaper than 5Y median (emerald), >= +15% premium (coral)
+            if "5Y PER 할인율(%)" in cols:
+                v = pd.to_numeric(row_vals["5Y PER 할인율(%)"], errors="coerce")
+                i = cols.index("5Y PER 할인율(%)")
+                if pd.notna(v):
+                    if float(v) < 0.0:
+                        styles[i] = emerald
+                    elif float(v) >= 15.0:
+                        styles[i] = coral
+
+            if not is_fin:
+                for col_nm, good_thr, bad_thr in (
+                    ("Gross Margin(%)", 40.0, 20.0),
+                    ("Operating Margin(%)", 20.0, 10.0),
+                    ("Profit Margin(%)", 10.0, 5.0),
+                ):
+                    if col_nm in cols:
+                        v = pd.to_numeric(row_vals[col_nm], errors="coerce")
+                        i = cols.index(col_nm)
+                        if pd.notna(v):
+                            if float(v) >= good_thr:
+                                styles[i] = emerald
+                            elif float(v) < bad_thr:
+                                styles[i] = coral
+            else:
+                if "Profit Margin(%)" in cols:
+                    v = pd.to_numeric(row_vals["Profit Margin(%)"], errors="coerce")
+                    i = cols.index("Profit Margin(%)")
+                    if pd.notna(v):
+                        if float(v) >= 15.0 or (float(v) >= 10.0 and pd.notna(roe_v) and float(roe_v) >= 12.0):
+                            styles[i] = emerald
+                        elif float(v) < 10.0 or (pd.notna(roe_v) and float(roe_v) < 8.0):
+                            styles[i] = coral
+            return styles
+
+        vm_styled = vm_display.style.apply(_style_vm_row, axis=1)
+        vm_col_cfg = {
+            "종목": st.column_config.TextColumn("종목", help="미국 증시 티커 심볼 (행 클릭 시 종목 상세 이동)"),
+            "섹터/트랙": st.column_config.TextColumn("섹터/트랙", help="산업 섹터 및 평가 트랙(일반기업 / 순수 금융주)"),
+            "현재가": st.column_config.NumberColumn("현재가", format="$%.2f", help="최근 일봉 종가 (USD)"),
+            "시가총액": st.column_config.NumberColumn("시가총액", format="$%.1fB", help="시가총액 (십억 달러, B 단위)"),
+            "52주 고점 대비(%)": st.column_config.NumberColumn("52주 고점 대비(%)", format="%+.1f%%", help="최근 252거래일 최고가 대비 현재 주가 등락률"),
+            "YTD(%)": st.column_config.NumberColumn("YTD(%)", format="%+.1f%%", help="올해 연초 대비 수익률"),
+            "PER": st.column_config.NumberColumn("PER", format="%.1fx", help="최근 12개월(TTM) 실적 기준 주가수익비율"),
+            "Forward PER": st.column_config.NumberColumn("Forward PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 주가수익비율"),
+            "5Y PER 할인율(%)": st.column_config.NumberColumn("5Y PER 할인율(%)", format="%+.1f%%", help="5년 중앙값 대비 PER 괴리율 — 음수(-)는 역사적 저평가, 양수(+)는 할증 프리미엄"),
+            "EV/EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
+            "P/FCF": st.column_config.NumberColumn("P/FCF", format="%.1fx", help="시가총액 대비 잉여현금흐름(FCF) 배수"),
+            "Gross Margin(%)": st.column_config.NumberColumn("Gross Margin(%)", format="%.1f%%", help="매출총이익률 (일반기업 건전성 기준 ≥ 40%)"),
+            "Operating Margin(%)": st.column_config.NumberColumn("Operating Margin(%)", format="%.1f%%", help="영업이익률 (일반기업 건전성 기준 ≥ 20%)"),
+            "Profit Margin(%)": st.column_config.NumberColumn("Profit Margin(%)", format="%.1f%%", help="순이익률 (일반기업 기준 ≥ 10%, 금융주는 ROE·Profit 기준 적용)"),
+        }
+        vm_ev = st.dataframe(
+            vm_styled,
+            column_config=vm_col_cfg,
+            width="stretch",
+            height=560,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="vm_heatmap_df",
+        )
+        _handle_board_row_selection(vm_ev, vm_df, "vm")
+    else:
+        st.caption("행을 클릭하면 해당 종목의 `종목 상세` 화면으로 이동합니다. 열 제목에 마우스를 올리면 상세 설명이 표시됩니다.")
+        sb_src_df = filtered_df.copy().reset_index(drop=True)
+        board_cols = [
+            "Rank",
+            "Ticker",
+            "Company",
+            "Index_Tag",
+            "Sector",
+            "Track",
+            "Action_Signal",
+            "Total_Score",
+            "Quality_Score",
+            "Valuation_Score",
+            "Timing_Score",
+            "Close",
+            "Target_SMA200",
+            "Target_BB40_Lower",
+            "SMA_200_diff_pct",
+            "BB40_pct_b",
+            "Current_PER",
+            "PER_5Y_Median",
+            "PER_5Y_Discount_Pct",
+            "Current_EV_EBITDA",
+            "EV_EBITDA_5Y_Median",
+            "EV_EBITDA_5Y_Discount_Pct",
+            "Current_PBR",
+            "PBR_5Y_Median",
+            "Fwd_PER",
+            "Fwd_PEG",
+            "ROE_Pct",
+            "ROIC_Pct",
+            "Oper_Margin_Pct",
+            "Rev_YoY_Pct",
+        ]
+        view_df = sb_src_df[[c for c in board_cols if c in sb_src_df.columns]].copy()
+        if "Action_Signal" in view_df.columns:
+            view_df["Action_Signal"] = view_df["Action_Signal"].map(_display_signal)
+
+        def _style_signal(val: Any) -> str:
+            s = str(val)
+            if "강력 분할매수" in s:
+                return "background-color: rgba(16, 185, 129, 0.22); font-weight: 700;"
+            if "Top 5" in s:
+                return "background-color: rgba(59, 130, 246, 0.20); font-weight: 700;"
+            if "주의" in s:
+                return "background-color: rgba(244, 63, 94, 0.20); font-weight: 700;"
+            return ""
+
+        def _style_total_score(val: Any) -> str:
+            if pd.isna(val):
+                return ""
+            v = float(val)
+            if v >= 80:
+                return "background-color: rgba(16, 185, 129, 0.24); font-weight: 700;"
+            if v >= 65:
+                return "background-color: rgba(16, 185, 129, 0.12); font-weight: 600;"
+            if v < 45:
+                return "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+            return ""
+
+        def _style_discount(val: Any) -> str:
+            if pd.isna(val):
+                return ""
+            v = float(val)
+            if v >= 15:
+                return "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
+            if v <= -15:
+                return "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+            return ""
+
+        def _style_sma_diff(val: Any) -> str:
+            if pd.isna(val):
+                return ""
+            return "background-color: rgba(59, 130, 246, 0.16); font-weight: 600;" if float(val) < 0 else ""
+
+        styled_board = (
+            view_df.style.map(_style_signal, subset=["Action_Signal"])
+            .map(_style_total_score, subset=["Total_Score"])
+            .map(_style_discount, subset=[c for c in ["PER_5Y_Discount_Pct", "EV_EBITDA_5Y_Discount_Pct"] if c in view_df.columns])
+            .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
+        )
+        sb_col_cfg = {
+            "Rank": st.column_config.NumberColumn("순위", format="%d", help="전체 유니버스 내 종합 점수 순위"),
+            "Ticker": st.column_config.TextColumn("티커", help="미국 증시 종목 코드 (행 클릭 시 상세 이동)"),
+            "Company": st.column_config.TextColumn("기업명", help="회사명"),
+            "Index_Tag": st.column_config.TextColumn("지수", help="소속 지수 (BOTH/SP500/NDX100/CUSTOM)"),
+            "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
+            "Track": st.column_config.TextColumn("트랙", help="평가 방식 (Standard 일반기업 / Financial 금융주)"),
+            "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널"),
+            "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수"),
+            "Quality_Score": st.column_config.NumberColumn("우량(40)", format="%.1f", help="우량도 및 실적 추세 점수 (40점 만점)"),
+            "Valuation_Score": st.column_config.NumberColumn("저평가(40)", format="%.1f", help="역사적 밸류에이션 할인 점수 (40점 만점)"),
+            "Timing_Score": st.column_config.NumberColumn("매수가근접(20)", format="%.1f", help="목표 매수가(200일선·볼린저 하단) 근접도 점수 (20점 만점)"),
+            "Close": st.column_config.NumberColumn("현재가", format="$%.2f", help="최근 종가 (USD)"),
+            "Target_SMA200": st.column_config.NumberColumn("200일선", format="$%.2f", help="200일 이동평균선 목표 매수가"),
+            "Target_BB40_Lower": st.column_config.NumberColumn("BB(40,2)하단", format="$%.2f", help="볼린저밴드(40,2) 하단 목표 매수가"),
+            "SMA_200_diff_pct": st.column_config.NumberColumn("200일선 이격", format="%+.1f%%", help="200일선 대비 현재가 이격률 (음수 = 200일선 하회)"),
+            "BB40_pct_b": st.column_config.NumberColumn("%B(40,2)", format="%.2f", help="볼린저밴드(40,2) 내 주가 위치 (0 이하 하단 이탈)"),
+            "Current_PER": st.column_config.NumberColumn("PER", format="%.1fx", help="현재 TTM 주가수익비율"),
+            "PER_5Y_Median": st.column_config.NumberColumn("5Y PER 중앙", format="%.1fx", help="최근 5년 PER 중앙값"),
+            "PER_5Y_Discount_Pct": st.column_config.NumberColumn("5Y PER 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 할인율 (양수 + = 저평가, 음수 - = 할증)"),
+            "Current_EV_EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="현재 기업가치 대비 EBITDA 배수"),
+            "EV_EBITDA_5Y_Median": st.column_config.NumberColumn("5Y EV/EBITDA", format="%.1fx", help="최근 5년 EV/EBITDA 중앙값"),
+            "EV_EBITDA_5Y_Discount_Pct": st.column_config.NumberColumn("5Y EV 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 EV/EBITDA 할인율 (양수 + = 저평가)"),
+            "Current_PBR": st.column_config.NumberColumn("PBR", format="%.2fx", help="현재 주가순자산비율 (금융주 핵심 지표)"),
+            "PBR_5Y_Median": st.column_config.NumberColumn("5Y PBR 중앙", format="%.2fx", help="최근 5년 PBR 중앙값"),
+            "Fwd_PER": st.column_config.NumberColumn("Fwd PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 PER"),
+            "Fwd_PEG": st.column_config.NumberColumn("Fwd PEG", format="%.2f", help="선행 PER / 예상 이익성장률 (1.5 이하 저평가)"),
+            "ROE_Pct": st.column_config.NumberColumn("ROE(%)", format="%.1f%%", help="자기자본이익률"),
+            "ROIC_Pct": st.column_config.NumberColumn("ROIC(%)", format="%.1f%%", help="투하자본이익률"),
+            "Oper_Margin_Pct": st.column_config.NumberColumn("영업이익률(%)", format="%.1f%%", help="매출 대비 영업이익 비율"),
+            "Rev_YoY_Pct": st.column_config.NumberColumn("매출 YoY(%)", format="%+.1f%%", help="TTM 매출액 전년 동기 대비 성장률"),
+        }
+        sb_ev = st.dataframe(
+            styled_board,
+            column_config=sb_col_cfg,
+            width="stretch",
+            height=560,
+            hide_index=True,
+            on_select="rerun",
+            selection_mode="single-row",
+            key="score_board_df",
+        )
+        _handle_board_row_selection(sb_ev, sb_src_df, "sb")
 
     SCOREBOARD_COLUMN_GUIDE: list[tuple[str, list[tuple[str, str]]]] = [
         (
@@ -1874,7 +3449,7 @@ with tab2:
                 ("Sector", "산업 섹터 (IT, 금융, 헬스케어 등)"),
                 ("Track", "평가 방식 (Standard: 일반기업, Financial: 은행·보험·자산운용 금융주)"),
                 ("Action_Signal", "현재 투자 판단 신호 (강력 분할매수 / 저평가 우량 Top 5 / 보유·관망 / 실적 하향 주의)"),
-                ("Total_Score", "종합 점수 (100점 만점 = 우량도 + 저평가 + 매수가 근접도)"),
+                ("Total_Score", "종합 점수 (100점 만점 = 우량도 + 저평가 + 목표 매수가 근접도)"),
                 ("Quality_Score", "기업 우량도 및 실적 추세 점수 (기본 40점 만점)"),
                 ("Valuation_Score", "과거 5년·1년 평균 대비 역사적 저평가 점수 (기본 40점 만점)"),
                 ("Timing_Score", "목표 매수가(200일선·볼린저 하단) 근접도 점수 (기본 20점 만점)"),
@@ -1895,7 +3470,7 @@ with tab2:
             [
                 ("Current_PER", "현재 주가수익비율 (최근 12개월 순이익 대비 주가 배수)"),
                 ("PER_5Y_Median", "최근 5년간 PER 중앙값 (해당 기업의 평소 적정 PER 기준선)"),
-                ("PER_5Y_Discount_Pct", "5년 중앙값 대비 PER 할인율 (양수 +는 평소보다 저렴, 음수 -는 고평가)"),
+                ("PER_5Y_Discount_Pct", "종합 점수 보드의 할인율 (양수 +는 평소보다 저렴, 밸류·마진 비교 표에서는 음수 -가 저평가)"),
                 ("Current_EV_EBITDA", "현재 기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
                 ("EV_EBITDA_5Y_Median", "최근 5년간 EV/EBITDA 중앙값"),
                 ("EV_EBITDA_5Y_Discount_Pct", "5년 중앙값 대비 EV/EBITDA 할인율 (양수 +일수록 저평가)"),
@@ -1916,49 +3491,31 @@ with tab2:
         ),
     ]
 
-    with st.expander("📖 스코어보드 전체 칼럼 설명 (초보자 가이드)", expanded=True):
-        present_cols = list(view_df.columns)
-        documented_cols: set[str] = set()
-        cards_to_render: list[tuple[str, list[tuple[str, str]]]] = []
-
-        for cat_title, col_items in SCOREBOARD_COLUMN_GUIDE:
-            active_items = [(col, desc) for col, desc in col_items if col in present_cols]
-            if active_items:
-                cards_to_render.append((cat_title, active_items))
-                documented_cols.update(col for col, _ in active_items)
-
-        extra_cols = [c for c in present_cols if c not in documented_cols]
-        if extra_cols:
-            cards_to_render.append(("⑤ 기타 지표", [(c, f"{c} 지표") for c in extra_cols]))
-
+    with st.expander("ℹ️ 칼럼 및 지표 해석 가이드", expanded=False):
         leg_cols = st.columns(2)
-        for idx, (cat_title, col_items) in enumerate(cards_to_render):
+        for idx, (cat_title, col_items) in enumerate(SCOREBOARD_COLUMN_GUIDE):
             items_html = "".join(
                 f'<div class="legend-item"><span class="legend-col">{col}</span>{desc}</div>'
                 for col, desc in col_items
             )
             with leg_cols[idx % 2]:
                 _render_html(
-                    f"""
-                    <div class="legend-card">
-                        <div class="legend-cat">{cat_title} ({len(col_items)}개)</div>
-                        {items_html}
-                    </div>
-                    """
+                    f'<div class="legend-card"><div class="legend-cat">{cat_title} ({len(col_items)}개)</div>{items_html}</div>'
                 )
 
 
 # ===========================================================================
-# TAB 3: Stock Deep-Dive 3 Institutional Charts & Gemini AI Analysis
+# VIEW 2: 종목 상세 (01 판단 -> 02 가치·퀄리티 -> 03 차트·단기시점 -> 05 전망·AI진단)
 # ===========================================================================
-with tab3:
+else:
     base_ticker_options = scored_df["Ticker"].tolist()
     pinned_first = [t for t in user_watchlist if t in set(base_ticker_options)]
     remaining_opts = [t for t in base_ticker_options if t not in set(pinned_first)]
     ticker_options = pinned_first + remaining_opts
 
     if st.session_state.get("deep_dive_ticker_select") not in set(ticker_options):
-        st.session_state["deep_dive_ticker_select"] = ticker_options[0]
+        fallback_t = st.session_state.get("selected_ticker")
+        st.session_state["deep_dive_ticker_select"] = fallback_t if fallback_t in set(ticker_options) else ticker_options[0]
 
     option_labels = {
         r["Ticker"]: (
@@ -1968,57 +3525,376 @@ with tab3:
         for _, r in scored_df.iterrows()
     }
 
-    sel_col1, sel_col2 = st.columns([3, 1])
+    back_col, sel_col1 = st.columns([0.85, 3.70], vertical_alignment="bottom")
+    with back_col:
+        st.button("← 시그널 보드", on_click=_navigate_to_view, args=("시그널 보드",), width="stretch")
     with sel_col1:
         selected_ticker = st.selectbox(
-            "딥다이브 분석 종목 선택",
+            "종목 상세 분석 대상 선택",
             options=ticker_options,
             key="deep_dive_ticker_select",
+            on_change=_on_detail_ticker_change,
             format_func=lambda t: option_labels.get(t, t),
         )
-    with sel_col2:
-        candle_years = st.selectbox("목표 매수가 차트 기간", options=[2, 3, 5, 1], index=1, format_func=lambda y: f"최근 {y}년 일봉")
+        st.session_state["selected_ticker"] = selected_ticker
+
+    # Section jump anchor pills
+    _render_html(
+        """
+        <div class="sec-jump-bar">
+            <a class="sec-jump-pill" href="#sec-01"><span class="sec-jump-num">01</span>종합 판단</a>
+            <a class="sec-jump-pill" href="#sec-02"><span class="sec-jump-num">02</span>가치·퀄리티</a>
+            <a class="sec-jump-pill" href="#sec-03"><span class="sec-jump-num">03</span>차트·단기시점</a>
+            <a class="sec-jump-pill" href="#sec-04"><span class="sec-jump-num">04</span>재무제표</a>
+            <a class="sec-jump-pill" href="#sec-05"><span class="sec-jump-num">05</span>전망·AI진단</a>
+        </div>
+        """
+    )
 
     sel_row = scored_df[scored_df["Ticker"] == selected_ticker].iloc[0]
     sel_dict = sel_row.to_dict()
     sel_hist = histories_map.get(selected_ticker, {})
     sel_track = str(sel_row["Track"])
+    is_fin_sel = sel_track == "Financial"
+    track_kr = "순수 금융 트랙" if is_fin_sel else "일반 기업 트랙"
+    active_bucket = str(sel_row.get("Bento_Bucket") or classify_bento_bucket(sel_row))
 
-    # Summary KPI strip
-    m1, m2, m3, m4, m5, m6 = st.columns(6)
-    m1.metric("현재 주가", _fmt_num(sel_row.get("Close"), prefix="$"), f"YTD {_fmt_signed_pct(sel_row.get('Perf_YTD_Pct'))}")
-    m2.metric(
-        "종합 점수",
-        f"{sel_row['Total_Score']:.1f} / 100",
-        f"Q {sel_row['Quality_Score']:.0f} · V {sel_row['Valuation_Score']:.0f} · T {sel_row['Timing_Score']:.0f}",
+    # -----------------------------------------------------------------------
+    # [01 종합 판단] — Left: Signal & 5-Stage Gauge | Right: Score Breakdown
+    # -----------------------------------------------------------------------
+    _render_html(
+        '<div id="sec-01" class="sec-anchor"></div>'
+        '<div class="step-sec-head">'
+        '<div class="step-sec-title"><span class="step-num-badge">01</span>종합 판단</div>'
+        '<span class="uv-card-sub">현재 위치·5단계 시그널 게이지 · 0초 자동 요약 · 100점 점수 기여도 분해</span>'
+        '</div>'
     )
-    m3.metric(
-        "현재 PER (5Y 중앙)",
-        f"{_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} ({_fmt_num(sel_row.get('PER_5Y_Median'), suffix='x', decimals=1)})",
-        f"할인율 {_fmt_signed_pct(sel_row.get('PER_5Y_Discount_Pct'))}",
-    )
-    if sel_track == "Financial":
-        m4.metric(
-            "현재 PBR (5Y 중앙)",
-            f"{_fmt_num(sel_row.get('Current_PBR'), suffix='x')} ({_fmt_num(sel_row.get('PBR_5Y_Median'), suffix='x')})",
-            f"할인율 {_fmt_signed_pct(sel_row.get('PBR_5Y_Discount_Pct'))}",
+
+    j_left, j_right = st.columns([1.15, 1.0], gap="medium")
+
+    with j_left:
+        ytd_v = sel_row.get("YTD_Return_Pct")
+        if pd.isna(ytd_v):
+            ytd_v = sel_row.get("Display_YTD_Pct")
+        dd_52w = sel_row.get("High_52W_Drawdown_Pct")
+        if pd.isna(dd_52w):
+            dd_52w = sel_row.get("High_52W_DD_Pct")
+        high_52w = sel_row.get("High_52W")
+        vs_sp = sel_row.get("VS_SP500_1Y_Pct")
+        ret_1y = sel_row.get("Return_1Y_Pct")
+        sp_1y = sel_row.get("SP500_Return_1Y_Pct")
+
+        ytd_cls = "txt-pos" if (pd.notna(ytd_v) and float(ytd_v) >= 0) else ("txt-neg" if pd.notna(ytd_v) else "")
+        dd_cls = "txt-neg" if (pd.notna(dd_52w) and float(dd_52w) <= -10.0) else ("txt-pos" if (pd.notna(dd_52w) and float(dd_52w) >= -3.0) else "")
+        vs_cls = "txt-pos" if (pd.notna(vs_sp) and float(vs_sp) >= 0) else ("txt-neg" if pd.notna(vs_sp) else "")
+
+        tile_price = _tip_html(
+            f'<span class="snap-tile"><span class="snap-lbl">현재가 (YTD)</span>'
+            f'<span class="snap-val uv-num">{_fmt_num(sel_row.get("Close"), prefix="$")}</span>'
+            f'<span class="snap-sub uv-num {ytd_cls}">YTD {_fmt_signed_pct(ytd_v)}</span></span>',
+            "최근 일봉 종가와 연초 대비 수익률(YTD)입니다.",
+            align="left",
+            block=True,
         )
-    else:
-        m4.metric(
-            "EV/EBITDA (5Y 중앙)",
-            f"{_fmt_num(sel_row.get('Current_EV_EBITDA'), suffix='x', decimals=1)} ({_fmt_num(sel_row.get('EV_EBITDA_5Y_Median'), suffix='x', decimals=1)})",
-            f"할인율 {_fmt_signed_pct(sel_row.get('EV_EBITDA_5Y_Discount_Pct'))}",
+        tile_mcap = _tip_html(
+            f'<span class="snap-tile"><span class="snap-lbl">시가총액</span>'
+            f'<span class="snap-val uv-num">{_fmt_mcap_smart(sel_row.get("Market_Cap_B"))}</span>'
+            f'<span class="snap-sub">{_esc_tip(sel_row.get("Index_Tag", "-"))} · #{int(sel_row["Rank"])}위</span></span>',
+            "현재 시가총액과 소속 지수(S&amp;P 500/Nasdaq-100) 및 스크리너 내 종합 순위입니다.",
+            align="center",
+            block=True,
         )
-    m5.metric(
-        "200일선 목표 매수가",
-        _fmt_num(sel_row.get("Target_SMA200"), prefix="$"),
-        f"현재가 대비 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))}",
+        tile_52w = _tip_html(
+            f'<span class="snap-tile"><span class="snap-lbl">52주 고점</span>'
+            f'<span class="snap-val uv-num">{_fmt_num(high_52w, prefix="$")}</span>'
+            f'<span class="snap-sub uv-num {dd_cls}">고점 대비 {_fmt_signed_pct(dd_52w)}</span></span>',
+            "최근 252거래일 최고가 대비 현재 주가의 낙폭(%)입니다.",
+            align="center",
+            block=True,
+        )
+        vs_sub_txt = f"종목 {_fmt_signed_pct(ret_1y)} vs 시장 {_fmt_signed_pct(sp_1y)}" if pd.notna(vs_sp) else "데이터 집계 중"
+        tile_vs = _tip_html(
+            f'<span class="snap-tile"><span class="snap-lbl">VS S&amp;P 500 (1Y)</span>'
+            f'<span class="snap-val uv-num {vs_cls}">{_fmt_num_signed(vs_sp, suffix="%p")}</span>'
+            f'<span class="snap-sub uv-num">{_esc_tip(vs_sub_txt)}</span></span>',
+            "최근 1년 종목 수익률에서 S&amp;P 500 수익률을 뺀 상대 초과수익률(%p)입니다.",
+            align="right",
+            block=True,
+        )
+
+        gauge_defs = [
+            ("EARNINGS_WARNING", "실적하향주의", "pg-seg-red", "매출 역성장·마진 하락·선행 EPS 하향이 동반된 추천 제외 구간", "left"),
+            ("OVERVALUED_HOT", "고평가·과열", "pg-seg-orange", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간", "center"),
+            ("NEUTRAL_HOLD", "중립·보유", "pg-seg-gray", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간", "center"),
+            ("QUALITY_WATCH", "목표가 대기", "pg-seg-blue", "펀더멘털 55/80점 이상 우수·저평가이나 목표 매수가 미도달 구간", "center"),
+            ("STRONG_BUY", "강력 분할매수", "pg-seg-green", "펀더멘털 55/80점 이상 &amp; 200일선 하회 &amp; BB(40,2) %B ≤ 0.15 도달", "right"),
+        ]
+        gauge_segs_html = ""
+        for g_key, g_lbl, g_cls, g_tip, g_align in gauge_defs:
+            act_cls = "pg-active" if active_bucket == g_key else ""
+            seg_inner = f'<span class="pg-seg {g_cls} {act_cls}">{g_lbl}</span>'
+            gauge_segs_html += _tip_html(seg_inner, f"<b>{g_lbl}</b><br/>{g_tip}", align=g_align, block=True)
+
+        auto_comment = generate_rule_based_commentary(sel_row)
+        comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"
+
+        _render_html(
+            f"""
+            <div class="uv-card" style="height:100%;">
+                <div class="det-head-row">
+                    <div>
+                        <div class="det-ticker">{_esc_tip(selected_ticker)}</div>
+                        <div class="det-company">{_esc_tip(sel_row.get('Company', selected_ticker))}</div>
+                        <div class="det-meta-badges">
+                            <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
+                            <span class="det-tag">{track_kr}</span>
+                            <span class="det-tag">{_esc_tip(_display_signal(sel_row.get('Action_Signal')))}</span>
+                        </div>
+                    </div>
+                    <div>
+                        <div class="det-score-big uv-num">{float(sel_row['Total_Score']):.1f} <span style="font-size:0.88rem;opacity:0.70;">/ 100점</span></div>
+                        <div class="det-score-sub uv-num">종합 #{int(sel_row['Rank'])}위 · Q {float(sel_row['Quality_Score']):.1f} · V {float(sel_row['Valuation_Score']):.1f} · T {float(sel_row['Timing_Score']):.1f}</div>
+                    </div>
+                </div>
+                <div class="snap-grid-4">{tile_price}{tile_mcap}{tile_52w}{tile_vs}</div>
+                <div class="pos-gauge-wrap">
+                    <div class="pos-gauge-lbl">5단계 투자 위치 게이지</div>
+                    <div class="pos-gauge-bar">{gauge_segs_html}</div>
+                </div>
+                <div class="{comm_cls}">
+                    <div class="auto-comm-tag">💡 0초 룰 기반 핵심 요약 (AI 실행 전 즉시 확인)</div>
+                    <div>{_esc_tip(auto_comment)}</div>
+                </div>
+            </div>
+            """
+        )
+
+    with j_right:
+        q_val = float(sel_row["Quality_Score"])
+        v_val = float(sel_row["Valuation_Score"])
+        t_val = float(sel_row["Timing_Score"])
+
+        bd_items = sel_row.get("Score_Breakdown")
+        if not isinstance(bd_items, list) or len(bd_items) == 0:
+            s_det = sel_row.get("Score_Details") if isinstance(sel_row.get("Score_Details"), dict) else {}
+            bd_items = build_score_breakdown(
+                row=sel_row,
+                fin_track=is_fin_sel,
+                q_parts=s_det.get("quality", {}),
+                v_parts=s_det.get("valuation", {}),
+                t_parts=s_det.get("timing", {}),
+            )
+
+        bd_rows_html = ""
+        for item in bd_items:
+            sc = float(item.get("score", 0.0))
+            mx = max(0.01, float(item.get("max_score", 10.0)))
+            pct = max(0.0, min(100.0, sc / mx * 100.0))
+            f_cls = "bd-fill-hi" if pct >= 70.0 else ("bd-fill-mid" if pct >= 40.0 else "bd-fill-low")
+            row_inner = (
+                f'<span class="bd-row">'
+                f'<span class="bd-name">{_esc_tip(item.get("label", ""))}</span>'
+                f'<span class="bd-raw uv-num">{_esc_tip(item.get("raw_text", ""))}</span>'
+                f'<span class="bd-pts-wrap">'
+                f'<span class="bd-pts-txt uv-num">{sc:.1f} / {mx:.0f}점</span>'
+                f'<span class="bd-track"><span class="bd-fill {f_cls}" style="display:block;width:{pct:.1f}%;"></span></span>'
+                f'</span>'
+                f'</span>'
+            )
+            tip_body = f"<b>[{_esc_tip(item.get('category_label', ''))}] {_esc_tip(item.get('label', ''))}</b><br/>{_esc_tip(item.get('rule_tip', ''))}"
+            bd_rows_html += _tip_html(row_inner, tip_body, align="right", block=True)
+
+        _render_html(
+            f"""
+            <div class="uv-card" style="height:100%;">
+                <div class="uv-card-title">
+                    <span>왜 이 점수인가 (세부 기여도 분해)</span>
+                    <span class="uv-card-sub">각 줄 호버 시 채점 기준 표시</span>
+                </div>
+                <div class="cat-bar-grid">
+                    <div class="cat-bar-card">
+                        <div class="cat-bar-top"><span>우량도</span><span class="uv-num">{q_val:.1f}/40</span></div>
+                        <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{min(100.0, q_val/40*100):.1f}%;"></div></div>
+                    </div>
+                    <div class="cat-bar-card">
+                        <div class="cat-bar-top"><span>저평가도</span><span class="uv-num">{v_val:.1f}/40</span></div>
+                        <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{min(100.0, v_val/40*100):.1f}%;"></div></div>
+                    </div>
+                    <div class="cat-bar-card">
+                        <div class="cat-bar-top"><span>목표가 근접도</span><span class="uv-num">{t_val:.1f}/20</span></div>
+                        <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{min(100.0, t_val/20*100):.1f}%;"></div></div>
+                    </div>
+                </div>
+                <div class="bd-list">{bd_rows_html}</div>
+            </div>
+            """
+        )
+
+    # -----------------------------------------------------------------------
+    # [02 가치 · 퀄리티] — 2-Column Valuation & Quality/Health Cards
+    # -----------------------------------------------------------------------
+    _render_html(
+        '<div id="sec-02" class="sec-anchor"></div>'
+        '<div class="step-sec-head">'
+        '<div class="step-sec-title"><span class="step-num-badge">02</span>가치 · 퀄리티</div>'
+        '<span class="uv-card-sub">역사적 멀티플 할인율 &amp; 수익성·재무건전성 한눈에 비교</span>'
+        '</div>'
     )
-    m6.metric(
-        "볼린저 하단 목표 매수가",
-        _fmt_num(sel_row.get("Target_BB40_Lower"), prefix="$"),
-        f"밴드 위치(%B) {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)}",
-    )
+
+    def _mq_tile(label: str, val_str: str, tip_txt: str, tone: str = "", align: str = "center") -> str:
+        t_cls = f"mq-tile-{tone}" if tone in ("good", "warn", "bad") else ""
+        inner = (
+            f'<span class="mq-tile {t_cls}">'
+            f'<span class="mq-lbl">{_esc_tip(label)}</span>'
+            f'<span class="mq-val uv-num">{_esc_tip(val_str)}</span>'
+            f'</span>'
+        )
+        return _tip_html(inner, tip_txt, align=align, block=True)
+
+    vq_left, vq_right = st.columns(2, gap="medium")
+
+    with vq_left:
+        per_curr_v = sel_row.get("Current_PER")
+        fwd_pe_v = sel_row.get("Fwd_PER")
+        per_5y_v = sel_row.get("PER_5Y_Median")
+        per_disc_v = sel_row.get("PER_5Y_Discount_Pct")
+        pbr_curr_v = sel_row.get("Current_PBR")
+        pbr_5y_v = sel_row.get("PBR_5Y_Median")
+        pbr_disc_v = sel_row.get("PBR_5Y_Discount_Pct")
+        ev_curr_v = sel_row.get("Current_EV_EBITDA")
+        ev_5y_v = sel_row.get("EV_EBITDA_5Y_Median")
+        ev_disc_v = sel_row.get("EV_EBITDA_5Y_Discount_Pct")
+        pfcf_v = sel_row.get("Current_PFCF")
+        peg_v = sel_row.get("Fwd_PEG")
+
+        if is_fin_sel:
+            hero_cls = "val-hero-good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10.0) else "")
+            hero_top_lbl = "금융주 핵심 · 현재 PBR vs 5년 중앙값 PBR"
+            hero_pair = f"{_fmt_num(pbr_curr_v, suffix='x')} vs {_fmt_num(pbr_5y_v, suffix='x')}"
+            hero_badge_txt = f"5Y PBR 할인율 {_fmt_signed_pct(pbr_disc_v)}"
+            val_tiles = [
+                _mq_tile("현재 PBR", _fmt_num(pbr_curr_v, suffix="x"), "현재 주가순자산비율(금융주 핵심 멀티플)", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) > 0) else "", "left"),
+                _mq_tile("5Y 중앙값 PBR", _fmt_num(pbr_5y_v, suffix="x"), "최근 5년 PBR 중앙값 기준선", "", "center"),
+                _mq_tile("1Y 중앙값 PBR", _fmt_num(sel_row.get("PBR_1Y_Median"), suffix="x"), "최근 1년 PBR 중앙값 기준선", "", "center"),
+                _mq_tile("5Y PBR 할인율", _fmt_signed_pct(pbr_disc_v), "양수(+)는 5년 평균보다 저렴한 할인 구간", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5) else ("bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10) else ""), "right"),
+                _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 실적 기준 PER", "", "left"),
+                _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 실적 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_curr_v) and float(fwd_pe_v) < float(per_curr_v)) else "", "center"),
+                _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 PER 중앙값 (예상 주가 기준 멀티플)", "", "center"),
+                _mq_tile("배당수익률", _fmt_num(sel_row.get("Dividend_Pct"), suffix="%", decimals=2), "현재 주가 대비 연간 예상 배당수익률", "good" if (pd.notna(sel_row.get("Dividend_Pct")) and float(sel_row.get("Dividend_Pct")) >= 2.0) else "", "right"),
+            ]
+        else:
+            hero_cls = "val-hero-good" if (pd.notna(per_disc_v) and float(per_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(per_disc_v) and float(per_disc_v) <= -15.0) else "")
+            hero_top_lbl = "현재 Forward PER vs 5년 중앙값 PER"
+            hero_pair = f"{_fmt_num(fwd_pe_v, suffix='x', decimals=1)} vs {_fmt_num(per_5y_v, suffix='x', decimals=1)}"
+            hero_badge_txt = f"5Y PER 할인율 {_fmt_signed_pct(per_disc_v)}"
+            val_tiles = [
+                _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 순이익 기준 PER", "", "left"),
+                _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 이익 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_5y_v) and float(fwd_pe_v) < float(per_5y_v)) else "", "center"),
+                _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 TTM PER 중앙값 (장기 적정 배수 기준)", "", "center"),
+                _mq_tile("1Y 중앙값 PER", _fmt_num(sel_row.get("PER_1Y_Median"), suffix="x", decimals=1), "최근 1년 TTM PER 중앙값", "", "right"),
+                _mq_tile("EV/EBITDA", _fmt_num(ev_curr_v, suffix="x", decimals=1), "기업가치(EV) 대비 현금영업이익(EBITDA) 배수", "good" if (pd.notna(ev_disc_v) and float(ev_disc_v) >= 5) else ("bad" if (pd.notna(ev_disc_v) and float(ev_disc_v) <= -15) else ""), "left"),
+                _mq_tile("5Y EV/EBITDA 중앙", _fmt_num(ev_5y_v, suffix="x", decimals=1), "최근 5년 EV/EBITDA 중앙값", "", "center"),
+                _mq_tile("P/FCF", _fmt_num(pfcf_v, suffix="x", decimals=1), "시가총액 대비 잉여현금흐름(FCF) 배수", "good" if (pd.notna(pfcf_v) and 0 < float(pfcf_v) <= 22.0) else "", "center"),
+                _mq_tile("PEG", _fmt_num(peg_v, decimals=2), "선행 PER / 향후 5년 EPS 성장률 (1.5 이하 우수)", "good" if (pd.notna(peg_v) and 0 < float(peg_v) <= 1.5) else ("bad" if (pd.notna(peg_v) and float(peg_v) > 2.8) else ""), "right"),
+            ]
+
+        _render_html(
+            f"""
+            <div class="uv-card" style="height:100%;">
+                <div class="uv-card-title">
+                    <span>밸류에이션 (역사적 할인 여부)</span>
+                    <span class="uv-card-sub">{'금융 PBR 중심' if is_fin_sel else 'PER · EV/EBITDA · FCF'}</span>
+                </div>
+                <div class="val-hero {hero_cls}">
+                    <div>
+                        <div class="val-hero-lbl">{hero_top_lbl}</div>
+                        <div class="val-hero-pair uv-num">{hero_pair}</div>
+                    </div>
+                    <div class="val-hero-badge uv-num">{hero_badge_txt}</div>
+                </div>
+                <div class="mq-grid-4">{''.join(val_tiles)}</div>
+            </div>
+            """
+        )
+
+    with vq_right:
+        roe_v = sel_row.get("ROE_Pct")
+        roic_v = sel_row.get("ROIC_Pct")
+        roa_v = sel_row.get("ROA_Pct")
+        gm_v = sel_row.get("Gross_Margin_Pct")
+        om_v = sel_row.get("Oper_Margin_Pct")
+        pm_v = sel_row.get("Profit_Margin_Pct")
+        de_v = sel_row.get("Debt_Eq")
+        cr_v = sel_row.get("Curr_Ratio")
+        sh3_v = sel_row.get("Shares_3Y_Change_Pct")
+
+        prof_tiles = [
+            _mq_tile("ROE", _fmt_num(roe_v, suffix="%", decimals=1), "자기자본이익률 (일반 ≥15%, 금융 ≥12% 우수)", "good" if (pd.notna(roe_v) and float(roe_v) >= (12.0 if is_fin_sel else 15.0)) else ("bad" if (pd.notna(roe_v) and float(roe_v) < 8.0) else ""), "left"),
+            _mq_tile("ROIC", _fmt_num(roic_v, suffix="%", decimals=1), "투하자본이익률 (≥12% 우수 해자 기업)", "good" if (pd.notna(roic_v) and float(roic_v) >= 12.0) else "", "center"),
+            _mq_tile("ROA", _fmt_num(roa_v, suffix="%", decimals=2), "총자산이익률 (금융주 ≥1.0% 우량)", "good" if (pd.notna(roa_v) and float(roa_v) >= (1.0 if is_fin_sel else 8.0)) else "", "right"),
+            _mq_tile("Gross Margin", _fmt_num(gm_v, suffix="%", decimals=1), "매출총이익률 (일반기업 ≥40% 고마진)", "good" if (not is_fin_sel and pd.notna(gm_v) and float(gm_v) >= 40.0) else "", "left"),
+            _mq_tile("Operating Margin", _fmt_num(om_v, suffix="%", decimals=1), "영업이익률 (일반기업 ≥20% 우수)", "good" if (not is_fin_sel and pd.notna(om_v) and float(om_v) >= 20.0) else ("bad" if (not is_fin_sel and pd.notna(om_v) and float(om_v) < 10.0) else ""), "center"),
+            _mq_tile("Profit Margin", _fmt_num(pm_v, suffix="%", decimals=1), "순이익률 (일반 ≥10%, 금융 ≥15% 우수)", "good" if (pd.notna(pm_v) and float(pm_v) >= (15.0 if is_fin_sel else 10.0)) else ("bad" if (pd.notna(pm_v) and float(pm_v) < 5.0) else ""), "right"),
+        ]
+        health_tiles = [
+            _mq_tile(
+                "Debt / Equity",
+                _fmt_num(de_v, suffix="x", decimals=2),
+                "총부채/자기자본 비율 (일반기업 ≤1.0x 양호, 금융주는 레버리지 특성상 참고용)",
+                "" if is_fin_sel else ("good" if (pd.notna(de_v) and float(de_v) <= 1.0) else ("warn" if (pd.notna(de_v) and float(de_v) <= 1.8) else ("bad" if pd.notna(de_v) else ""))),
+                "left",
+            ),
+            _mq_tile(
+                "Current Ratio",
+                _fmt_num(cr_v, suffix="x", decimals=2),
+                "유동비율 = 유동자산 / 유동부채 (≥1.2x 단기 유동성 양호)",
+                "" if is_fin_sel else ("good" if (pd.notna(cr_v) and float(cr_v) >= 1.2) else ("warn" if (pd.notna(cr_v) and float(cr_v) < 0.9) else "")),
+                "center",
+            ),
+            _mq_tile(
+                "3Y 발행주식수 변화",
+                _fmt_signed_pct(sh3_v, decimals=1),
+                "최근 3년간 희석 발행주식수 순변화율 (음수 - = 자사주 소각으로 주당 가치 상승)",
+                "good" if (pd.notna(sh3_v) and float(sh3_v) < 0.0) else ("bad" if (pd.notna(sh3_v) and float(sh3_v) > 3.0) else ""),
+                "right",
+            ),
+        ]
+
+        _render_html(
+            f"""
+            <div class="uv-card" style="height:100%;">
+                <div class="uv-card-title">
+                    <span>퀄리티 · 재무건전성</span>
+                    <span class="uv-card-sub">수익성(6) · 재무 체력(3)</span>
+                </div>
+                <div class="mq-sub-lbl" style="margin-top:0;">수익성 지표</div>
+                <div class="mq-grid-3">{''.join(prof_tiles)}</div>
+                <div class="mq-sub-lbl">재무건전성 · 주주환원</div>
+                <div class="mq-grid-3">{''.join(health_tiles)}</div>
+            </div>
+            """
+        )
+
+    # -----------------------------------------------------------------------
+    # [03 핵심 차트 3종 & 단기 차트 시점 요약]
+    # -----------------------------------------------------------------------
+    _render_html('<div id="sec-03" class="sec-anchor"></div>')
+    c_hdr_col, c_yr_col = st.columns([3.4, 1.0], vertical_alignment="center")
+    with c_hdr_col:
+        _render_html(
+            '<div class="step-sec-head" style="margin:14px 0 6px 0;">'
+            '<div class="step-sec-title"><span class="step-num-badge">03</span>핵심 차트 3종 &amp; 단기 차트 시점 요약</div>'
+            '<span class="uv-card-sub">실적 추세 · 5Y/1Y 밴드 · 목표 매수가 · 단기 진입 타이밍</span>'
+            '</div>'
+        )
+    with c_yr_col:
+        candle_years = st.selectbox(
+            "목표 매수가 차트 기간",
+            options=[2, 3, 5, 1],
+            index=1,
+            format_func=lambda y: f"최근 {y}년 일봉",
+            label_visibility="collapsed",
+        )
 
     # Helper: Build live data-driven situational summaries for Sections ①, ②, ③
     rev_yoy = sel_row.get("Rev_YoY_Pct")
@@ -2228,6 +4104,26 @@ with tab3:
     macd_val_str = str(st_ind.get("macd_label", "-"))
     vol_val_str = str(st_ind.get("vol_label", "-"))
 
+    _bb20_lbl = _tip_html(
+        "단기 볼린저 밴드(20,2) %B ⓘ",
+        "20일 기준 단기 변동성 밴드 내 주가 위치입니다. 0.0 이하 과매도, 0.95 이상 단기 과열을 뜻합니다.",
+        align="left",
+    )
+    _rsi_lbl = _tip_html(
+        "종목 RSI(14) ⓘ",
+        "개별 종목의 14일 상대강도지수입니다. 35 이하 과매도권, 70 이상 단기 과열권으로 해석합니다.",
+        align="center",
+    )
+    _macd_lbl = _tip_html(
+        "MACD(12,26,9) 히스토그램 ⓘ",
+        "단기·장기 지수이동평균 간 차이의 추세 가속도입니다. 음수 축소는 하락 둔화, 음수 확대는 하락 가속 신호입니다.",
+        align="center",
+    )
+    _vol_lbl = _tip_html(
+        "거래량 (20일 평균 대비) ⓘ",
+        "최근 20거래일 평균 거래량 대비 배수입니다. 1.5x 이상 음봉은 강한 매도 압력, 양봉은 매수 유입을 뜻합니다.",
+        align="right",
+    )
     _render_html(
         f"""
         <div class="st-timing-wrap">
@@ -2237,29 +4133,29 @@ with tab3:
             </div>
             <div class="st-timing-bar {st_bar_cls}">
                 <div>
-                    <span class="st-verdict-badge">{sel_short_timing.get('verdict_badge', '⚪ 중립 · 대기')}</span>
-                    <span>{sel_short_timing.get('verdict_message', '')}</span>
+                    <span class="st-verdict-badge">{_esc_tip(sel_short_timing.get('verdict_badge', '⚪ 중립 · 대기'))}</span>
+                    <span>{_esc_tip(sel_short_timing.get('verdict_message', ''))}</span>
                 </div>
             </div>
             <div class="st-mini-grid">
                 <div class="st-mini-cell">
-                    <div class="st-mini-label">단기 볼린저 밴드(20,2) %B</div>
-                    <div class="st-mini-val">{bb20_val_str}</div>
-                    <div class="st-mini-sub">{st_ind.get('ma_position_label', '-')}</div>
+                    <div class="st-mini-label">{_bb20_lbl}</div>
+                    <div class="st-mini-val">{_esc_tip(bb20_val_str)}</div>
+                    <div class="st-mini-sub">{_esc_tip(st_ind.get('ma_position_label', '-'))}</div>
                 </div>
                 <div class="st-mini-cell">
-                    <div class="st-mini-label">종목 RSI(14)</div>
-                    <div class="st-mini-val">{rsi_val_str}</div>
+                    <div class="st-mini-label">{_rsi_lbl}</div>
+                    <div class="st-mini-val">{_esc_tip(rsi_val_str)}</div>
                     <div class="st-mini-sub">5일선 {_fmt_num(st_ind.get('sma5'), prefix='$')} · 20일선 {_fmt_num(st_ind.get('sma20'), prefix='$')}</div>
                 </div>
                 <div class="st-mini-cell">
-                    <div class="st-mini-label">MACD(12,26,9) 히스토그램</div>
-                    <div class="st-mini-val">{macd_val_str}</div>
-                    <div class="st-mini-sub">최근 히스토그램: {macd_hist_str}</div>
+                    <div class="st-mini-label">{_macd_lbl}</div>
+                    <div class="st-mini-val">{_esc_tip(macd_val_str)}</div>
+                    <div class="st-mini-sub">최근 히스토그램: {_esc_tip(macd_hist_str)}</div>
                 </div>
                 <div class="st-mini-cell">
-                    <div class="st-mini-label">거래량 (20일 평균 대비)</div>
-                    <div class="st-mini-val">{vol_val_str}</div>
+                    <div class="st-mini-label">{_vol_lbl}</div>
+                    <div class="st-mini-val">{_esc_tip(vol_val_str)}</div>
                     <div class="st-mini-sub">최근 종가 {_fmt_num(st_ind.get('close'), prefix='$')}</div>
                 </div>
             </div>
@@ -2267,7 +4163,248 @@ with tab3:
         """
     )
 
-    st.divider()
+    # -----------------------------------------------------------------------
+    # [04 재무제표 — 표 항목 클릭 연동 차트]
+    # -----------------------------------------------------------------------
+    _render_html(
+        '<div id="sec-04" class="sec-anchor"></div>'
+        '<div class="step-sec-head" style="margin:14px 0 8px 0;">'
+        '<div class="step-sec-title"><span class="step-num-badge">04</span>재무제표 (표 항목 클릭 연동 차트)</div>'
+        '<span class="uv-card-sub">SEC XBRL / yfinance 7일 캐시 · 추가 API 호출 없음</span>'
+        '</div>'
+    )
+    fin_p_col, fin_s_col, _fin_spacer = st.columns([1.45, 1.45, 1.1], vertical_alignment="center")
+    with fin_p_col:
+        fin_period_label = st.segmented_control(
+            "재무제표 기간",
+            options=["연간 (5Y+TTM)", "분기별"],
+            default="연간 (5Y+TTM)",
+            key="fin_period_ctrl",
+            required=True,
+            label_visibility="collapsed",
+        ) or "연간 (5Y+TTM)"
+    with fin_s_col:
+        fin_stmt_label = st.segmented_control(
+            "재무제표 구분",
+            options=["손익계산서", "현금흐름표"],
+            default="손익계산서",
+            key="fin_stmt_ctrl",
+            required=True,
+            label_visibility="collapsed",
+        ) or "손익계산서"
+    st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+    fin_tables = build_financial_statement_tables(
+        ttm_df=sel_hist.get("quarterly_ttm_df", pd.DataFrame()),
+        stock_row=sel_dict,
+    )
+    period_key = "annual" if "연간" in fin_period_label else "quarterly"
+    stmt_key = "income" if "손익" in fin_stmt_label else "cashflow"
+    stmt_bundle = fin_tables.get(period_key, {}).get(stmt_key, {})
+    fin_disp_df = stmt_bundle.get("display_df", pd.DataFrame())
+    fin_rows_meta = list(stmt_bundle.get("rows") or [])
+    fin_cols_list = list(stmt_bundle.get("columns") or [])
+    metric_names = [str(r["metric"]) for r in fin_rows_meta]
+
+    if not fin_tables.get("available") or fin_disp_df.empty or not metric_names:
+        _render_html(
+            '<div class="uv-card"><div class="auto-comm-box">해당 종목의 재무제표 시계열 데이터를 불러오지 못했습니다. 사이드바 새로고침을 시도해 주세요.</div></div>'
+        )
+    else:
+        fin_ctx_token = (selected_ticker, period_key, stmt_key)
+        if st.session_state.get("_fin_ctx_token") != fin_ctx_token:
+            st.session_state["_fin_ctx_token"] = fin_ctx_token
+            st.session_state["_fin_last_row_sel"] = None
+
+        pills_key = f"fin_pills_{selected_ticker}_{period_key}_{stmt_key}"
+        if st.session_state.get("fin_selected_metric") not in metric_names:
+            st.session_state["fin_selected_metric"] = metric_names[0]
+        if st.session_state.get(pills_key) not in metric_names:
+            st.session_state[pills_key] = st.session_state["fin_selected_metric"]
+
+        def _on_fin_pill_change() -> None:
+            picked_p = st.session_state.get(pills_key)
+            if picked_p in metric_names:
+                st.session_state["fin_selected_metric"] = picked_p
+                st.session_state["_fin_df_nonce"] = int(st.session_state.get("_fin_df_nonce", 0)) + 1
+                st.session_state["_fin_last_row_sel"] = None
+
+        df_nonce = int(st.session_state.get("_fin_df_nonce", 0))
+        df_key = f"fin_tbl_{selected_ticker}_{period_key}_{stmt_key}_{df_nonce}"
+        active_metric_pre = str(st.session_state["fin_selected_metric"])
+
+        fin_left, fin_right = st.columns([0.62, 0.38], gap="medium")
+        with fin_left:
+            def _style_fin_row(row_vals: pd.Series) -> list[str]:
+                if str(row_vals.get("항목", "")) == active_metric_pre:
+                    return ["background-color: rgba(59, 130, 246, 0.14); font-weight: 700;"] * len(row_vals)
+                return [""] * len(row_vals)
+
+            fin_styled = fin_disp_df.style.apply(_style_fin_row, axis=1)
+            fin_col_cfg = {
+                "항목": st.column_config.TextColumn("항목", width="medium", help="행 클릭 시 우측 막대 차트가 해당 항목 추세로 전환됩니다."),
+            }
+            for c_lbl in fin_cols_list:
+                fin_col_cfg[c_lbl] = st.column_config.TextColumn(c_lbl, help="단위: $B(십억달러) / $M(백만달러) / %(전년비 성장률) / $(희석 EPS)")
+
+            fin_tbl_height = max(150, min(330, 42 + 35 * len(fin_disp_df)))
+            fin_ev = st.dataframe(
+                fin_styled,
+                column_config=fin_col_cfg,
+                width="stretch",
+                height=fin_tbl_height,
+                hide_index=True,
+                on_select="rerun",
+                selection_mode="single-row",
+                key=df_key,
+            )
+            st.caption(
+                f"💡 왼쪽 표 맨 앞 체크박스(행 선택)를 클릭하거나, 오른쪽 알약 칩을 누르면 차트가 바뀝니다. &nbsp;·&nbsp; 출처: `{fin_tables.get('source', 'N/A')}`"
+                + (" &nbsp;·&nbsp; *순수 금융주는 Gross Profit/EBITDA 생략*" if is_fin_sel and stmt_key == "income" else "")
+            )
+
+        # Sync dataframe row click BEFORE instantiating st.pills in fin_right
+        clicked_rows: list[int] = []
+        try:
+            clicked_rows = list(fin_ev.selection.rows or [])
+        except Exception:
+            clicked_rows = []
+        if clicked_rows:
+            r_idx = int(clicked_rows[0])
+            row_sig = (df_key, r_idx)
+            if 0 <= r_idx < len(metric_names) and st.session_state.get("_fin_last_row_sel") != row_sig:
+                picked_from_row = metric_names[r_idx]
+                st.session_state["_fin_last_row_sel"] = row_sig
+                st.session_state["fin_selected_metric"] = picked_from_row
+                st.session_state[pills_key] = picked_from_row
+
+        with fin_right:
+            chosen_metric = st.pills(
+                "차트 항목 빠른 선택",
+                options=metric_names,
+                key=pills_key,
+                required=True,
+                wrap=True,
+                on_change=_on_fin_pill_change,
+                label_visibility="collapsed",
+            ) or st.session_state["fin_selected_metric"]
+            st.session_state["fin_selected_metric"] = chosen_metric
+
+            target_meta = next((r for r in fin_rows_meta if r["metric"] == chosen_metric), fin_rows_meta[0])
+            fig_fin_bar = build_financial_metric_bar_chart(
+                ticker=selected_ticker,
+                metric_row=target_meta,
+                columns=fin_cols_list,
+                period_label=f"{fin_period_label} · {fin_stmt_label}",
+            )
+            st.plotly_chart(fig_fin_bar, width="stretch", key=f"chart_fin_{selected_ticker}_{period_key}_{stmt_key}_{chosen_metric}")
+
+    # -----------------------------------------------------------------------
+    # [05 미래 실적 기반 예상 주가 & Gemini AI 심층 진단]
+    # -----------------------------------------------------------------------
+    _render_html(
+        '<div id="sec-05" class="sec-anchor"></div>'
+        '<div class="step-sec-head">'
+        '<div class="step-sec-title"><span class="step-num-badge">05</span>미래 실적 기반 예상 주가 &amp; Gemini AI 심층 진단</div>'
+        '<span class="uv-card-sub">FY1·FY2 컨센서스(5Y PER 중앙값 · 45x 상한) · 뉴스 · 온디맨드 AI</span>'
+        '</div>'
+    )
+
+    cons_data = fetch_consensus_estimates(
+        ticker=selected_ticker,
+        stock_row=sel_dict,
+        force_refresh=bool(hard_refresh_now),
+    )
+
+    c_base_m = cons_data.get("base_multiple")
+    c_raw_m = cons_data.get("raw_per_5y_median")
+    c_capped = bool(cons_data.get("is_capped_at_45", False))
+    c_fx_conv = bool(cons_data.get("fx_converted", False))
+    c_src_ccy = str(cons_data.get("source_currency") or "USD")
+    c_adr_scale = float(cons_data.get("adr_scale_applied") or 1.0)
+
+    pills_html = ""
+    if c_base_m is not None:
+        if c_capped:
+            pills_html += f'<span class="cons-pill cons-pill-cap uv-num">기준 멀티플: {c_base_m:.1f}x (원본 5Y 중앙 {c_raw_m:.1f}x → 45배 상한 캡 적용)</span>'
+        else:
+            pills_html += f'<span class="cons-pill uv-num">기준 멀티플: {c_base_m:.1f}x (5Y 중앙값 PER)</span>'
+    if c_fx_conv:
+        pills_html += f'<span class="cons-pill uv-num">{c_src_ccy} → USD 환산 적용</span>'
+    if c_adr_scale != 1.0:
+        pills_html += f'<span class="cons-pill uv-num">ADR 주당 비율 보정(×{c_adr_scale:g})</span>'
+
+    if cons_data.get("can_estimate_price"):
+        cons_left, cons_right = st.columns([1.38, 1.0], gap="medium")
+        with cons_left:
+            tbody_html = ""
+            for p_row in cons_data.get("periods", []):
+                rev_txt = f"${p_row['revenue_b']:,.1f}B" if p_row.get("revenue_b") is not None else "N/A"
+                rg_v = p_row.get("rev_growth_pct")
+                rg_txt = _fmt_signed_pct(rg_v) if rg_v is not None else "N/A"
+                rg_cls = "txt-pos" if (rg_v is not None and float(rg_v) >= 0) else ("txt-neg" if rg_v is not None else "")
+                eps_txt = f"${p_row['eps_usd']:,.2f}" if p_row.get("eps_usd") is not None else "N/A"
+                eg_v = p_row.get("eps_growth_pct")
+                eg_txt = _fmt_signed_pct(eg_v) if eg_v is not None else "N/A"
+                eg_cls = "txt-pos" if (eg_v is not None and float(eg_v) >= 0) else ("txt-neg" if eg_v is not None else "")
+                ip_txt = f"${p_row['implied_price']:,.2f}" if p_row.get("implied_price") is not None else "산출 생략"
+                up_v = p_row.get("upside_pct")
+                up_cls = "txt-pos" if (up_v is not None and float(up_v) >= 0) else ("txt-neg" if up_v is not None else "")
+                up_txt = _fmt_signed_pct(up_v) if up_v is not None else "N/A"
+                tbody_html += (
+                    f"<tr>"
+                    f"<td>{_esc_tip(p_row.get('label', ''))}</td>"
+                    f"<td class='uv-num'><b>{rev_txt}</b><br/><span class='{rg_cls}' style='font-size:0.70rem;opacity:0.86;'>({rg_txt})</span></td>"
+                    f"<td class='uv-num'><b>{eps_txt}</b><br/><span class='{eg_cls}' style='font-size:0.70rem;opacity:0.86;'>({eg_txt})</span></td>"
+                    f"<td class='uv-num'><b>{ip_txt}</b></td>"
+                    f"<td class='uv-num {up_cls}'><b>{up_txt}</b></td>"
+                    f"</tr>"
+                )
+            _render_html(
+                f"""
+                <div class="uv-card uv-card-clip" style="height:100%;">
+                    <div class="uv-card-title">
+                        <span>컨센서스 기반 예상 주가 ({_esc_tip(selected_ticker)})</span>
+                        <span class="uv-card-sub">현재가 {_fmt_num(cons_data.get('current_price'), prefix='$')}</span>
+                    </div>
+                    <div class="cons-meta-row">{pills_html}</div>
+                    <div class="cons-table-wrap">
+                        <table class="cons-table">
+                            <thead>
+                                <tr>
+                                    <th>구분</th>
+                                    <th>예상 매출 (성장률)</th>
+                                    <th>예상 EPS (성장률)</th>
+                                    <th>예상 주가</th>
+                                    <th>기대 상승률</th>
+                                </tr>
+                            </thead>
+                            <tbody>{tbody_html}</tbody>
+                        </table>
+                    </div>
+                    <div class="cons-footnote">※ 과거 5년 중앙값 멀티플 회귀 및 애널리스트 컨센서스 EPS 달성을 가정한 단순 참고치입니다.</div>
+                </div>
+                """
+            )
+        with cons_right:
+            fig_cons = build_consensus_target_chart(cons_data)
+            st.plotly_chart(fig_cons, width="stretch", key=f"chart_cons_{selected_ticker}")
+    else:
+        skip_txt = cons_data.get("skip_reason") or "컨센서스 EPS 추정치 미제공(또는 적자 전망)으로 예상 주가 산출 생략"
+        _render_html(
+            f"""
+            <div class="uv-card">
+                <div class="uv-card-title">
+                    <span>컨센서스 기반 예상 주가 ({_esc_tip(selected_ticker)})</span>
+                    <span class="uv-card-sub">산출 보류</span>
+                </div>
+                <div class="auto-comm-box">{_esc_tip(skip_txt)}</div>
+                <div class="cons-footnote">※ 과거 5년 중앙값 멀티플 회귀 및 애널리스트 컨센서스 EPS 달성을 가정한 단순 참고치입니다.</div>
+            </div>
+            """
+        )
+
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     news_col, ai_col = st.columns([1.05, 1.35])
 
     news_items = fetch_ticker_news(selected_ticker, max_items=7)
@@ -2287,7 +4424,7 @@ with tab3:
         st.markdown(f"#### 🤖 {selected_ticker} Gemini AI 심층 정성 분석")
         if gemini_status["configured"]:
             st.caption(f"⚡ 사용 모델: `{gemini_status['primary_model']}` (고정)")
-        b_col1, b_col2 = st.columns([2, 1])
+        b_col1, b_col2 = st.columns([1.8, 1.2])
         with b_col1:
             trigger_deep_ai = st.button(
                 f"🤖 Gemini AI 심층 진단 실행 ({selected_ticker})",
@@ -2297,9 +4434,10 @@ with tab3:
             )
         with b_col2:
             force_deep_ai = st.button(
-                "🔄 캐시 무시 재생성",
+                "🔄 재생성",
                 key=f"deep_ai_force_{selected_ticker}",
                 width="stretch",
+                help="24시간 SQLite 캐시를 무시하고 최신 뉴스·지표로 AI 리포트를 다시 생성합니다.",
             )
 
         if trigger_deep_ai or force_deep_ai:
