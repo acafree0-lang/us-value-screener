@@ -300,6 +300,9 @@ CUSTOM_CSS = """
         color: var(--text-color);
         overflow: visible !important;
         box-sizing: border-box;
+        min-width: 0;
+        word-break: keep-all;
+        overflow-wrap: break-word;
     }
     .uv-card-title {
         font-size: 0.90rem;
@@ -318,7 +321,11 @@ CUSTOM_CSS = """
         font-weight: 600;
         color: var(--text-color);
         opacity: 0.76;
-        white-space: nowrap;
+        white-space: normal;
+        word-break: keep-all;
+        overflow-wrap: break-word;
+        max-width: 100%;
+        line-height: 1.42;
     }
 
     /* Unified Stage Headers */
@@ -686,7 +693,7 @@ CUSTOM_CSS = """
     /* Bento Summary Grid (5-Stage Distribution Tiles + Market Mini Panel) */
     .bento-tiles {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
         gap: 8px;
         overflow: visible !important;
     }
@@ -701,6 +708,7 @@ CUSTOM_CSS = """
         justify-content: space-between;
         min-height: 112px;
         width: 100%;
+        min-width: 0;
         box-sizing: border-box;
         transition: transform 0.12s ease, border-color 0.12s ease;
     }
@@ -716,6 +724,8 @@ CUSTOM_CSS = """
         color: var(--text-color);
         opacity: 0.78;
         line-height: 1.3;
+        word-break: keep-all;
+        overflow-wrap: break-word;
     }
     .bento-name {
         font-size: 0.85rem;
@@ -723,6 +733,8 @@ CUSTOM_CSS = """
         color: var(--text-color);
         margin: 6px 0;
         line-height: 1.28;
+        word-break: keep-all;
+        overflow-wrap: break-word;
     }
     .bento-count {
         font-size: 1.15rem;
@@ -740,14 +752,25 @@ CUSTOM_CSS = """
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 10px;
         padding: 6px 0;
         border-bottom: 1px dashed rgba(148, 163, 184, 0.24);
         font-size: 0.83rem;
         color: var(--text-color);
     }
     .m-kv-row:last-child { border-bottom: none; padding-bottom: 0; }
-    .m-kv-label { opacity: 0.82; font-weight: 600; }
-    .m-kv-val { font-weight: 800; }
+    .m-kv-label {
+        opacity: 0.82;
+        font-weight: 600;
+        word-break: keep-all;
+        min-width: 0;
+    }
+    .m-kv-val {
+        font-weight: 800;
+        white-space: nowrap;
+        flex-shrink: 0;
+        text-align: right;
+    }
 
     /* Theme-Adaptive Macro & Timing Detail Cards */
     .macro-card {
@@ -1282,6 +1305,8 @@ CUSTOM_CSS = """
         color: var(--text-color);
         line-height: 1.25;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .snap-sub {
         display: block;
@@ -1558,6 +1583,8 @@ CUSTOM_CSS = """
         color: var(--text-color);
         line-height: 1.25;
         white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .mq-sub-lbl {
         font-size: 0.74rem;
@@ -1653,6 +1680,10 @@ CUSTOM_CSS = """
             padding-top: 0.75rem;
             padding-left: 0.75rem;
             padding-right: 0.75rem;
+        }
+        .masthead-title,
+        .masthead-eyebrow {
+            white-space: normal !important;
         }
         .sec-jump-bar {
             gap: 5px;
@@ -3244,7 +3275,7 @@ if active_view == "시그널 보드":
         )
         tiles_html_list.append(_tip_html(tile_inner, b_tip, align=b_align, block=True))
 
-    b_col_left, b_col_mid, b_col_right = st.columns([2.72, 1.18, 1.18], gap="medium")
+    b_col_left, b_col_mid, b_col_right = st.columns([2.40, 1.30, 1.30], gap="medium")
 
     with b_col_left:
         _render_html(
@@ -3309,7 +3340,7 @@ if active_view == "시그널 보드":
                     <span class="uv-card-sub">1·2단계 핵심</span>
                 </div>
                 <div class="m-kv-row"><span class="m-kv-label">1단계 거시 상태</span><span class="m-kv-val">{macro_short_kr}</span></div>
-                <div class="m-kv-row"><span class="m-kv-label">S&amp;P 500 52주 고점 대비</span><span class="m-kv-val">{_esc_tip(dd_disp)}</span></div>
+                <div class="m-kv-row"><span class="m-kv-label">S&amp;P 52주 고점 대비</span><span class="m-kv-val">{_esc_tip(dd_disp)}</span></div>
                 <div class="m-kv-row"><span class="m-kv-label">VIX</span><span class="m-kv-val">{_esc_tip(vix_disp)}</span></div>
                 <div class="m-kv-row"><span class="m-kv-label">S&amp;P 500 RSI(14)</span><span class="m-kv-val">{_esc_tip(rsi_disp)}</span></div>
                 <div class="m-kv-row"><span class="m-kv-label">권장 매수 예산</span><span class="m-kv-val">{budget_pct_str}</span></div>
