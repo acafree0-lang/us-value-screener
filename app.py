@@ -79,9 +79,16 @@ st.set_page_config(
 
 CUSTOM_CSS = """
 <style>
+    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@600;700;800&display=swap');
+    @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css');
+
+    html, body, .stApp {
+        font-family: "Pretendard Variable", Pretendard, "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif !important;
+    }
+
     .block-container,
     [data-testid="stMainBlockContainer"] {
-        padding-top: 1.15rem;
+        padding-top: 2.75rem;
         padding-bottom: 2.5rem;
         max-width: 1520px;
         width: 100%;
@@ -340,7 +347,255 @@ CUSTOM_CSS = """
         margin: 10px 0 6px 0;
     }
 
-    /* Top Header Meta */
+    /* Top Header Masthead & Physical Paper File-Folder Navigation Tabs */
+    .st-key-masthead_shell {
+        position: relative;
+        margin: 0 0 18px 0 !important;
+        padding: 0 0 0 0 !important;
+        border-bottom: 2.5px solid #2563eb !important;
+        overflow: visible !important;
+        z-index: 20;
+    }
+    .st-key-masthead_shell [data-testid="stVerticalBlock"],
+    .st-key-masthead_shell [data-testid="stHorizontalBlock"] {
+        gap: 0 !important;
+        overflow: visible !important;
+    }
+    .st-key-masthead_shell [data-testid="stColumn"] {
+        overflow: visible !important;
+    }
+    .masthead-brand {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 2px 0 13px 0;
+    }
+    .masthead-top-row {
+        display: flex;
+        align-items: center;
+        gap: 11px;
+        flex-wrap: nowrap;
+    }
+    .masthead-mark {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 38px;
+        height: 38px;
+        min-width: 38px;
+        border-radius: 11px;
+        background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+        color: #ffffff;
+        font-family: "Plus Jakarta Sans", sans-serif;
+        font-size: 1.02rem;
+        font-weight: 800;
+        letter-spacing: -0.04em;
+        box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+    }
+    .masthead-eyebrow {
+        font-family: "Plus Jakarta Sans", "Pretendard Variable", sans-serif;
+        font-size: 0.65rem;
+        font-weight: 800;
+        letter-spacing: 0.10em;
+        text-transform: uppercase;
+        color: #3b82f6;
+        line-height: 1.1;
+        margin-bottom: 2px;
+        white-space: nowrap;
+    }
+    .masthead-title {
+        font-family: "Plus Jakarta Sans", "Pretendard Variable", sans-serif !important;
+        font-size: 1.82rem !important;
+        font-weight: 800 !important;
+        letter-spacing: -0.03em !important;
+        line-height: 1.12 !important;
+        color: var(--text-color) !important;
+        margin: 0 !important;
+        white-space: nowrap;
+    }
+    .masthead-meta-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 2px;
+    }
+    .masthead-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.75rem;
+        font-weight: 600;
+        color: var(--text-color);
+        background: rgba(148, 163, 184, 0.14);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        line-height: 1.3;
+    }
+    .masthead-pill b {
+        font-weight: 800;
+        color: var(--text-color);
+    }
+
+    /* Right-side Physical Paper File-Folder Index Tabs */
+    .st-key-folder_tabs_rail {
+        display: flex !important;
+        align-items: flex-end !important;
+        justify-content: flex-end !important;
+        gap: 7px !important;
+        margin: 0 0 -2.5px 0 !important;
+        padding: 4px 2px 0 2px !important;
+        overflow: visible !important;
+        position: relative;
+        z-index: 30;
+    }
+    .st-key-folder_tabs_rail .stElementContainer,
+    .st-key-folder_tabs_rail .stButton,
+    .st-key-folder_tabs_rail [data-testid="stElementContainer"] {
+        margin: 0 !important;
+        padding: 0 !important;
+        width: auto !important;
+        overflow: visible !important;
+    }
+    .st-key-folder_tabs_rail button {
+        position: relative !important;
+        font-family: "Pretendard Variable", Pretendard, "Plus Jakarta Sans", sans-serif !important;
+        font-size: 0.87rem !important;
+        letter-spacing: -0.015em !important;
+        white-space: nowrap !important;
+        border-radius: 12px 12px 0 0 !important;
+        margin: 0 !important;
+        transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease !important;
+    }
+    .st-key-folder_tabs_rail button p {
+        font-size: 0.87rem !important;
+        margin: 0 !important;
+        line-height: 1.2 !important;
+    }
+    /* Inactive Recessed Paper Folder Tabs */
+    .st-key-folder_tabs_rail button[data-testid="stBaseButton-secondary"],
+    .st-key-folder_tabs_rail button[kind="secondary"] {
+        min-height: 41px !important;
+        padding: 8px 13px 7px 13px !important;
+        background: rgba(148, 163, 184, 0.22) !important;
+        color: var(--text-color) !important;
+        border-left: 1.5px solid rgba(100, 116, 139, 0.48) !important;
+        border-right: 1.5px solid rgba(100, 116, 139, 0.48) !important;
+        border-bottom: 2.5px solid #2563eb !important;
+        border-top: 4px solid #64748b !important;
+        box-shadow: inset 0 -4px 8px rgba(0, 0, 0, 0.08) !important;
+        font-weight: 600 !important;
+        z-index: 2;
+    }
+    /* Distinct Paper Index Color Stripes per Folder Tab */
+    .st-key-ftab_signal button[data-testid="stBaseButton-secondary"],
+    .st-key-ftab_signal button[kind="secondary"] {
+        border-top-color: #3b82f6 !important;
+    }
+    .st-key-ftab_detail button[data-testid="stBaseButton-secondary"],
+    .st-key-ftab_detail button[kind="secondary"] {
+        border-top-color: #10b981 !important;
+    }
+    .st-key-ftab_compare button[data-testid="stBaseButton-secondary"],
+    .st-key-ftab_compare button[kind="secondary"] {
+        border-top-color: #8b5cf6 !important;
+    }
+    .st-key-folder_tabs_rail button[data-testid="stBaseButton-secondary"]:hover,
+    .st-key-folder_tabs_rail button[kind="secondary"]:hover {
+        background: rgba(148, 163, 184, 0.34) !important;
+        border-left-color: #3b82f6 !important;
+        border-right-color: #3b82f6 !important;
+        transform: translateY(-2px);
+    }
+    /* Active Front Open Folder Tab (theme-agnostic high contrast + seamless folder opening) */
+    .st-key-folder_tabs_rail button[data-testid="stBaseButton-primary"],
+    .st-key-folder_tabs_rail button[kind="primary"] {
+        min-height: 49px !important;
+        padding: 10px 16px 12px 16px !important;
+        margin-bottom: -1px !important;
+        background: var(--background-color) !important;
+        color: var(--text-color) !important;
+        border-left: 2.5px solid #2563eb !important;
+        border-right: 2.5px solid #2563eb !important;
+        border-top: 5px solid #2563eb !important;
+        border-bottom: 4px solid var(--background-color) !important;
+        box-shadow: 0 4px 0 0 var(--background-color), 0 -4px 12px rgba(37, 99, 235, 0.16) !important;
+        font-weight: 800 !important;
+        z-index: 40 !important;
+        transform: translateY(1px);
+    }
+    .st-key-folder_tabs_rail button[data-testid="stBaseButton-primary"] p,
+    .st-key-folder_tabs_rail button[kind="primary"] p {
+        font-weight: 800 !important;
+        color: var(--text-color) !important;
+    }
+    /* Ensure per-tab active accent color mirrors its paper index stripe */
+    .st-key-ftab_signal button[data-testid="stBaseButton-primary"],
+    .st-key-ftab_signal button[kind="primary"] {
+        border-top-color: #3b82f6 !important;
+        border-left-color: #3b82f6 !important;
+        border-right-color: #3b82f6 !important;
+    }
+    .st-key-ftab_detail button[data-testid="stBaseButton-primary"],
+    .st-key-ftab_detail button[kind="primary"] {
+        border-top-color: #10b981 !important;
+        border-left-color: #10b981 !important;
+        border-right-color: #10b981 !important;
+    }
+    .st-key-ftab_compare button[data-testid="stBaseButton-primary"],
+    .st-key-ftab_compare button[kind="primary"] {
+        border-top-color: #8b5cf6 !important;
+        border-left-color: #8b5cf6 !important;
+        border-right-color: #8b5cf6 !important;
+    }
+
+    @media (max-width: 1320px) {
+        .masthead-title {
+            font-size: 1.56rem !important;
+        }
+        .st-key-folder_tabs_rail {
+            gap: 5px !important;
+        }
+        .st-key-folder_tabs_rail button[data-testid="stBaseButton-secondary"],
+        .st-key-folder_tabs_rail button[kind="secondary"] {
+            padding: 8px 10px 7px 10px !important;
+            font-size: 0.82rem !important;
+        }
+        .st-key-folder_tabs_rail button[data-testid="stBaseButton-primary"],
+        .st-key-folder_tabs_rail button[kind="primary"] {
+            padding: 10px 12px 12px 12px !important;
+            font-size: 0.82rem !important;
+        }
+    }
+
+    @media (max-width: 820px) {
+        .masthead-title {
+            font-size: 1.56rem !important;
+        }
+        .st-key-masthead_shell {
+            border-bottom: none !important;
+        }
+        .st-key-folder_tabs_rail {
+            justify-content: flex-start !important;
+            flex-wrap: wrap !important;
+            margin-bottom: 4px !important;
+            gap: 6px !important;
+        }
+        .st-key-folder_tabs_rail button {
+            border-radius: 10px !important;
+            border-bottom: 2px solid rgba(100, 116, 139, 0.42) !important;
+            min-height: 40px !important;
+            padding: 7px 13px !important;
+        }
+        .st-key-folder_tabs_rail button[data-testid="stBaseButton-primary"],
+        .st-key-folder_tabs_rail button[kind="primary"] {
+            border-bottom: 2.5px solid #2563eb !important;
+            min-height: 40px !important;
+        }
+    }
+
+    /* Top Header Meta (legacy fallback) */
     .app-meta-line {
         font-size: 0.82rem;
         color: var(--text-color);
@@ -2533,29 +2788,51 @@ def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, 
 scored_df = _compute_extra_price_stats(scored_df, histories_map)
 
 # ---------------------------------------------------------------------------
-# Header, Segmented Navigation, Strategy Banner & Smart Compressed Macro Strip
+# Header Masthead & Physical Paper File-Folder Navigation Tabs
 # ---------------------------------------------------------------------------
 macro_ts_str = str(macro_dash.get("fetched_at", ""))[:19].replace("T", " ")
-hdr_col, nav_col = st.columns([1.08, 1.32], vertical_alignment="center")
-with hdr_col:
-    st.markdown("# US Mega-Cap Screener")
-    _render_html(
-        f'<div class="app-meta-line">S&amp;P 500 · Nasdaq-100 상위 <b class="uv-num">{len(scored_df)}</b>종목 &nbsp;·&nbsp; 매크로 기준 <span class="uv-num">{macro_ts_str}</span> UTC</div>'
-    )
-with nav_col:
-    nav_selected = st.segmented_control(
-        "화면 전환",
-        options=VIEW_OPTIONS,
-        key="nav_view_ctrl",
-        required=True,
-        on_change=_on_nav_view_change,
-        label_visibility="collapsed",
-        width="content",
-    )
-    if nav_selected in VIEW_OPTIONS:
-        st.session_state["active_view"] = nav_selected
-
 active_view = st.session_state.get("active_view", "시그널 보드")
+if active_view not in VIEW_OPTIONS:
+    active_view = "시그널 보드"
+    st.session_state["active_view"] = active_view
+
+FOLDER_TAB_DEFS: list[tuple[str, str, str]] = [
+    ("시그널 보드", "01  시그널 보드", "ftab_signal"),
+    ("종목 상세", "02  종목 상세", "ftab_detail"),
+    ("밸류·마진 비교", "03  밸류·마진 비교", "ftab_compare"),
+]
+
+with st.container(key="masthead_shell"):
+    hdr_col, nav_col = st.columns([1.45, 1.15], vertical_alignment="bottom")
+    with hdr_col:
+        _render_html(
+            f"""
+            <div class="masthead-brand">
+                <div class="masthead-top-row">
+                    <div class="masthead-mark">US</div>
+                    <div>
+                        <div class="masthead-eyebrow">US Equity Quality &amp; Value Terminal</div>
+                        <div class="masthead-title">US Mega-Cap Screener</div>
+                    </div>
+                </div>
+                <div class="masthead-meta-row">
+                    <span class="masthead-pill">S&amp;P 500 · Nasdaq-100 상위 <b class="uv-num">{len(scored_df)}</b>종목</span>
+                    <span class="masthead-pill">매크로 기준 <b class="uv-num">{macro_ts_str}</b> UTC</span>
+                </div>
+            </div>
+            """
+        )
+    with nav_col:
+        with st.container(key="folder_tabs_rail", horizontal=True, horizontal_alignment="right", vertical_alignment="bottom", gap="small"):
+            for vw_name, vw_label, vw_key in FOLDER_TAB_DEFS:
+                st.button(
+                    vw_label,
+                    key=vw_key,
+                    type="primary" if active_view == vw_name else "secondary",
+                    on_click=_navigate_to_view,
+                    args=(vw_name,),
+                    width="content",
+                )
 
 macro_status = str(macro_dash.get("macro_status", "GREEN"))
 macro_bottom_turn = bool(macro_dash.get("macro_bottom_turn", False))
