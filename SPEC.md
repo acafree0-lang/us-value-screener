@@ -23,6 +23,7 @@ us-value-screener/
 ├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials, multiples & estimate revisions
 ├── scorer.py               # 100-point 2-track scoring, breakdown & cross-section commentary engine
 ├── ai_analyst.py           # On-demand Gemini API (`gemini-4-neon`) news & revision divergence analyzer (24h cache)
+├── watchlist_store.py      # PC/Mobile persistent Watchlist sync via GitHub `data-history` branch (`data/watchlist.json`)
 ├── scripts/
 │   └── collect_estimates.py # Daily post-close consensus EPS/Revenue snapshot collector (`data-history` branch)
 └── .github/workflows/
@@ -96,6 +97,11 @@ us-value-screener/
      - `scripts/collect_estimates.py` resolves the latest **completed** US trading date from `^GSPC` daily bars (skipping holidays & pre-close intraday bars unless `--force`), immediately exits `0` if `trade_date` already exists in CSV, enforces a `>= 70%` ticker success gate (`Exit 1` otherwise), and appends `0y`/`+1y` rows (`date,ticker,period,fiscal_ref,close_price,rev_avg,rev_growth,eps_avg,eps_growth,num_analysts`) to UTF-8 CSV.
      - `.github/workflows/daily_estimates.yml` runs on weekday post-close schedules (`23 22 * * 1-5` and backup `37 2 * * 2-6` UTC + `workflow_dispatch`) using **`git worktree`** on `data-history` so `main` and sibling `data-history` files are never overwritten.
      - `load_accumulated_estimate_history()` reads `data-history/data/estimate_snapshots.csv` via GitHub API (`GITHUB_TOKEN` optional) or raw URL fallback (12h cached), neutralizes `fiscal_ref` rollover jumps via chain rebasing, and activates the revenue revision curve on the 90-day chart once `>= 14` trading days accumulate.
+9. **PC · Mobile Persistent Watchlist Sync (`watchlist_store.py` + `data-history` Branch)**:
+   - Reads/writes `data/watchlist.json` (`{"tickers": [...], "updated_at": "..."}`) exclusively on the **`data-history` branch** via GitHub REST Contents API (`GITHUB_TOKEN` & normalized `owner/repo` `GITHUB_REPO` from `.env`, `st.secrets`, or `git remote get-url origin`) — never touching `main` (preventing Streamlit redeploys) or `data/estimate_snapshots.csv`.
+   - Auto-creates `refs/heads/data-history` from the default branch (`main`) if missing on first save (`404`/`422`), retries once on `409 Conflict` by refreshing blob `sha`, and tags commits with `"chore(watchlist): sync watchlist [skip ci]"`.
+   - Falls back cleanly to `data/local_watchlist.json` + `st.session_state` (`sync_mode = "local"`) when `GITHUB_TOKEN` is absent or offline, without unhandled exceptions.
+   - Loaded once per session into `st.session_state["watchlist"]` (`@st.cache_data(ttl=60)`), re-synced on `[🔄 실시간 데이터 강제 새로고침]`, and outside-universe tickers saved in `watchlist` are automatically merged into the analyzed universe across PC and mobile sessions.
 
 ## 4. Two-Track 100-Point Scoring System (`scorer.py`)
 - **Track Classification**:
@@ -120,18 +126,18 @@ us-value-screener/
 - **Global UI System**:
   - `US Mega-Cap Screener` header with data timestamp and 1-click **`st.segmented_control`** navigation bar: **`시그널 보드` | `종목 상세` | `밸류·마진 비교`** (`st.session_state["active_view"]` & `["selected_ticker"]` synced).
   - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF export polish, and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`).
-- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, custom watchlist ticker input, and scoring category weight sliders (dynamically recomputing all scores, 5-stage distribution counts, and `Score_Breakdown`).
+- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, `+ 분석 티커 수동 추가 (유니버스 외)` input, and scoring category weight sliders (dynamically recomputing all scores, 5-stage distribution counts, and `Score_Breakdown`).
 - **Smart-Compressed Top Strategy Banner & Macro/Timing Strip**:
   - Always-visible wide **오늘의 투자 전략** banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `50%` / `30~50%` / `0%`, 1-line guidance, hover trigger explanation).
   - 1-line 10-chip **mini traffic-light strip** (hover tooltip shows current value, threshold, and interpretation) + `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`).
-- **View 1 — `시그널 보드` (3-Column Bento Summary + Actionable Cards)**:
+- **View 1 — `시그널 보드` (3-Column Bento Summary + Actionable & Persistent Watchlist Cards)**:
   - **Left**: 5-stage universe distribution tiles (`강력 분할매수`, `목표가 대기 (우량·저평가)`, `중립 · 보유`, `고평가 · 과열 주의`, `실적 하향 주의`) with hover criteria tooltips.
-  - **Center**: Clickable priority stock chips (`강력 분할매수`, else `상시 저평가 우량 Top 5`) opening `종목 상세` in 1 click.
+  - **Center**: Clickable priority stock chips (`★` marked when in Watchlist) + compact `⭐ 내 관심종목 바로가기` mini jump chips opening `종목 상세` in 1 click.
   - **Right**: Compact market summary mini panel (`1단계 거시 상태`, `S&P 500 52W 낙폭`, `VIX`, `S&P 500 RSI(14)`, `권장 매수 예산 %`).
-  - **Below**: Macro alert banners (`LOCK_DEFENSE` / `OVERHEATED_CAUTION`), Custom Watchlist cards, `강력 분할매수` cards, `상시 저평가 우량 Top 5` cards (with target entry prices & `[종목 상세 보기 →]`), and `실적 하향 주의` expander.
+  - **Below**: Macro alert banners, manual extra analysis cards, `🟢 강력 분할매수` cards, `👀 상시 저평가 우량 Top 5` cards, **dedicated `⭐ 관심종목 (N종목)` section** (duplicates with Buy/Top 5 preserved using section-prefixed widget keys, top-right `☆/★` `on_click` instant sync across all cards, `➕ 관심종목 빠른 추가 · 편집` multiselect/direct input bar, and cloud/local sync status caption), and `실적 하향 주의` expander.
 - **View 2 — `종목 상세` (`01` → `05` Institutional Flow)**:
-  - Ticker selector + `[← 시그널 보드]` + quick-jump anchor pills (`01 종합 판단` · `02 가치·퀄리티` · `03 차트·단기시점` · `04 재무제표` · `05 전망·AI진단`).
-  - **`01 종합 판단`**: Left card (badges, total score, 2×2 snapshot tiles including `52주 고점` & `VS S&P 500 (1Y)`, 5-stage horizontal position gauge, 0-second 2-sentence rule-based Korean summary harmonized with Section `05` 30d consensus divergence `🔴`/`🟢`/`🟠`) + Right card (`왜 이 점수인가`: 3 category progress bars + 9-item `Score_Breakdown` with hover scoring criteria distinguishing TTM/5Y growth vs Section `05` 30d/90d revisions).
+  - Ticker selector (`★` prefix for Watchlist tickers, pinned first) + `[← 시그널 보드]` + quick-jump anchor pills (`01 종합 판단` · `02 가치·퀄리티` · `03 차트·단기시점` · `04 재무제표` · `05 전망·AI진단`).
+  - **`01 종합 판단`**: Left card (header `[☆ 관심종목 추가]` / `[★ 관심종목]` toggle button, badges, total score, 2×2 snapshot tiles including `52주 고점` & `VS S&P 500 (1Y)`, 5-stage horizontal position gauge, 0-second 2-sentence rule-based Korean summary harmonized with Section `05` 30d consensus divergence `🔴`/`🟢`/`🟠`) + Right card (`왜 이 점수인가`: 3 category progress bars + 9-item `Score_Breakdown` with hover scoring criteria distinguishing TTM/5Y growth vs Section `05` 30d/90d revisions).
   - **`02 가치 · 퀄리티`**: Left Valuation card (`Forward PER` vs `5Y Median PER` hero banner + 8 tiles; auto-switches to `PBR` & `배당수익률` for Pure Financials) + Right Quality & Financial Health card (6 profitability + 3 health/buyback tiles with health tinting).
   - **`03 핵심 차트 3종 & 단기 차트 시점 요약`**: 3 interactive Plotly charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + compact Short-Term Entry Timing Summary Box (`BB(20,2) %B`, `종목 RSI(14)`, `MACD(12,26,9)`, `20일 평균 대비 거래량·양/음봉`, `5·20일선`, `실적 발표 D-Day`, plus automatic consensus-cut caveat if technical rebound `🟢`/`🟡` coincides with `05` 30d `🔴`).
   - **`04 재무제표 (표 항목 클릭 연동 차트)`**: Zero-extra-API structured tables from 7-day cached `SEC EDGAR XBRL` / `yfinance` statements with **`[연간 (5Y+TTM) | 분기별]`** and **`[손익계산서 | 현금흐름표]`** toggles. Left (62%) `st.dataframe` (`on_select="rerun"`, `selection_mode="single-row"`) bidirectionally synced with Right (38%) `st.pills` + Light/Dark-adaptive Plotly trend bar chart (`$B`/`$M`/`%`/`$` auto-scaled, bank omission of `Gross Profit`/`EBITDA`, `"-"` for missing `CAPEX`).
@@ -140,6 +146,6 @@ us-value-screener/
     - **Price vs Forward Estimate Revision Divergence Card**: `[30일 기준 | 90일 기준]` toggle, 7-way divergence verdict banner (with `.uv-tooltip` & 5-day spike `lag_warning` pill), 4 KPI tiles, 90-day normalized (`0.0%` at `-90d`) Plotly comparison chart (daily price % vs 5-point `FY2`/`FY1` EPS % + accumulated revenue % curve once `>= 14` trading days), 4-row (`이번 분기` · `다음 분기` · `FY1` · `FY2`) consensus table with header tooltips, and 30-day analyst upgrades/downgrades expander.
     - **News & On-Demand Gemini AI**: Recent headlines + `[🤖 Gemini AI 심층 진단 실행]` (5-part report including `③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단` covering both 30d & 90d horizons using fixed `gemini-4-neon`, cached 24h under `ai_report:v6:`).
 - **View 3 — `밸류·마진 비교` (Scoreboard & Sector Health Heatmap)**:
-  - Sector/Index/Track filters, CSV download (excluding internal dict/list breakdown columns), and **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch.
+  - Sector/Index/Track filters, **`⭐ 관심종목만 보기` toggle**, `★` watchlist prefix in table ticker columns, CSV download (excluding internal dict/list breakdown columns), and **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch.
   - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 할인율(%) < 0` (undervalued) with theme-safe emerald/coral RGBA fills.
   - Every column includes `st.column_config` `help` tooltips, row-click navigation opens `종목 상세`, and full column interpretation guide sits in a collapsible expander.

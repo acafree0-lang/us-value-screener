@@ -16,15 +16,19 @@ import macro_engine as _macro_mod
 import ai_analyst as _ai_mod
 import stock_engine as _stock_mod
 import scorer as _scorer_mod
+import watchlist_store as _wl_mod
 
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
 if (
     not hasattr(_config_mod, "RSI_PERIOD")
     or not hasattr(_config_mod, "get_github_repo")
+    or not hasattr(_config_mod, "normalize_github_repo")
     or getattr(_config_mod, "GEMINI_MODEL_NAME", "") != "gemini-4-neon"
     or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _config_mod = importlib.reload(_config_mod)
+if not hasattr(_wl_mod, "toggle_watchlist_cb") or not hasattr(_wl_mod, "init_watchlist_session"):
+    _wl_mod = importlib.reload(_wl_mod)
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
 if (
@@ -73,6 +77,13 @@ from stock_engine import (
     get_estimate_revision_data,
 )
 from universe import build_universe, parse_custom_tickers
+from watchlist_store import (
+    get_watchlist_meta,
+    init_watchlist_session,
+    normalize_watchlist_tickers,
+    set_watchlist_session,
+    toggle_watchlist_cb,
+)
 
 # ---------------------------------------------------------------------------
 # Page Configuration & Custom CSS
@@ -907,28 +918,143 @@ CUSTOM_CSS = """
         margin-top: 6px;
     }
 
-    /* Theme-Adaptive Stock Pick Cards */
-    .pick-card {
+    /* Theme-Adaptive Stock Pick Cards & Unified Container Cards */
+    .pick-card,
+    [class*="st-key-pcard_"] {
+        box-sizing: border-box;
+        overflow: visible !important;
+        border: 1px solid rgba(148, 163, 184, 0.24);
+        border-radius: 14px;
+        padding: 15px 17px;
+        margin-bottom: 12px;
+        background: var(--secondary-background-color);
+        color: var(--text-color);
+    }
+    .pick-card-buy,
+    [class*="st-key-pcard_buy_"] {
+        border-top: 4px solid #10b981 !important;
+        background: rgba(16, 185, 129, 0.06) !important;
+    }
+    .pick-card-watch,
+    [class*="st-key-pcard_watch_"] {
+        border-top: 4px solid #3b82f6 !important;
+        background: rgba(59, 130, 246, 0.06) !important;
+    }
+    [class*="st-key-pcard_fav_"] {
+        border-top: 4px solid #f59e0b !important;
+        background: rgba(245, 158, 11, 0.055) !important;
+    }
+    .pick-card-custom,
+    [class*="st-key-pcard_custom_"] {
+        border-top: 4px solid #8b5cf6 !important;
+        background: rgba(139, 92, 246, 0.06) !important;
+    }
+    [class*="st-key-det_summary_card_"] {
         box-sizing: border-box;
         overflow: visible !important;
         border: 1px solid rgba(148, 163, 184, 0.24);
         border-radius: 14px;
         padding: 16px 18px;
-        margin-bottom: 10px;
         background: var(--secondary-background-color);
         color: var(--text-color);
+        height: 100%;
     }
-    .pick-card-buy {
-        border-top: 4px solid #10b981;
-        background: rgba(16, 185, 129, 0.06);
+
+    /* Watchlist Star Toggle Buttons (★ Gold Registered vs ☆ Subtle Unregistered, Light & Dark Safe) */
+    [class*="st-key-wlstar_on_"] button,
+    [class*="st-key-wlstar_off_"] button {
+        min-height: 30px !important;
+        height: 30px !important;
+        padding: 2px 10px !important;
+        border-radius: 999px !important;
+        font-size: 0.78rem !important;
+        line-height: 1.1 !important;
+        white-space: nowrap !important;
+        transition: all 0.14s ease !important;
     }
-    .pick-card-watch {
-        border-top: 4px solid #3b82f6;
-        background: rgba(59, 130, 246, 0.06);
+    [class*="st-key-wlstar_on_"] button p,
+    [class*="st-key-wlstar_off_"] button p {
+        font-size: 0.78rem !important;
+        margin: 0 !important;
     }
-    .pick-card-custom {
-        border-top: 4px solid #f59e0b;
-        background: rgba(245, 158, 11, 0.07);
+    [class*="st-key-wlstar_on_"] button {
+        background: rgba(245, 158, 11, 0.18) !important;
+        border: 1.5px solid #F59E0B !important;
+        color: #F59E0B !important;
+        font-weight: 800 !important;
+        box-shadow: 0 2px 8px rgba(245, 158, 11, 0.16) !important;
+    }
+    [class*="st-key-wlstar_on_"] button p {
+        color: #F59E0B !important;
+        font-weight: 800 !important;
+    }
+    [class*="st-key-wlstar_on_"] button:hover {
+        background: rgba(245, 158, 11, 0.28) !important;
+        border-color: #d97706 !important;
+    }
+    [class*="st-key-wlstar_off_"] button {
+        background: rgba(148, 163, 184, 0.10) !important;
+        border: 1px solid rgba(148, 163, 184, 0.44) !important;
+        color: var(--text-color) !important;
+        font-weight: 650 !important;
+    }
+    [class*="st-key-wlstar_off_"] button p {
+        color: var(--text-color) !important;
+        opacity: 0.88;
+    }
+    [class*="st-key-wlstar_off_"] button:hover {
+        border-color: #F59E0B !important;
+        background: rgba(245, 158, 11, 0.12) !important;
+        color: #F59E0B !important;
+    }
+
+    /* Bento Mini Watchlist Jump Chips */
+    [class*="st-key-bento_wl_strip"] button {
+        min-height: 27px !important;
+        height: 27px !important;
+        padding: 1px 9px !important;
+        border-radius: 999px !important;
+        font-size: 0.74rem !important;
+        font-weight: 750 !important;
+        background: rgba(245, 158, 11, 0.13) !important;
+        border: 1px solid rgba(245, 158, 11, 0.48) !important;
+        color: var(--text-color) !important;
+    }
+    [class*="st-key-bento_wl_strip"] button p {
+        font-size: 0.74rem !important;
+        font-weight: 750 !important;
+    }
+    [class*="st-key-bento_wl_strip"] button:hover {
+        background: rgba(245, 158, 11, 0.24) !important;
+        border-color: #F59E0B !important;
+    }
+
+    /* 5-Stage Verdict Mini Pill inside Cards */
+    .stage5-pill {
+        display: inline-block;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.72rem;
+        font-weight: 750;
+        margin-left: 6px;
+        vertical-align: middle;
+        border: 1px solid rgba(148, 163, 184, 0.34);
+        background: rgba(148, 163, 184, 0.14);
+        color: var(--text-color);
+    }
+    .stage5-green { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.44); }
+    .stage5-blue { background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.42); }
+    .stage5-gray { background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.34); }
+    .stage5-amber { background: rgba(245, 158, 11, 0.17); border-color: rgba(245, 158, 11, 0.46); }
+    .stage5-red { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.46); }
+
+    .wl-sync-caption {
+        text-align: right;
+        font-size: 0.75rem;
+        font-weight: 600;
+        color: var(--text-color);
+        opacity: 0.76;
+        margin: 4px 2px 6px 0;
     }
     .pick-header-row {
         display: flex;
@@ -2894,18 +3020,19 @@ with st.sidebar:
         clear_all_cache()
         reset_unavailable_models()
         st.cache_data.clear()
+        init_watchlist_session(force_refresh=True)
         st.session_state["ai_reports"] = {}
         st.session_state["_force_counter"] += 1
         st.session_state["_trigger_hard_refresh"] = True
         st.rerun()
 
     st.divider()
-    st.markdown("### ➕ 관심 티커 수동 추가")
+    st.markdown("### ➕ 분석 티커 수동 추가 (유니버스 외)")
     custom_tickers_input = st.text_input(
         "티커 입력 (쉼표 구분, Enter 또는 적용 클릭)",
         key="custom_tickers_raw",
-        placeholder="예: AVGO, AZN, WFC, NKE",
-        help="기본 45개 유니버스 포함 종목(예: AVGO)이나 외부 미국 주식(예: NKE)을 입력하면 시그널 보드 최상단에 전용 진단 카드가 즉시 표시되고 종목 상세 기본 종목으로 선택됩니다.",
+        placeholder="예: NKE, TSM, SNOW, DIS",
+        help="기본 45개 유니버스 외 미국 주식을 임시 분석 대상에 추가합니다. 영구 보관은 카드 우측 상단의 ☆ 버튼을 눌러 ⭐ 관심종목에 등록하세요.",
     )
     btn_apply_col, btn_clear_col = st.columns(2)
     with btn_apply_col:
@@ -2927,9 +3054,21 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Load Macro + Stock Universe Data
+# Load Persistent Watchlist + Macro + Stock Universe Data
 # ---------------------------------------------------------------------------
 hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
+persistent_watchlist: list[str] = init_watchlist_session(force_refresh=bool(hard_refresh_now))
+persistent_wl_set: set[str] = set(persistent_watchlist)
+watchlist_sync_meta: dict[str, Any] = get_watchlist_meta()
+
+manual_custom_tickers = parse_custom_tickers(custom_tickers_input)
+manual_custom_set = set(manual_custom_tickers)
+
+# Only pass outside-base tickers into `load_core_screener_data` cache key so toggling ☆/★ on base-45 stocks hits 0ms cache!
+known_base_set: set[str] = st.session_state.get("_known_base_tickers", set())
+extra_wl_for_universe = [t for t in persistent_watchlist if t not in known_base_set]
+merged_extra_tickers = sorted(set(manual_custom_tickers) | set(extra_wl_for_universe))
+merged_extra_str = ",".join(merged_extra_tickers)
 
 with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터를 분석 중입니다..."):
     macro_dash = _macro_mod.get_macro_dashboard(force_refresh=hard_refresh_now)
@@ -2938,9 +3077,13 @@ with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터�
         _macro_mod = importlib.reload(_macro_mod)
         macro_dash = _macro_mod.get_macro_dashboard(force_refresh=True)
     metrics_df, histories_map = load_core_screener_data(
-        custom_tickers_str=custom_tickers_input,
+        custom_tickers_str=merged_extra_str,
         force_flag=st.session_state["_force_counter"],
     )
+    if not metrics_df.empty and "Index_Tag" in metrics_df.columns:
+        st.session_state["_known_base_tickers"] = set(
+            metrics_df.loc[metrics_df["Index_Tag"] != "CUSTOM", "Ticker"].astype(str).tolist()
+        )
     scored_df = score_universe(
         metrics_df,
         custom_weights={"quality": w_quality, "valuation": w_valuation, "timing": w_timing},
@@ -2949,10 +3092,10 @@ with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터�
 if hard_refresh_now:
     st.session_state["_trigger_hard_refresh"] = False
 
-user_watchlist = parse_custom_tickers(custom_tickers_input)
-user_watchlist_set = set(user_watchlist)
+user_watchlist = manual_custom_tickers
+user_watchlist_set = manual_custom_set
 
-# Auto-focus `종목 상세` selector onto newly added user watchlist ticker
+# Auto-focus `종목 상세` selector onto newly typed manual analysis ticker
 prev_wl = st.session_state.get("_last_watchlist_tuple", ())
 if tuple(user_watchlist) != prev_wl:
     new_added = [t for t in user_watchlist if t not in prev_wl]
@@ -2990,10 +3133,10 @@ if user_watchlist:
                 invalid_syms.append(sym)
             else:
                 r0 = sub_r.iloc[0]
-                origin = "신규 추가" if r0["Index_Tag"] == "CUSTOM" else f"기본 유니버스({r0['Index_Tag']})"
+                origin = "유니버스 외 추가" if r0["Index_Tag"] == "CUSTOM" else f"기본 유니버스({r0['Index_Tag']})"
                 matched_lines.append(f"- **{sym}**: {origin} · **{int(r0['Rank'])}위** ({r0['Total_Score']:.1f}점)")
         if matched_lines:
-            st.success("⭐ **관심 티커 반영됨 (시그널 보드 표시)**\n" + "\n".join(matched_lines))
+            st.success("🔍 **수동 분석 티커 반영됨**\n" + "\n".join(matched_lines))
         if invalid_syms:
             st.warning(f"⚠️ 시세 미확인 티커: `{', '.join(invalid_syms)}`")
 
@@ -3005,9 +3148,10 @@ with st.sidebar:
         gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` (고정)"
     else:
         gemini_line = "🤖 Gemini 모델: ⚠️ `GEMINI_API_KEY` 미설정"
+    wl_mode_short = "GitHub 동기화" if watchlist_sync_meta.get("sync_mode") == "github" else "로컬 저장"
     st.caption(
-        f"📦 유니버스: **{len(scored_df)}개 종목** | SQLite 활성 캐시: **{cache_stats['active_entries']}건**\n\n"
-        f"{gemini_line}\n\n"
+        f"📦 유니버스: **{len(scored_df)}개 종목** | ⭐ 관심종목: **{len(persistent_watchlist)}개** ({wl_mode_short})\n\n"
+        f"🗄️ SQLite 활성 캐시: **{cache_stats['active_entries']}건** | {gemini_line}\n\n"
         f"🕒 매크로 기준시각(UTC): `{str(macro_dash.get('fetched_at', ''))[:19].replace('T', ' ')}`"
     )
 
@@ -3377,16 +3521,21 @@ with st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 
                 )
 
 
+_STAGE5_BADGE_MAP: dict[str, tuple[str, str, str]] = {
+    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "펀더멘털 55/80점+ &amp; 목표 매수가(200일선 아래·볼린저 하단) 도달"),
+    "QUALITY_WATCH": ("🔵 목표가 대기", "stage5-blue", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
+    "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-gray", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
+    "OVERVALUED_HOT": ("🟠 고평가 · 과열 주의", "stage5-amber", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간"),
+    "EARNINGS_WARNING": ("⚠️ 실적 하향 주의", "stage5-red", "매출 역성장·마진 하락·선행 EPS 하향 동반으로 매수 추천 제외"),
+}
+
+
 def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
-    """Render an actionable pick, watchlist, or custom ticker card with tooltips, 1-click detail button, and AI button."""
+    """Render an actionable pick, Top 5, persistent watchlist, or custom card with section-prefixed unique widget keys."""
+    section_prefix = str(key_prefix)
     sym = str(row["Ticker"])
     track = str(row["Track"])
-    if card_kind == "buy":
-        card_cls = "pick-card-buy"
-    elif card_kind == "custom":
-        card_cls = "pick-card-custom"
-    else:
-        card_cls = "pick-card-watch"
+    is_starred = sym in persistent_wl_set
 
     if track == "Financial":
         sec_val_text = (
@@ -3400,6 +3549,14 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             f"(5Y 중앙 {_fmt_num(row.get('EV_EBITDA_5Y_Median'), suffix='x')}, 할인율 {_fmt_signed_pct(row.get('EV_EBITDA_5Y_Discount_Pct'))})"
         )
         sec_tip = "기업가치(EV) 대비 현금영업이익(EBITDA) 배수로, 일회성 순이익 왜곡 없이 실제 현금창출력을 5년 중앙값과 비교합니다."
+
+    bucket_code = str(row.get("Bento_Bucket") or classify_bento_bucket(row))
+    st5_lbl, st5_cls, st5_tip = _STAGE5_BADGE_MAP.get(bucket_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
+    stage5_pill_html = _tip_html(
+        f'<span class="stage5-pill {st5_cls}">{_esc_tip(st5_lbl)}</span>',
+        f"<b>5단계 판정</b><br/>{st5_tip}",
+        align="left",
+    )
 
     rank_badge = (
         f"전체 {int(row['Rank'])}위 · {_display_signal(row.get('Action_Signal', ''))}"
@@ -3424,83 +3581,109 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     )
     sec_label_tip = _tip_html("<b>보조 가치지표</b>", sec_tip, align="right")
 
-    _render_html(
-        f"""
-        <div class="pick-card {card_cls}">
-            <div class="pick-header-row">
-                <div style="min-width:0; flex:1 1 220px;">
-                    <span class="pick-ticker">{_esc_tip(sym)}</span>
-                    <span class="pick-company">{_esc_tip(row.get('Company', ''))}</span>
+    with st.container(key=f"pcard_{card_kind}_{section_prefix}_{sym}"):
+        hdr_left_col, hdr_right_col = st.columns([1.62, 0.98], vertical_alignment="top")
+        with hdr_left_col:
+            _render_html(
+                f"""
+                <div>
+                    <div>
+                        <span class="pick-ticker">{_esc_tip(sym)}</span>
+                        <span class="pick-company">{_esc_tip(row.get('Company', ''))}</span>
+                        {stage5_pill_html}
+                    </div>
                     <div class="pick-meta">
                         {_esc_tip(row.get('Sector', ''))} · {track_kr} · 지수: <b>{_esc_tip(row.get('Index_Tag', ''))}</b> · <b>{_esc_tip(rank_badge)}</b>
                     </div>
                     {macro_alloc_html}
                 </div>
-                <div class="pick-score-box">
+                """
+            )
+        with hdr_right_col:
+            star_state_tag = "on" if is_starred else "off"
+            with st.container(
+                key=f"wlstar_{star_state_tag}_{section_prefix}_{sym}",
+                horizontal=True,
+                horizontal_alignment="right",
+            ):
+                st.button(
+                    "★ 관심" if is_starred else "☆ 관심",
+                    key=f"wl_btn_{section_prefix}_{sym}",
+                    on_click=toggle_watchlist_cb,
+                    args=(sym,),
+                    help="관심종목 해제 (클릭 시 목록에서 제거)" if is_starred else "관심종목 추가 (PC·모바일 영구 동기화)",
+                    width="content",
+                )
+            _render_html(
+                f"""
+                <div class="pick-score-box" style="margin-top:4px;">
                     <div class="pick-score">{row['Total_Score']:.1f}점</div>
                     <div class="pick-score-sub uv-num">
                         우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 매수가 근접 {row['Timing_Score']:.1f}/20
                     </div>
                 </div>
-            </div>
+                """
+            )
+
+        _render_html(
+            f"""
             <div class="pick-grid">
                 <div>💰 <b>현재 주가:</b> {_fmt_num(row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(row.get('Display_YTD_Pct', row.get('Perf_YTD_Pct')))})</div>
                 <div>📉 <b>현재 위치:</b> 200일선 대비 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))} | 밴드 위치(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</div>
                 <div>📊 {per_label_tip}: 현재 {_fmt_num(row.get('Current_PER'), suffix='배')} (5Y {_fmt_num(row.get('PER_5Y_Median'), suffix='배')}, 할인율 <b>{_fmt_signed_pct(row.get('PER_5Y_Discount_Pct'))}</b>)</div>
                 <div>🏢 {sec_label_tip}: {_esc_tip(sec_val_text)}</div>
             </div>
-            <div class="target-box">
+            <div class="target-box" style="margin-bottom:8px;">
                 🎯 <b>목표 매수가:</b>
                 ① 200일선 <b>{_fmt_num(row.get('Target_SMA200'), prefix='$')}</b> &nbsp;|&nbsp;
                 ② 볼린저(40,2) 하단 <b>{_fmt_num(row.get('Target_BB40_Lower'), prefix='$')}</b>
                 &nbsp;(동시 충족가: <b>{_fmt_num(row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>, 현재가 대비 {_fmt_signed_pct(row.get('Distance_To_Trigger_Pct'))})
             </div>
-        </div>
-        """
-    )
-
-    btn_detail_col, btn_ai_col = st.columns([1.0, 1.35])
-    with btn_detail_col:
-        st.button(
-            "종목 상세 보기 →",
-            key=f"detail_btn_{key_prefix}_{sym}",
-            on_click=_navigate_to_ticker,
-            args=(sym,),
-            width="stretch",
+            """
         )
-    with btn_ai_col:
-        run_ai = st.button(
-            f"🤖 {sym} AI 하락 원인 & 리스크 진단",
-            key=f"ai_btn_{key_prefix}_{sym}",
-            width="stretch",
-        )
-    if run_ai:
-        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표 및 추정치 괴리를 분석 중입니다..."):
-            card_p_df = histories_map.get(sym, {}).get("price_df", pd.DataFrame())
-            card_rev_data = get_estimate_revision_data(
-                ticker=sym,
-                price_df=card_p_df,
-                stock_row=row,
-            )
-            card_short_timing = build_short_term_timing_summary(
-                ticker=sym,
-                price_df=card_p_df,
-                stock_row=row,
-                macro_dash=macro_dash,
-                rev_data=card_rev_data,
-            )
-            st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(
-                row,
-                macro_context=macro_dash,
-                short_term_timing=card_short_timing,
-                estimate_revision=card_rev_data,
-            )
 
-    if sym in st.session_state["ai_reports"]:
-        rep = st.session_state["ai_reports"][sym]
-        cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
-        with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 ({rep.get('model_used') or 'N/A'} · {cache_tag})", expanded=True):
-            st.markdown(rep["markdown"])
+        btn_detail_col, btn_ai_col = st.columns([1.0, 1.35])
+        with btn_detail_col:
+            st.button(
+                "종목 상세 보기 →",
+                key=f"detail_btn_{section_prefix}_{sym}",
+                on_click=_navigate_to_ticker,
+                args=(sym,),
+                width="stretch",
+            )
+        with btn_ai_col:
+            run_ai = st.button(
+                f"🤖 {sym} AI 하락 원인 & 리스크 진단",
+                key=f"ai_btn_{section_prefix}_{sym}",
+                width="stretch",
+            )
+        if run_ai:
+            with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표 및 추정치 괴리를 분석 중입니다..."):
+                card_p_df = histories_map.get(sym, {}).get("price_df", pd.DataFrame())
+                card_rev_data = get_estimate_revision_data(
+                    ticker=sym,
+                    price_df=card_p_df,
+                    stock_row=row,
+                )
+                card_short_timing = build_short_term_timing_summary(
+                    ticker=sym,
+                    price_df=card_p_df,
+                    stock_row=row,
+                    macro_dash=macro_dash,
+                    rev_data=card_rev_data,
+                )
+                st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(
+                    row,
+                    macro_context=macro_dash,
+                    short_term_timing=card_short_timing,
+                    estimate_revision=card_rev_data,
+                )
+
+        if sym in st.session_state["ai_reports"]:
+            rep = st.session_state["ai_reports"][sym]
+            cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
+            with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 ({rep.get('model_used') or 'N/A'} · {cache_tag})", expanded=True):
+                st.markdown(rep["markdown"])
 
 
 # ===========================================================================
@@ -3613,15 +3796,34 @@ if active_view == "시그널 보드":
                 p_sym = str(pr["Ticker"])
                 p_score = float(pr["Total_Score"])
                 p_sig_short = "강력" if "강력 분할매수" in str(pr["Action_Signal"]) else "대기"
+                star_prefix = "★ " if p_sym in persistent_wl_set else ""
                 with chip_cols[idx % 2]:
                     st.button(
-                        f"{p_sym} {p_score:.0f}점",
+                        f"{star_prefix}{p_sym} {p_score:.0f}점",
                         key=f"bento_chip_{p_sym}",
                         on_click=_navigate_to_ticker,
                         args=(p_sym,),
                         help=f"{pr.get('Company', p_sym)} · {p_sig_short} · 우량 {pr['Quality_Score']:.1f} / 저평가 {pr['Valuation_Score']:.1f} / 매수가근접 {pr['Timing_Score']:.1f}",
                         width="stretch",
                     )
+
+        if persistent_watchlist:
+            _render_html(
+                '<div style="font-size:0.74rem;font-weight:750;opacity:0.84;margin:8px 0 4px 2px;">'
+                f'⭐ 내 관심종목 바로가기 ({len(persistent_watchlist)})'
+                '</div>'
+            )
+            with st.container(key="bento_wl_strip", horizontal=True):
+                for w_sym in persistent_watchlist:
+                    if w_sym in valid_ticker_set:
+                        st.button(
+                            f"★ {w_sym}",
+                            key=f"bento_wl_jump_{w_sym}",
+                            on_click=_navigate_to_ticker,
+                            args=(w_sym,),
+                            help=f"{w_sym} 종목 상세 화면으로 바로 이동",
+                            width="content",
+                        )
 
     with b_col_right:
         macro_short_kr = {"GREEN": "🟢 양호", "YELLOW": "🟡 주의 (50%)", "RED": "🔴 위험 (중단)"}.get(macro_status, "🟢 양호")
@@ -3662,15 +3864,15 @@ if active_view == "시그널 보드":
         user_cards_df["_wl_order"] = user_cards_df["Ticker"].map(order_map)
         user_cards_df = user_cards_df.sort_values("_wl_order")
 
-        _render_html(f'<div class="tier-header"><div class="tier-title">⭐ 내 관심 티커 실시간 진단 ({len(user_cards_df)}종목)</div></div>')
-        st.caption("사이드바에 직접 입력하신 관심 종목의 실시간 점수·5년 평균 대비 할인율·목표 매수가입니다.")
+        _render_html(f'<div class="tier-header"><div class="tier-title">🔍 수동 추가 분석 종목 ({len(user_cards_df)}종목)</div></div>')
+        st.caption("사이드바에 직접 입력하신 분석 종목입니다. 우측 상단의 ☆ 버튼을 누르면 아래 ⭐ 관심종목에 영구 저장됩니다.")
         if user_cards_df.empty:
             st.warning("입력하신 티커의 시세 데이터를 찾을 수 없습니다. 미국 상장 티커 심볼(예: AVGO, NKE, BRK-B)을 확인해 주세요.")
         else:
             u_cols = st.columns(2)
             for idx, (_, u_row) in enumerate(user_cards_df.iterrows()):
                 with u_cols[idx % 2]:
-                    _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="usr")
+                    _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="custom")
 
     _render_html(f'<div class="tier-header"><div class="tier-title">🟢 강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)</div></div>')
     st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 200일선 아래이면서 볼린저밴드(40,2) 하단(%B ≤ 0.15) 도달")
@@ -3684,7 +3886,7 @@ if active_view == "시그널 보드":
         sb_cols = st.columns(2)
         for idx, (_, sb_row) in enumerate(strong_buys_df.iterrows()):
             with sb_cols[idx % 2]:
-                _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="sb")
+                _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="buy")
 
     _render_html('<div class="tier-header" style="margin-top:20px;"><div class="tier-title">👀 상시 저평가 우량주 Top 5 — 목표 매수가 대기</div></div>')
     st.caption("선정 기준: 아직 목표 매수가에 도달하지 않은 우량 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목과 목표 매수가입니다.")
@@ -3695,7 +3897,88 @@ if active_view == "시그널 보드":
         wl_cols = st.columns(2)
         for idx, (_, wl_row) in enumerate(watchlist_df.iterrows()):
             with wl_cols[idx % 2]:
-                _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="wl")
+                _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="top5")
+
+    # -----------------------------------------------------------------------
+    # Dedicated Persistent Watchlist Section (⭐ 관심종목 — Duplicates Allowed)
+    # -----------------------------------------------------------------------
+    fav_cards_df = scored_df[
+        scored_df["Ticker"].isin(persistent_wl_set) & scored_df["Close"].notna()
+    ].copy()
+    if not fav_cards_df.empty:
+        fav_order_map = {sym: idx for idx, sym in enumerate(persistent_watchlist)}
+        fav_cards_df["_fav_order"] = fav_cards_df["Ticker"].map(fav_order_map)
+        fav_cards_df = fav_cards_df.sort_values("_fav_order")
+
+    _render_html(
+        f'<div class="tier-header" style="margin-top:22px;">'
+        f'<div class="tier-title">⭐ 관심종목 ({len(persistent_watchlist)}종목)</div>'
+        f'</div>'
+    )
+    st.caption("카드 우측 상단의 ☆/★ 버튼이나 아래 빠른 편집기에서 등록한 관심종목입니다 (강력 분할매수·Top 5 포함 종목도 이곳에 함께 표시됩니다).")
+
+    if not persistent_watchlist:
+        _render_html(
+            '<div class="uv-card" style="margin-bottom:8px;">'
+            '<div class="auto-comm-box">종목 카드 우측 상단의 ☆ 버튼을 누르거나 아래 선택기에서 관심종목을 추가해 보세요.</div>'
+            '</div>'
+        )
+
+    all_editor_opts: list[str] = list(
+        dict.fromkeys([*scored_df["Ticker"].astype(str).tolist(), *persistent_watchlist])
+    )
+    editor_label_map: dict[str, str] = {
+        str(r["Ticker"]): f"{r['Ticker']} — {r.get('Company', r['Ticker'])} (#{int(r['Rank'])}위 · {float(r['Total_Score']):.1f}점)"
+        for _, r in scored_df.iterrows()
+    }
+    if "wl_quick_editor_ms" not in st.session_state:
+        st.session_state["wl_quick_editor_ms"] = [t for t in persistent_watchlist if t in set(all_editor_opts)]
+
+    def _on_wl_quick_editor_change() -> None:
+        picked_list = st.session_state.get("wl_quick_editor_ms", [])
+        set_watchlist_session(picked_list)
+
+    def _on_wl_direct_add() -> None:
+        raw_add = str(st.session_state.get("wl_direct_add_input", "") or "").strip()
+        add_syms = normalize_watchlist_tickers(raw_add)
+        if add_syms:
+            merged_wl = list(dict.fromkeys([*st.session_state.get("watchlist", []), *add_syms]))
+            set_watchlist_session(merged_wl)
+            st.session_state.pop("wl_quick_editor_ms", None)
+        st.session_state["wl_direct_add_input"] = ""
+
+    with st.expander("➕ 관심종목 빠른 추가 · 편집", expanded=(len(persistent_watchlist) == 0)):
+        st.multiselect(
+            "분석 유니버스 종목 검색 및 다중 선택 (선택·해제 즉시 동기화)",
+            options=all_editor_opts,
+            key="wl_quick_editor_ms",
+            on_change=_on_wl_quick_editor_change,
+            format_func=lambda t: editor_label_map.get(t, f"{t} (유니버스 외 추가 종목)"),
+            placeholder="티커 또는 기업명 검색 (예: NVDA, MSFT, AVGO, JPM...)",
+        )
+        da_col1, da_col2 = st.columns([2.6, 0.9], vertical_alignment="bottom")
+        with da_col1:
+            st.text_input(
+                "유니버스 외 미국 티커 직접 추가 (쉼표 구분)",
+                key="wl_direct_add_input",
+                placeholder="예: NKE, TSM, BRK-B",
+            )
+        with da_col2:
+            st.button("⭐ 관심종목 추가", key="wl_direct_add_btn", on_click=_on_wl_direct_add, width="stretch")
+
+    if persistent_watchlist:
+        missing_fav = [t for t in persistent_watchlist if t not in set(fav_cards_df["Ticker"].tolist())]
+        if missing_fav:
+            st.warning(f"⚠️ 시세를 불러오지 못한 관심종목 티커: `{', '.join(missing_fav)}`")
+        if not fav_cards_df.empty:
+            fav_cols = st.columns(2)
+            for idx, (_, fav_row) in enumerate(fav_cards_df.iterrows()):
+                with fav_cols[idx % 2]:
+                    _render_stock_recommendation_card(fav_row, card_kind="fav", key_prefix="watch")
+
+    _render_html(
+        f'<div class="wl-sync-caption">{_esc_tip(watchlist_sync_meta.get("status_caption", ""))}</div>'
+    )
 
     if not warnings_df.empty:
         with st.expander(f"⚠️ 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
@@ -3727,7 +4010,7 @@ elif active_view == "밸류·마진 비교":
     elif is_buy_locked:
         st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
 
-    top_ctrl1, top_ctrl2 = st.columns([2.2, 1.0], vertical_alignment="center")
+    top_ctrl1, top_ctrl_wl, top_ctrl2 = st.columns([1.85, 1.05, 1.0], vertical_alignment="center")
     with top_ctrl1:
         board_mode = st.segmented_control(
             "보기 모드",
@@ -3739,6 +4022,13 @@ elif active_view == "밸류·마진 비교":
         )
     if not board_mode:
         board_mode = "섹터별 밸류·마진 비교"
+    with top_ctrl_wl:
+        only_watchlist_mode = st.toggle(
+            f"⭐ 관심종목만 보기 ({len(persistent_watchlist)})",
+            value=False,
+            key="vm_only_watchlist_toggle",
+            help="활성화하면 등록된 ★ 관심종목만 필터링하여 비교합니다.",
+        )
 
     f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.3, 2.1, 1.2])
     all_sectors = sorted(scored_df["Sector"].dropna().unique().tolist())
@@ -3753,7 +4043,12 @@ elif active_view == "밸류·마진 비교":
     with f_col1:
         sel_sectors = st.multiselect("섹터 필터", options=all_sectors, default=all_sectors)
     with f_col2:
-        idx_filter_opts = ["전체", "⭐ 내 관심 티커", "BOTH", "SP500", "NDX100", "CUSTOM"] if user_watchlist else ["전체", "BOTH", "SP500", "NDX100", "CUSTOM"]
+        idx_filter_opts = ["전체"]
+        if persistent_watchlist:
+            idx_filter_opts.append("★ 관심종목")
+        if user_watchlist:
+            idx_filter_opts.append("🔍 수동 분석 티커")
+        idx_filter_opts.extend(["BOTH", "SP500", "NDX100", "CUSTOM"])
         sel_index = st.selectbox("소속 지수 필터", options=idx_filter_opts)
     with f_col3:
         sel_signals = st.multiselect(
@@ -3769,12 +4064,17 @@ elif active_view == "밸류·마진 비교":
     filtered_df = scored_df[
         scored_df["Sector"].isin(sel_sectors) & scored_df["Action_Signal"].isin(sel_signals)
     ].copy()
-    if sel_index == "⭐ 내 관심 티커":
+    if only_watchlist_mode or sel_index == "★ 관심종목":
+        filtered_df = filtered_df[filtered_df["Ticker"].isin(persistent_wl_set)]
+    elif sel_index == "🔍 수동 분석 티커":
         filtered_df = filtered_df[filtered_df["Ticker"].isin(user_watchlist_set)]
     elif sel_index != "전체":
         filtered_df = filtered_df[filtered_df["Index_Tag"] == sel_index]
     if sel_track != "전체":
         filtered_df = filtered_df[filtered_df["Track"] == sel_track]
+
+    if only_watchlist_mode and not persistent_watchlist:
+        st.info("현재 등록된 ⭐ 관심종목이 없습니다. `01 시그널 보드` 또는 `02 종목 상세`에서 ☆ 버튼을 눌러 관심종목을 추가해 보세요.")
 
     csv_bytes = filtered_df.drop(columns=["Score_Details", "Score_Breakdown"], errors="ignore").to_csv(index=False).encode("utf-8-sig")
     with top_ctrl2:
@@ -3822,7 +4122,9 @@ elif active_view == "밸류·마진 비교":
         vm_df = filtered_df.copy().reset_index(drop=True)
         vm_display = pd.DataFrame(
             {
-                "종목": vm_df["Ticker"].astype(str),
+                "종목": vm_df["Ticker"].astype(str).map(
+                    lambda t: f"★ {t}" if t in persistent_wl_set else t
+                ),
                 "섹터/트랙": vm_df.apply(
                     lambda r: f"{r['Sector']} ({'금융' if r['Track'] == 'Financial' else '일반'})",
                     axis=1,
@@ -3953,6 +4255,10 @@ elif active_view == "밸류·마진 비교":
             "Rev_YoY_Pct",
         ]
         view_df = sb_src_df[[c for c in board_cols if c in sb_src_df.columns]].copy()
+        if "Ticker" in view_df.columns:
+            view_df["Ticker"] = view_df["Ticker"].astype(str).map(
+                lambda t: f"★ {t}" if t in persistent_wl_set else t
+            )
         if "Action_Signal" in view_df.columns:
             view_df["Action_Signal"] = view_df["Action_Signal"].map(_display_signal)
 
@@ -4114,7 +4420,8 @@ elif active_view == "밸류·마진 비교":
 # ===========================================================================
 else:
     base_ticker_options = scored_df["Ticker"].tolist()
-    pinned_first = [t for t in user_watchlist if t in set(base_ticker_options)]
+    pinned_order = list(dict.fromkeys([*persistent_watchlist, *user_watchlist]))
+    pinned_first = [t for t in pinned_order if t in set(base_ticker_options)]
     remaining_opts = [t for t in base_ticker_options if t not in set(pinned_first)]
     ticker_options = pinned_first + remaining_opts
 
@@ -4124,7 +4431,7 @@ else:
 
     option_labels = {
         r["Ticker"]: (
-            f"{'⭐ ' if r['Ticker'] in user_watchlist_set else ''}"
+            f"{'★ ' if r['Ticker'] in persistent_wl_set else ('🔍 ' if r['Ticker'] in user_watchlist_set else '')}"
             f"{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 | {_display_signal(r['Action_Signal'])})"
         )
         for _, r in scored_df.iterrows()
@@ -4250,11 +4557,14 @@ else:
 
         auto_comment = generate_rule_based_commentary(sel_row, rev_data=sel_rev_data)
         comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"
+        sel_is_starred = selected_ticker in persistent_wl_set
+        det_star_state = "on" if sel_is_starred else "off"
 
-        _render_html(
-            f"""
-            <div class="uv-card" style="height:100%;">
-                <div class="det-head-row">
+        with st.container(key=f"det_summary_card_{selected_ticker}"):
+            dh_info_col, dh_right_col = st.columns([1.32, 1.08], vertical_alignment="top")
+            with dh_info_col:
+                _render_html(
+                    f"""
                     <div>
                         <div class="det-ticker">{_esc_tip(selected_ticker)}</div>
                         <div class="det-company">{_esc_tip(sel_row.get('Company', selected_ticker))}</div>
@@ -4264,11 +4574,33 @@ else:
                             <span class="det-tag">{_esc_tip(_display_signal(sel_row.get('Action_Signal')))}</span>
                         </div>
                     </div>
-                    <div>
+                    """
+                )
+            with dh_right_col:
+                with st.container(
+                    key=f"wlstar_{det_star_state}_detail_{selected_ticker}",
+                    horizontal=True,
+                    horizontal_alignment="right",
+                ):
+                    st.button(
+                        "★ 관심종목" if sel_is_starred else "☆ 관심종목 추가",
+                        key=f"wl_btn_detail_{selected_ticker}",
+                        on_click=toggle_watchlist_cb,
+                        args=(selected_ticker,),
+                        help="관심종목 해제" if sel_is_starred else "관심종목에 추가 (PC·모바일 영구 동기화)",
+                        width="content",
+                    )
+                _render_html(
+                    f"""
+                    <div style="margin-top:5px;">
                         <div class="det-score-big uv-num">{float(sel_row['Total_Score']):.1f} <span style="font-size:0.88rem;opacity:0.70;">/ 100점</span></div>
                         <div class="det-score-sub uv-num">종합 #{int(sel_row['Rank'])}위 · Q {float(sel_row['Quality_Score']):.1f} · V {float(sel_row['Valuation_Score']):.1f} · T {float(sel_row['Timing_Score']):.1f}</div>
                     </div>
-                </div>
+                    """
+                )
+
+            _render_html(
+                f"""
                 <div class="snap-grid-4">{tile_price}{tile_mcap}{tile_52w}{tile_vs}</div>
                 <div class="pos-gauge-wrap">
                     <div class="pos-gauge-lbl">5단계 투자 위치 게이지</div>
@@ -4278,9 +4610,8 @@ else:
                     <div class="auto-comm-tag">💡 0초 룰 기반 핵심 요약 (AI 실행 전 즉시 확인)</div>
                     <div>{_esc_tip(auto_comment)}</div>
                 </div>
-            </div>
-            """
-        )
+                """
+            )
 
     with j_right:
         q_val = float(sel_row["Quality_Score"])

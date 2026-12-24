@@ -33,6 +33,8 @@ Thumbs.db
 .idea/
 *.log
 
-# Accumulated estimate snapshot branch worktree & local CSV (stored on `data-history` branch only)
+# Accumulated estimate snapshot branch worktree & local data caches (remote lives on `data-history` branch only)
 _data_history/
 data/estimate_snapshots.csv
+data/local_watchlist.json
+data/watchlist.json

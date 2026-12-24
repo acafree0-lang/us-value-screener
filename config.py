@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import os
+import re
+import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -64,17 +67,79 @@ def get_edgar_identity() -> str | None:
 DEFAULT_GITHUB_REPO: str = "acafree0-lang/us-value-screener"
 ESTIMATE_HISTORY_BRANCH: str = "data-history"
 ESTIMATE_HISTORY_CSV_RELPATH: str = "data/estimate_snapshots.csv"
+WATCHLIST_JSON_RELPATH: str = "data/watchlist.json"
+
+
+def normalize_github_repo(raw_repo: str | None) -> str:
+    """Normalize `owner/repo` from full HTTPS/SSH GitHub URLs, `.git` suffixes, or surrounding whitespace."""
+    if not raw_repo:
+        return ""
+    s = str(raw_repo).strip().strip("\"'").strip()
+    if not s:
+        return ""
+
+    # Handle SSH remotes like `git@github.com:owner/repo.git`
+    ssh_match = re.match(r"^git@[^:]+:([^\s]+)$", s, flags=re.IGNORECASE)
+    if ssh_match:
+        s = ssh_match.group(1)
+    else:
+        # Handle HTTPS/HTTP or bare domain prefixes like `https://github.com/owner/repo.git`
+        s = re.sub(r"^https?://[^/]+/", "", s, flags=re.IGNORECASE)
+        s = re.sub(r"^github\.com[:/]", "", s, flags=re.IGNORECASE)
+
+    s = s.split("?", 1)[0].split("#", 1)[0].strip().strip("/")
+    if s.lower().endswith(".git"):
+        s = s[:-4].strip("/")
+
+    parts = [p.strip() for p in s.split("/") if p.strip()]
+    if len(parts) >= 2:
+        owner, repo = parts[0], parts[1]
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", owner) and re.fullmatch(r"[A-Za-z0-9_.-]+", repo):
+            return f"{owner}/{repo}"
+    return ""
+
+
+@functools.lru_cache(maxsize=1)
+def _detect_git_origin_repo() -> str:
+    """Attempt to infer `owner/repo` from local `git remote get-url origin`."""
+    try:
+        res = subprocess.run(
+            ["git", "remote", "get-url", "origin"],
+            cwd=str(BASE_DIR),
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout:
+            parsed = normalize_github_repo(res.stdout)
+            if parsed:
+                return parsed
+    except Exception:
+        pass
+    return ""
 
 
 def get_github_repo() -> str:
-    """Retrieve target GitHub repository ('owner/repo') for accumulated estimate CSV history."""
-    val = get_secret("GITHUB_REPO", DEFAULT_GITHUB_REPO)
-    return (val or DEFAULT_GITHUB_REPO).strip().strip("/")
+    """Retrieve normalized target GitHub repository ('owner/repo') from `.env` / `st.secrets` or git origin."""
+    configured = normalize_github_repo(get_secret("GITHUB_REPO"))
+    if configured:
+        return configured
+    detected = _detect_git_origin_repo()
+    if detected:
+        return detected
+    return DEFAULT_GITHUB_REPO
 
 
 def get_github_token() -> str | None:
-    """Retrieve optional GitHub Personal Access Token for private/rate-limit-safe raw CSV reads."""
-    return get_secret("GITHUB_TOKEN")
+    """Retrieve optional GitHub Personal Access Token from `.env` or `st.secrets`."""
+    tok = get_secret("GITHUB_TOKEN")
+    if not tok:
+        return None
+    cleaned = tok.strip().strip("\"'").strip()
+    if not cleaned or cleaned.lower().startswith("your_") or cleaned.lower().startswith("ghp_your_"):
+        return None
+    return cleaned
 
 
 # ---------------------------------------------------------------------------
