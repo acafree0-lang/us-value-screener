@@ -32,3 +32,7 @@ Thumbs.db
 .vscode/
 .idea/
 *.log
+
+# Accumulated estimate snapshot branch worktree & local CSV (stored on `data-history` branch only)
+_data_history/
+data/estimate_snapshots.csv

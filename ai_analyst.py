@@ -24,9 +24,28 @@ from db_cache import SQLiteCacheManager, default_cache
 logger = logging.getLogger(__name__)
 
 MODEL_DISCOVERY_VERSION: int = 3
-PROMPT_SCHEMA_VERSION: int = 3
-AI_CACHE_PREFIX = "ai_report:v4:"
+PROMPT_SCHEMA_VERSION: int = 5
+AI_CACHE_PREFIX = "ai_report:v5:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
+
+
+def get_ai_report_cache_key(ticker: str) -> str:
+    """Canonical SQLite cache key helper shared across UI and any report generator."""
+    return f"{AI_CACHE_PREFIX}{normalize_ticker(ticker)}"
+
+
+def get_cached_ai_report(
+    ticker: str,
+    cache: SQLiteCacheManager | None = None,
+) -> dict[str, Any] | None:
+    """Retrieve a valid 24h cached Gemini AI report for `ticker` if available."""
+    cache_mgr = cache or default_cache
+    cached = cache_mgr.get(get_ai_report_cache_key(ticker), max_age_seconds=TTL_AI_REPORT)
+    if isinstance(cached, dict) and cached.get("markdown"):
+        out = dict(cached)
+        out["from_cache"] = True
+        return out
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -165,6 +184,7 @@ def _build_analyst_prompt(
     news_items: list[dict[str, str]],
     macro_context: dict[str, Any] | None = None,
     short_term_timing: dict[str, Any] | None = None,
+    estimate_revision: dict[str, Any] | None = None,
 ) -> str:
     ticker = stock_row.get("Ticker", "")
     company = stock_row.get("Company", ticker)
@@ -239,8 +259,48 @@ def _build_analyst_prompt(
     else:
         short_block = "- 단기 차트 수치: 별도 제공되지 않음"
 
+    # Both 30-day & 90-day Price vs Consensus EPS Revision Divergence Context
+    if isinstance(estimate_revision, dict) and estimate_revision.get("available"):
+        v30 = estimate_revision.get("verdict_30d") or {}
+        v90 = estimate_revision.get("verdict_90d") or {}
+        rev_counts = estimate_revision.get("revisions_summary") or {}
+        lag_warn = bool(estimate_revision.get("lag_warning", False))
+        dp5 = estimate_revision.get("delta_p_5d_pct")
+        p_horizon = estimate_revision.get("primary_period_label", "FY2(내년, +1y)")
+
+        ud_list = estimate_revision.get("upgrades_downgrades") or []
+        if ud_list:
+            ud_lines = [
+                f"  · [{u.get('date', '')}] {u.get('firm', '')}: {u.get('action', '')} ({u.get('from_grade', '-')} → {u.get('to_grade', '-')}"
+                + (f", 목표가 ${u['prior_pt']:.0f}→${u['current_pt']:.0f}" if u.get("current_pt") and u.get("prior_pt") else (f", 목표가 ${u['current_pt']:.0f}" if u.get("current_pt") else ""))
+                + ")"
+                for u in ud_list[:5]
+            ]
+            ud_text = "\n" + "\n".join(ud_lines)
+        else:
+            ud_text = " 최근 30일 내 주요 증권사 투자의견 변경 없음"
+
+        lag_line = (
+            f"⚠️ 최근 5거래일 주가 급변동({_fmt_val(dp5, '%', 1)}) 발생 — 애널리스트 추정치 반영 시차(Lag) 주의 필요"
+            if lag_warn
+            else f"정상 (최근 5거래일 주가 등락 {_fmt_val(dp5, '%', 1)})"
+        )
+        rev_block = (
+            f"- 기준 추정치 연도: {p_horizon}\n"
+            f"- [30일 기준] 주가 변화율: {_fmt_val(v30.get('delta_price_pct'), '%', 1)} | 추정 EPS 변화율: {v30.get('delta_eps_display', 'N/A')} → 판정: {v30.get('label', 'N/A')}\n"
+            f"- [90일 기준] 주가 변화율: {_fmt_val(v90.get('delta_price_pct'), '%', 1)} | 추정 EPS 변화율: {v90.get('delta_eps_display', 'N/A')} → 판정: {v90.get('label', 'N/A')}\n"
+            f"- 최근 30일 애널리스트 EPS 수정 건수: 상향 {rev_counts.get('up30', 0)}건 / 하향 {rev_counts.get('down30', 0)}건 "
+            f"(총 {rev_counts.get('tot30', 0)}건, 하향 비율 {rev_counts.get('down_ratio_pct_str', '0.0%')})\n"
+            f"- 주가 급변동 반영 시차(Lag) 여부: {lag_line}\n"
+            f"- 최근 30일 증권사 투자의견·목표주가 변동:{ud_text}"
+        )
+    elif isinstance(estimate_revision, dict) and estimate_revision.get("unit_mismatch"):
+        rev_block = f"- 컨센서스 수정 추이: {estimate_revision.get('skip_reason', '듀얼 클래스 단위 불일치/미제공으로 생략')}"
+    else:
+        rev_block = "- 컨센서스 수정 추이: 별도 추정치 변화 데이터 미제공"
+
     return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
-아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
+아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치, 30일·90일 미래 실적 추정치 괴리 데이터 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
 단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
 
 ### [1·2단계 거시경제 · 시장 타이밍 전략]
@@ -259,21 +319,27 @@ def _build_analyst_prompt(
 ### [단기 차트 시점 지표 및 실적 발표 일정]
 {short_block}
 
+### [30일 · 90일 주가 vs 미래 실적 추정치(EPS·투자의견) 변동]
+{rev_block}
+
 ### [최신 뉴스 헤드라인]
 {news_block}
 
-### [작성 형식 지침 — 반드시 아래 4개 소제목으로만 간결하게 작성]
+### [작성 형식 지침 — 반드시 아래 5개 소제목으로만 간결하게 작성]
 #### ① 최근 주가 조정 또는 밸류에이션 할인(할증) 핵심 원인
 - 현재 주가 위치와 역사적 멀티플 대비 할인(또는 프리미엄)을 유발한 핵심 배경을 뉴스와 실적 수치 기반으로 2~3문장(불릿)으로 요약하세요.
 
 #### ② 일시적 노이즈 vs 본업 경쟁력(경제적 해자) 훼손 여부 판별
 - **[판정: 일시적 노이즈 / 중립 관찰 / 해자 훼손 우려 중 택1]** 을 첫 줄에 굵게 명시하고, 마진율·ROIC·현금흐름·산업 구조 관점에서 근거를 2~3개 불릿으로 제시하세요.
 
-#### ③ 다음 실적 발표 핵심 체크포인트
+#### ③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단
+- **30일 및 90일** 두 기간의 주가 등락률과 애널리스트 EPS 추정치 변화율·상하향 건수·최근 증권사 투자의견(및 급등락 반영 시차 여부)을 함께 아울러, 현재 주가 움직임이 실적 추정치와 부합하는지 과도한 괴리(과매도 기회 또는 멀티플 과열/컨센서스 악화)인지 2~3줄로 명확히 진단하세요.
+
+#### ④ 다음 실적 발표 핵심 체크포인트
 - 분할매수 전 또는 다음 분기 어닝콜에서 반드시 확인해야 할 정량/정성 지표 3가지를 구체적으로 제시하세요.
 
-#### ④ 단기 차트 기준 최종 매매 시점 의견
-- **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하고, 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·단기 차트 수치 5종(BB 20,2 %B, 종목 RSI, MACD, 거래량·캔들, 5·20일선)과 다음 실적 발표 일정을 근거로 2~3줄로 명확히 결론 내리세요.
+#### ⑤ 단기 차트 기준 최종 매매 시점 의견
+- **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하고, 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·단기 차트 수치 5종·미래 추정치 추이와 다음 실적 발표 일정을 근거로 2~3줄로 명확히 결론 내리세요.
 """
 
 
@@ -304,19 +370,18 @@ def analyze_stock_with_gemini(
     cache: SQLiteCacheManager | None = None,
     macro_context: dict[str, Any] | None = None,
     short_term_timing: dict[str, Any] | None = None,
+    estimate_revision: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Generate on-demand Korean qualitative diagnosis using fixed `gemini-4-neon` with transient retry & 24h caching."""
     cache_mgr = cache or default_cache
     row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row)
     sym = normalize_ticker(str(row_dict.get("Ticker", "")))
-    cache_key = f"{AI_CACHE_PREFIX}{sym}"
+    cache_key = get_ai_report_cache_key(sym)
 
     if not force_refresh:
-        cached = cache_mgr.get(cache_key, max_age_seconds=TTL_AI_REPORT)
-        if isinstance(cached, dict) and cached.get("markdown"):
-            out = dict(cached)
-            out["from_cache"] = True
-            return out
+        cached = get_cached_ai_report(sym, cache=cache_mgr)
+        if cached is not None:
+            return cached
 
     api_key = get_gemini_api_key()
     if not api_key:
@@ -338,6 +403,7 @@ def analyze_stock_with_gemini(
         news_items,
         macro_context=macro_context,
         short_term_timing=short_term_timing,
+        estimate_revision=estimate_revision,
     )
 
     try:

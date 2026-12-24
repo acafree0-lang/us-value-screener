@@ -20,9 +20,13 @@ us-value-screener/
 ├── db_cache.py             # SQLite local cache manager (TTL-based)
 ├── universe.py             # S&P 500 Top 30 + Nasdaq-100 Top 30 fetcher & deduplicator
 ├── macro_engine.py         # Tier-1 Macro Gate (6) + Tier-2 Tactical Timing (4) + Priority Tree
-├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials & historical multiples
-├── scorer.py               # 100-point 2-track scoring & signal classification engine
-├── ai_analyst.py           # On-demand Gemini API (`gemini-4-neon`) news & catalyst analyzer with retry & caching
+├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials, multiples & estimate revisions
+├── scorer.py               # 100-point 2-track scoring, breakdown & cross-section commentary engine
+├── ai_analyst.py           # On-demand Gemini API (`gemini-4-neon`) news & revision divergence analyzer (24h cache)
+├── scripts/
+│   └── collect_estimates.py # Daily post-close consensus EPS/Revenue snapshot collector (`data-history` branch)
+└── .github/workflows/
+    └── daily_estimates.yml # Weekday post-close GitHub Actions workflow (`git worktree` -> `data-history` CSV)
 ```
 
 ## 3. Critical Library & Technical Rules (2026 Standards)
@@ -68,10 +72,30 @@ us-value-screener/
      5. `NORMAL_HOLD` (`🟢`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): all remaining states (with sub-tags for `YELLOW` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
 6. **Gemini API (`google-genai` SDK)**:
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
-   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v4:`).
+   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v5:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
+   - Injects **both 30-day and 90-day** price vs forward EPS changes, 7-way divergence verdicts, 30d up/down analyst counts, 30d upgrades/downgrades, and 5-day price spike `lag_warning` so cached AI reports stay consistent regardless of the UI `[30일 기준 | 90일 기준]` toggle.
 7. **2-Tier SQLite Caching (`db_cache.py`)**:
    - Store serialized DataFrames/JSON in local `screener_cache.db`.
-   - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators = **12 hours** (with `[🔄 실시간 데이터 강제 새로고침]` button in Streamlit sidebar).
+   - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators, On-Demand Estimate Revisions & `data-history` CSV = **12 hours** (with `[🔄 실시간 데이터 강제 새로고침]` button in Streamlit sidebar).
+8. **2-Stage Hybrid Price-vs-Forward-Estimate Divergence Engine (`stock_engine.py` + `data-history` Branch)**:
+   - **Stage 1 (Immediate On-Demand `yfinance` Engine)**:
+     - Triggered on-demand only for the selected ticker in `종목 상세` (cached 12h under `estimates:rev_v1:<TICKER>`), keeping initial 45-stock dashboard load fast and keeping `scorer.py` 100-pt scores/grades immutable.
+     - Extracts `eps_trend` (`0q`, `+1q`, `0y`, `+1y`: `current`, `7/30/60/90daysAgo`), `eps_revisions` (7d/30d up & down counts, `tot30`, `down_ratio`), `earnings_estimate` & `revenue_estimate` (growth normalized against implied YoY % so neither hyper-growth ratios `>1.0` nor percent feeds distort by 100×), and UTC-normalized 30-day `upgrades_downgrades` (up to 5 items).
+     - **Dual-Class & FX/ADR Guards**: Converts non-USD estimates (e.g., `EUR` for `ASML`) to `USD`, calibrates multi-share ADR ratios, and detects Class A/B unit contamination (`implied_pe < 1.0` or extreme mismatch vs snapshot `Fwd_PER`) to safely skip target price & divergence with `"컨센서스 단위 불일치/미제공"`.
+     - **Calendar-Day Backward `asof` Matching & Zero/Sign-Flip Defense**: Matches `t0 - N days` (`N in [90, 60, 30, 7]`) to the exact or preceding trading close; handles `|E_-W| < 0.05` or sign flips as `흑자전환` / `적자전환 (+$X.XX)`.
+     - **7-Way Gap-Free Divergence Classification** (`30d`: `P_drop=-7%`, `P_rise=+8%`, `P_hot=+12%`; `90d`: `P_drop=-10%`, `P_rise=+10%`, `P_hot=+15%`):
+       1. `🔴 추정치 하향 동반 하락 (컨센서스 악화 주의)`
+       2. `🔴 이익 추정치 선행 급락 (하방 압력 주의)`
+       3. `🟢 추정치 견조 · 주가 눌림 (실적 대비 과도한 조정)`
+       4. `🟠 추정치 정체 · 주가 앞서감 (멀티플 팽창 주의)`
+       5. `🔵 추정치 상향 동반 상승 (실적 기반 랠리)` / `🔵 추정치 상향 · 주가 미반영 (밸류 부담 완화)`
+       6. `🟡 주가 · 추정치 완만한 조정 (추이 관찰)` (absorbs remaining `ΔP <= P_drop` cases with zero blind spots)
+       7. `⚪ 주가 · 추정치 방향 부합 (특이 괴리 없음)`
+     - **Revision Lag Warning (`lag_warning`)**: Flagged `True` when 5-trading-day price move `|ΔP_5d| >= 8.0%`.
+   - **Stage 2 (Daily Accumulated Snapshot on `data-history` Branch)**:
+     - `scripts/collect_estimates.py` resolves the latest **completed** US trading date from `^GSPC` daily bars (skipping holidays & pre-close intraday bars unless `--force`), immediately exits `0` if `trade_date` already exists in CSV, enforces a `>= 70%` ticker success gate (`Exit 1` otherwise), and appends `0y`/`+1y` rows (`date,ticker,period,fiscal_ref,close_price,rev_avg,rev_growth,eps_avg,eps_growth,num_analysts`) to UTF-8 CSV.
+     - `.github/workflows/daily_estimates.yml` runs on weekday post-close schedules (`23 22 * * 1-5` and backup `37 2 * * 2-6` UTC + `workflow_dispatch`) using **`git worktree`** on `data-history` so `main` and sibling `data-history` files are never overwritten.
+     - `load_accumulated_estimate_history()` reads `data-history/data/estimate_snapshots.csv` via GitHub API (`GITHUB_TOKEN` optional) or raw URL fallback (12h cached), neutralizes `fiscal_ref` rollover jumps via chain rebasing, and activates the revenue revision curve on the 90-day chart once `>= 14` trading days accumulate.
 
 ## 4. Two-Track 100-Point Scoring System (`scorer.py`)
 - **Track Classification**:
@@ -107,11 +131,14 @@ us-value-screener/
   - **Below**: Macro alert banners (`LOCK_DEFENSE` / `OVERHEATED_CAUTION`), Custom Watchlist cards, `강력 분할매수` cards, `상시 저평가 우량 Top 5` cards (with target entry prices & `[종목 상세 보기 →]`), and `실적 하향 주의` expander.
 - **View 2 — `종목 상세` (`01` → `05` Institutional Flow)**:
   - Ticker selector + `[← 시그널 보드]` + quick-jump anchor pills (`01 종합 판단` · `02 가치·퀄리티` · `03 차트·단기시점` · `04 재무제표` · `05 전망·AI진단`).
-  - **`01 종합 판단`**: Left card (badges, total score, 2×2 snapshot tiles including `52주 고점` & `VS S&P 500 (1Y)`, 5-stage horizontal position gauge, 0-second 2-sentence rule-based Korean summary) + Right card (`왜 이 점수인가`: 3 category progress bars + 9-item `Score_Breakdown` with hover scoring criteria).
+  - **`01 종합 판단`**: Left card (badges, total score, 2×2 snapshot tiles including `52주 고점` & `VS S&P 500 (1Y)`, 5-stage horizontal position gauge, 0-second 2-sentence rule-based Korean summary harmonized with Section `05` 30d consensus divergence `🔴`/`🟢`/`🟠`) + Right card (`왜 이 점수인가`: 3 category progress bars + 9-item `Score_Breakdown` with hover scoring criteria distinguishing TTM/5Y growth vs Section `05` 30d/90d revisions).
   - **`02 가치 · 퀄리티`**: Left Valuation card (`Forward PER` vs `5Y Median PER` hero banner + 8 tiles; auto-switches to `PBR` & `배당수익률` for Pure Financials) + Right Quality & Financial Health card (6 profitability + 3 health/buyback tiles with health tinting).
-  - **`03 핵심 차트 3종 & 단기 차트 시점 요약`**: 3 interactive Plotly charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + compact Short-Term Entry Timing Summary Box (`BB(20,2) %B`, `종목 RSI(14)`, `MACD(12,26,9)`, `20일 평균 대비 거래량·양/음봉`, `5·20일선`, `실적 발표 D-Day`).
-  - **`04 재무제표 (표 항목 클릭 연동 차트)`**: Zero-extra-API structured tables from 7-day cached `SEC EDGAR XBRL` / `yfinance` statements with **`[연간 (5Y+TTM) | 분기별]`** and **`[손익계산서 | 현금흐름표]`** toggles. Left (62%) `st.dataframe` (`on_select="rerun"`, `selection_mode="single-row"`) bidsirectionally synced with Right (38%) `st.pills` + Light/Dark-adaptive Plotly trend bar chart (`$B`/`$M`/`%`/`$` auto-scaled, bank omission of `Gross Profit`/`EBITDA`, `"-"` for missing `CAPEX`).
-  - **`05 미래 실적 기반 예상 주가 & Gemini AI 심층 진단`**: Left 5-column `FY1(올해)`/`FY2(내년)` consensus table (`예상 매출 (성장률)`, `예상 EPS (성장률)`, `예상 주가`, `기대 상승률`, `5Y 중앙값 PER` basis with `45배 상한 캡`, EUR→USD FX & ADR ratio safeguards, negative/missing EPS skip box) + Right 3-bar Plotly chart (`현재 주가` → `FY1` → `FY2`, 2-line labels) + News headlines + `[🤖 Gemini AI 심층 진단 실행]` (4-part report using fixed `gemini-4-neon`, cached 24h under `ai_report:v4:`).
+  - **`03 핵심 차트 3종 & 단기 차트 시점 요약`**: 3 interactive Plotly charts (① 실적 3단계 추세, ② 5년/1년 밸류에이션 밴드, ③ 일봉 캔들 + 파란 200일선 + 빨간 BB(40,2) 하단 목표 매수가 차트) + compact Short-Term Entry Timing Summary Box (`BB(20,2) %B`, `종목 RSI(14)`, `MACD(12,26,9)`, `20일 평균 대비 거래량·양/음봉`, `5·20일선`, `실적 발표 D-Day`, plus automatic consensus-cut caveat if technical rebound `🟢`/`🟡` coincides with `05` 30d `🔴`).
+  - **`04 재무제표 (표 항목 클릭 연동 차트)`**: Zero-extra-API structured tables from 7-day cached `SEC EDGAR XBRL` / `yfinance` statements with **`[연간 (5Y+TTM) | 분기별]`** and **`[손익계산서 | 현금흐름표]`** toggles. Left (62%) `st.dataframe` (`on_select="rerun"`, `selection_mode="single-row"`) bidirectionally synced with Right (38%) `st.pills` + Light/Dark-adaptive Plotly trend bar chart (`$B`/`$M`/`%`/`$` auto-scaled, bank omission of `Gross Profit`/`EBITDA`, `"-"` for missing `CAPEX`).
+  - **`05 미래 실적 기반 예상 주가 & Gemini AI 심층 진단`**:
+    - **Unified Implied Target Price Card**: Left 5-column `FY1 (올해)`/`FY2 (내년)` consensus table (`예상 매출 (성장률)`, `예상 EPS (성장률)`, `예상 주가`, `기대 상승률`, `5Y 중앙값 PER` basis with `45배 상한 캡`, FX/ADR/dual-class safeguards, and time-horizon bridge/caution banners) + Right 3-bar Plotly chart (`현재 주가` → `FY1` → `FY2`), sharing the exact same single `rev_data` source as the 4-row table below.
+    - **Price vs Forward Estimate Revision Divergence Card**: `[30일 기준 | 90일 기준]` toggle, 7-way divergence verdict banner (with `.uv-tooltip` & 5-day spike `lag_warning` pill), 4 KPI tiles, 90-day normalized (`0.0%` at `-90d`) Plotly comparison chart (daily price % vs 5-point `FY2`/`FY1` EPS % + accumulated revenue % curve once `>= 14` trading days), 4-row (`이번 분기` · `다음 분기` · `FY1` · `FY2`) consensus table with header tooltips, and 30-day analyst upgrades/downgrades expander.
+    - **News & On-Demand Gemini AI**: Recent headlines + `[🤖 Gemini AI 심층 진단 실행]` (5-part report including `③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단` covering both 30d & 90d horizons using fixed `gemini-4-neon`, cached 24h under `ai_report:v5:`).
 - **View 3 — `밸류·마진 비교` (Scoreboard & Sector Health Heatmap)**:
   - Sector/Index/Track filters, CSV download (excluding internal dict/list breakdown columns), and **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch.
   - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 할인율(%) < 0` (undervalued) with theme-safe emerald/coral RGBA fills.

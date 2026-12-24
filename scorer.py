@@ -601,7 +601,8 @@ def build_score_breakdown(
             "raw_text": f"5Y {eps5_txt} · Fwd {fwd_g_txt}",
             "rule_tip": (
                 f"향후 5년 연평균 EPS 성장 {_qp('eps_next_5y'):.1f}/5점 ({eps5_txt}, ≥10% 고득점) · "
-                f"선행 EPS 추세 {_qp('fwd_eps_trend'):.1f}/5점 (내년/선행 implied {fwd_g_txt})"
+                f"선행 EPS 추세 {_qp('fwd_eps_trend'):.1f}/5점 (내년/선행 implied {fwd_g_txt}) — "
+                "전년(TTM) 대비 선행 이익 성장 및 5년 장기 성장률 기준 (최근 30·90일 컨센서스 수정 추이는 하단 05 섹션 참고)"
             ),
         })
 
@@ -715,7 +716,8 @@ def build_score_breakdown(
             "raw_text": f"5Y {eps5_txt} · Fwd {fwd_g_txt}",
             "rule_tip": (
                 f"향후 5년 EPS 성장률 {_qp('eps_next_5y'):.1f}/5점 ({eps5_txt}) · "
-                f"선행 EPS 성장 추세 {_qp('fwd_eps_trend'):.1f}/5점 ({fwd_g_txt})"
+                f"선행 EPS 성장 추세 {_qp('fwd_eps_trend'):.1f}/5점 ({fwd_g_txt}) — "
+                "전년(TTM) 대비 선행 이익 성장 및 5년 장기 성장률 기준 (최근 30·90일 컨센서스 수정 추이는 하단 05 섹션 참고)"
             ),
         })
 
@@ -799,7 +801,10 @@ def build_score_breakdown(
     return items
 
 
-def generate_rule_based_commentary(row: pd.Series | dict[str, Any]) -> str:
+def generate_rule_based_commentary(
+    row: pd.Series | dict[str, Any],
+    rev_data: dict[str, Any] | None = None,
+) -> str:
     """Generate a natural 0-second 2-sentence Korean rule-based summary for the stock detail header."""
     track = str(row.get("Track", "Standard"))
     is_warn = bool(row.get("Is_Earnings_Warning", False))
@@ -851,7 +856,7 @@ def generate_rule_based_commentary(row: pd.Series | dict[str, Any]) -> str:
     else:
         sent1 = f"{dd_phrase} {sma_phrase}."
 
-    # Sentence 2: Earnings health / warning + Forward EPS outlook & action stance
+    # Sentence 2: Earnings health / warning + Forward EPS outlook & 05 30d revision harmony
     if is_warn:
         reason = str(row.get("Warning_Reason", "") or "매출·마진·선행 EPS 동반 둔화")
         sent2 = f"다만 {reason}로 실적 하향 주의 신호가 켜져 있어 성급한 저점 매수보다 본업 회복 여부 확인이 우선입니다."
@@ -881,6 +886,28 @@ def generate_rule_based_commentary(row: pd.Series | dict[str, Any]) -> str:
             else:
                 health_parts.append(f"양호한 부채비율(D/E {de:.2f}x)")
 
+    prefix_health = f"{', '.join(health_parts)} 등 기초 체력이 확인되며, " if health_parts else ""
+
+    # Harmonize Sentence 2 with Section 05 30-day consensus divergence verdict when available
+    if isinstance(rev_data, dict) and rev_data.get("available"):
+        v30 = rev_data.get("verdict_30d") or {}
+        v_tone = str(v30.get("tone", ""))
+        v_code = str(v30.get("code", ""))
+        de_30 = _safe(v30.get("delta_eps_pct"))
+        de_disp = str(v30.get("delta_eps_display") or (f"{de_30:+.1f}%" if pd.notna(de_30) else "변동 확인"))
+
+        if v_tone == "RED" or v_code in ("DOWN_WITH_CUTS", "ESTIMATE_LEADING_DROP"):
+            lead = f"{', '.join(health_parts)} 등 기초 체력은 유지되나 " if health_parts else ""
+            sent2 = f"{lead}전년 대비 이익 수준과 별개로 최근 30일 컨센서스 추정치가 하향({de_disp})되고 있어 하단 05 섹션의 실적 추이 점검이 필요합니다."
+            return f"{sent1} {sent2}"
+        if v_code == "SOLID_EST_PRICE_DIP" or v_tone == "GREEN":
+            sent2 = f"{prefix_health}최근 주가 조정에도 내년 이익 추정치는 견조하게 유지({de_disp})되어 실적 훼손 없는 가격 눌림에 가깝습니다."
+            return f"{sent1} {sent2}"
+        if v_code == "PRICE_AHEAD_OF_EST" or v_tone == "ORANGE":
+            sent2 = f"{prefix_health}최근 주가가 이익 추정치 변화({de_disp})보다 빠르게 앞서 올라 단기 추격 매수보다 목표 매수가 대기가 유리합니다."
+            return f"{sent1} {sent2}"
+
+    prefix_health_std = f"{', '.join(health_parts)} 등 기초 체력이 확인되며 " if health_parts else ""
     growth_val = eps5 if pd.notna(eps5) else fwd_g
     if pd.notna(growth_val):
         growth_phrase = f"향후 연평균 EPS {growth_val:+.1f}% 성장이 기대되어" if pd.notna(eps5) else f"선행 EPS {growth_val:+.1f}% 변동이 예상되어"
@@ -896,8 +923,7 @@ def generate_rule_based_commentary(row: pd.Series | dict[str, Any]) -> str:
     else:
         act_phrase = "추가 밸류에이션 할인 또는 목표 매수가 근접 시까지 보유·관망이 적절합니다."
 
-    prefix_health = f"{', '.join(health_parts)} 등 기초 체력이 확인되며 " if health_parts else ""
-    sent2 = f"{prefix_health}{growth_phrase} {act_phrase}"
+    sent2 = f"{prefix_health_std}{growth_phrase} {act_phrase}"
     return f"{sent1} {sent2}"
 
 

@@ -2,27 +2,34 @@
 
 from __future__ import annotations
 
+import io
 import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import requests
 import yfinance as yf
 from edgar import Company, set_identity
 
 from config import (
     ACTION_SIGNAL_LABELS,
     ADR_FOREIGN_FALLBACK_TICKERS,
+    BASE_DIR,
     BB_NUM_STD,
     BB_WINDOW,
+    ESTIMATE_HISTORY_BRANCH,
+    ESTIMATE_HISTORY_CSV_RELPATH,
     SEC_FILING_LAG_DAYS,
     SMA_WINDOW,
     TTL_DAILY_DATA,
     TTL_QUARTERLY_FINANCIALS,
     get_edgar_identity,
+    get_github_repo,
+    get_github_token,
     is_financial_track,
     normalize_ticker,
 )
@@ -35,7 +42,10 @@ FIN_CACHE_PREFIX = "financials:quarterly_5y_v1:"
 FX_CACHE_PREFIX = "fx:daily_5y_v1:"
 EARNINGS_CACHE_PREFIX = "earnings:next_v1:"
 CONSENSUS_CACHE_PREFIX = "consensus:fy_est_v1:"
+ESTIMATE_REV_CACHE_PREFIX = "estimates:rev_v1:"
+ESTIMATE_HISTORY_CACHE_KEY = "estimates:history_csv_v1"
 CONSENSUS_PER_CAP = 45.0
+MIN_REV_HISTORY_TRADING_DAYS = 14
 
 _EDGAR_INITIALIZED = False
 
@@ -1869,6 +1879,25 @@ def evaluate_short_term_timing(
     }
 
 
+def apply_revision_caveat_to_short_timing(
+    short_timing: dict[str, Any],
+    rev_data: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Append consensus-cut warning caveat when short-term technical rebound (🟢/🟡) conflicts with 🔴 30d revision."""
+    if not isinstance(short_timing, dict):
+        return short_timing
+    out = dict(short_timing)
+    if str(out.get("tone", "")) in ("GREEN", "YELLOW") and isinstance(rev_data, dict) and rev_data.get("available"):
+        v30 = rev_data.get("verdict_30d") or {}
+        if str(v30.get("tone", "")) == "RED":
+            caveat = " · 단, 최근 이익 추정치가 하향 중이므로 하단 05 컨센서스 확인 필수"
+            msg = str(out.get("verdict_message", ""))
+            if caveat not in msg:
+                out["verdict_message"] = msg + caveat
+                out["revision_conflict_caveat"] = True
+    return out
+
+
 def build_short_term_timing_summary(
     ticker: str,
     price_df: pd.DataFrame | None,
@@ -1876,6 +1905,7 @@ def build_short_term_timing_summary(
     macro_dash: dict[str, Any] | None = None,
     force_refresh: bool = False,
     cache: SQLiteCacheManager | None = None,
+    rev_data: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute short-term indicators + cached upcoming earnings D-Day and run the 6-branch timing evaluator."""
     earnings_info = fetch_next_earnings_info(
@@ -1883,19 +1913,80 @@ def build_short_term_timing_summary(
         force_refresh=force_refresh,
         cache=cache,
     )
-    return evaluate_short_term_timing(
+    res = evaluate_short_term_timing(
         price_df=price_df,
         stock_row=stock_row,
         macro_dash=macro_dash,
         earnings_info=earnings_info,
     )
+    return apply_revision_caveat_to_short_timing(res, rev_data)
 
 
 # ---------------------------------------------------------------------------
-# 4C. Consensus Estimates (FY1 / FY2) & Implied Target Price (5Y PER Med, 45x Cap)
+# 4C. Estimate Revisions, 7-Way Price-vs-EPS Divergence, Consensus & History CSV
 # ---------------------------------------------------------------------------
+ESTIMATE_PERIOD_KEYS: tuple[str, ...] = ("0q", "+1q", "0y", "+1y")
+ESTIMATE_PERIOD_LABELS: dict[str, str] = {
+    "0q": "이번 분기 (0q)",
+    "+1q": "다음 분기 (+1q)",
+    "0y": "FY1 (올해)",
+    "+1y": "FY2 (내년)",
+}
+
+
+def normalize_yf_growth_pct(
+    raw_growth: Any,
+    avg_val: float | None = None,
+    year_ago_val: float | None = None,
+) -> float | None:
+    """Normalize `yfinance` estimate `growth` into percentage points (e.g. 0.145 -> 14.5, 1.0229 -> 102.29).
+
+    Cross-checks against `(avg_val - year_ago_val) / |year_ago_val| * 100` when available so neither
+    hyper-growth decimals (>1.0 like NVDA 1.0229 = +102.3%) nor already-percent feeds explode by 100x.
+    """
+    g = pd.to_numeric(raw_growth, errors="coerce") if raw_growth is not None else np.nan
+    g_f = None if (pd.isna(g) or np.isinf(float(g))) else float(g)
+
+    implied_pct: float | None = None
+    if (
+        avg_val is not None
+        and year_ago_val is not None
+        and pd.notna(avg_val)
+        and pd.notna(year_ago_val)
+        and abs(float(year_ago_val)) >= 0.05
+    ):
+        implied_pct = ((float(avg_val) - float(year_ago_val)) / abs(float(year_ago_val))) * 100.0
+
+    if g_f is None:
+        if implied_pct is not None and float(avg_val) * float(year_ago_val) > 0:
+            return round(implied_pct, 2)
+        return None
+
+    if implied_pct is not None:
+        err_as_ratio = abs(g_f * 100.0 - implied_pct)
+        err_as_pct = abs(g_f - implied_pct)
+        if abs(g_f) >= 1.5 and (err_as_pct + 0.5) < (err_as_ratio * 0.25):
+            return round(g_f, 2)
+        return round(g_f * 100.0, 2)
+
+    if abs(g_f) >= 25.0:
+        return round(g_f, 2)
+    return round(g_f * 100.0, 2)
+
+
+def _case_insensitive_get(row: pd.Series, target_col: str) -> Any:
+    """Lookup `target_col` in `row.index` case-insensitively (e.g. `downLast7Days` vs `downLast7days`)."""
+    if target_col in row.index:
+        return row.get(target_col)
+    t_low = target_col.lower()
+    for col in row.index:
+        if str(col).lower() == t_low:
+            return row.get(col)
+    return None
+
+
 def _extract_period_row(df: Any, period_key: str) -> dict[str, Any]:
-    """Safely extract a single period ('0y' or '+1y') row from yfinance estimate DataFrames."""
+    """Safely extract a single period ('0q', '+1q', '0y', '+1y') row from yfinance estimate DataFrames."""
     if not isinstance(df, pd.DataFrame) or df.empty or period_key not in df.index:
         return {}
     row = df.loc[period_key]
@@ -1903,22 +1994,113 @@ def _extract_period_row(df: Any, period_key: str) -> dict[str, Any]:
         row = row.iloc[0]
 
     def _f(col: str) -> float | None:
-        if col not in row.index:
+        raw_v = _case_insensitive_get(row, col)
+        if raw_v is None:
             return None
-        v = pd.to_numeric(row.get(col), errors="coerce")
+        v = pd.to_numeric(raw_v, errors="coerce")
         return None if (pd.isna(v) or np.isinf(float(v))) else float(v)
 
-    ccy = row.get("currency") if "currency" in row.index else None
+    avg_v = _f("avg")
+    ya_v = _f("yearAgoEps")
+    if ya_v is None:
+        ya_v = _f("yearAgoRevenue")
+    growth_pct = normalize_yf_growth_pct(_f("growth"), avg_val=avg_v, year_ago_val=ya_v)
+
+    ccy = _case_insensitive_get(row, "currency")
     ccy_str = str(ccy).upper().strip() if (ccy is not None and pd.notna(ccy) and str(ccy).strip()) else ""
     analysts_raw = _f("numberOfAnalysts")
     return {
-        "avg": _f("avg"),
+        "avg": avg_v,
         "low": _f("low"),
         "high": _f("high"),
-        "growth_pct": (_f("growth") * 100.0) if _f("growth") is not None else None,
+        "year_ago": ya_v,
+        "growth_pct": growth_pct,
         "analysts": int(round(analysts_raw)) if analysts_raw is not None else None,
         "currency": ccy_str,
     }
+
+
+def _extract_eps_trend_row(df: Any, period_key: str) -> dict[str, Any]:
+    """Extract `current`, `7daysAgo`, `30daysAgo`, `60daysAgo`, `90daysAgo` from `Ticker.eps_trend`."""
+    if not isinstance(df, pd.DataFrame) or df.empty or period_key not in df.index:
+        return {}
+    row = df.loc[period_key]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+
+    out: dict[str, Any] = {}
+    for k in ("current", "7daysAgo", "30daysAgo", "60daysAgo", "90daysAgo"):
+        v = pd.to_numeric(_case_insensitive_get(row, k), errors="coerce")
+        out[k] = None if (pd.isna(v) or np.isinf(float(v))) else float(v)
+    ccy = _case_insensitive_get(row, "currency")
+    out["currency"] = str(ccy).upper().strip() if (ccy is not None and pd.notna(ccy) and str(ccy).strip()) else ""
+    return out
+
+
+def _extract_eps_revisions_row(df: Any, period_key: str) -> dict[str, int]:
+    """Extract 7d/30d up & down revision counts (handling `downLast7Days` camel-case variance)."""
+    if not isinstance(df, pd.DataFrame) or df.empty or period_key not in df.index:
+        return {"up7": 0, "up30": 0, "down7": 0, "down30": 0}
+    row = df.loc[period_key]
+    if isinstance(row, pd.DataFrame):
+        row = row.iloc[0]
+
+    def _i(col: str) -> int:
+        v = pd.to_numeric(_case_insensitive_get(row, col), errors="coerce")
+        return int(max(0, round(float(v)))) if (pd.notna(v) and not np.isinf(float(v))) else 0
+
+    return {
+        "up7": _i("upLast7days"),
+        "up30": _i("upLast30days"),
+        "down7": _i("downLast7days"),
+        "down30": _i("downLast30days"),
+    }
+
+
+def _extract_recent_upgrades_downgrades(
+    ud_df: Any,
+    ref_utc: pd.Timestamp | None = None,
+    lookback_days: int = 30,
+    max_items: int = 5,
+) -> list[dict[str, Any]]:
+    """Extract up to `max_items` analyst grade/PT actions within `lookback_days` (index or column date safe)."""
+    if not isinstance(ud_df, pd.DataFrame) or ud_df.empty:
+        return []
+
+    work = ud_df.copy()
+    dt_series: pd.Series | None = None
+    for cand_col in ("GradeDate", "gradeDate", "Date", "date", "Datetime"):
+        if cand_col in work.columns:
+            dt_series = pd.to_datetime(work[cand_col], utc=True, errors="coerce")
+            break
+    if dt_series is None:
+        dt_series = pd.to_datetime(work.index, utc=True, errors="coerce").to_series(index=work.index)
+
+    work = work.assign(_dt_utc=dt_series.values).dropna(subset=["_dt_utc"])
+    if work.empty:
+        return []
+
+    now_utc = ref_utc if ref_utc is not None else pd.Timestamp.now(tz="UTC")
+    if now_utc.tzinfo is None:
+        now_utc = now_utc.tz_localize("UTC")
+    cutoff = now_utc - pd.Timedelta(days=lookback_days)
+
+    recent = work[work["_dt_utc"] >= cutoff].sort_values("_dt_utc", ascending=False).head(max_items)
+    items: list[dict[str, Any]] = []
+    for _, r in recent.iterrows():
+        cur_pt = pd.to_numeric(_case_insensitive_get(r, "currentPriceTarget"), errors="coerce")
+        pri_pt = pd.to_numeric(_case_insensitive_get(r, "priorPriceTarget"), errors="coerce")
+        items.append({
+            "date": pd.Timestamp(r["_dt_utc"]).strftime("%Y-%m-%d"),
+            "firm": str(_case_insensitive_get(r, "Firm") or "").strip(),
+            "to_grade": str(_case_insensitive_get(r, "ToGrade") or "").strip(),
+            "from_grade": str(_case_insensitive_get(r, "FromGrade") or "").strip(),
+            "action": str(_case_insensitive_get(r, "Action") or "").strip(),
+            "pt_action": str(_case_insensitive_get(r, "priceTargetAction") or "").strip(),
+            "current_pt": float(cur_pt) if (pd.notna(cur_pt) and float(cur_pt) > 0) else None,
+            "prior_pt": float(pri_pt) if (pd.notna(pri_pt) and float(pri_pt) > 0) else None,
+        })
+    return items
 
 
 def _snap_adr_eps_scale(eps_usd: float | None, implied_fwd_eps: float | None) -> float:
@@ -1935,13 +2117,883 @@ def _snap_adr_eps_scale(eps_usd: float | None, implied_fwd_eps: float | None) ->
     return 1.0
 
 
+def is_dual_class_unit_contaminated(
+    close_price: float | None,
+    eps_usd: float | None,
+    snapshot_fwd_pe: float | None = None,
+    ttm_eps: float | None = None,
+) -> bool:
+    """Detect Class A/B unit contamination (e.g. BRK-A ~$34,000 EPS leaked onto BRK-B ~$585 price)."""
+    if close_price is None or close_price <= 0 or eps_usd is None or eps_usd <= 0:
+        return False
+    implied_pe = close_price / eps_usd
+    if implied_pe < 1.0:
+        return True
+    if snapshot_fwd_pe is not None and snapshot_fwd_pe > 0:
+        pe_ratio = implied_pe / snapshot_fwd_pe
+        if pe_ratio < 0.22 or pe_ratio > 4.5:
+            return True
+    elif ttm_eps is not None and ttm_eps > 0:
+        ttm_pe = close_price / ttm_eps
+        if ttm_pe > 0 and (implied_pe / ttm_pe < 0.12 or implied_pe / ttm_pe > 10.0):
+            return True
+    return False
+
+
+def compute_eps_revision_change(e0: float | None, ew: float | None) -> dict[str, Any]:
+    """Compute EPS % change `(E_0 - E_-W) / |E_-W| * 100` with zero-denominator & sign-flip defense."""
+    if e0 is None or ew is None or pd.isna(e0) or pd.isna(ew):
+        return {
+            "available": False,
+            "pct": None,
+            "eff_pct": None,
+            "diff": None,
+            "display": "N/A",
+            "is_turnaround": False,
+            "turn_type": "",
+        }
+    e0_f = float(e0)
+    ew_f = float(ew)
+    diff = e0_f - ew_f
+    diff_str = f"+${abs(diff):.2f}" if diff >= 0 else f"-${abs(diff):.2f}"
+
+    if abs(ew_f) < 0.05 or (e0_f * ew_f < 0):
+        if (ew_f <= 0 < e0_f) or (abs(ew_f) < 0.05 and e0_f >= 0.05):
+            return {
+                "available": True,
+                "pct": None,
+                "eff_pct": 100.0,
+                "diff": round(diff, 3),
+                "display": f"흑자전환 ({diff_str})",
+                "is_turnaround": True,
+                "turn_type": "TO_PROFIT",
+            }
+        if (ew_f >= 0 > e0_f) or (abs(ew_f) < 0.05 and e0_f <= -0.05):
+            return {
+                "available": True,
+                "pct": None,
+                "eff_pct": -100.0,
+                "diff": round(diff, 3),
+                "display": f"적자전환 ({diff_str})",
+                "is_turnaround": True,
+                "turn_type": "TO_LOSS",
+            }
+        return {
+            "available": True,
+            "pct": 0.0,
+            "eff_pct": 0.0,
+            "diff": round(diff, 3),
+            "display": f"영점 부근 ({diff_str})",
+            "is_turnaround": True,
+            "turn_type": "NEAR_ZERO",
+        }
+
+    pct = (e0_f - ew_f) / abs(ew_f) * 100.0
+    return {
+        "available": True,
+        "pct": round(pct, 2),
+        "eff_pct": float(pct),
+        "diff": round(diff, 3),
+        "display": f"{pct:+.1f}%",
+        "is_turnaround": False,
+        "turn_type": "",
+    }
+
+
+def classify_price_estimate_divergence(
+    delta_price_pct: float | None,
+    eps_change: dict[str, Any] | float | None,
+    up30: int = 0,
+    down30: int = 0,
+    window_days: int = 30,
+) -> dict[str, Any]:
+    """Classify price vs forward EPS estimate change into 7 gap-free institutional buckets."""
+    if window_days == 90:
+        p_drop, p_rise, p_hot = -10.0, 10.0, 15.0
+    else:
+        p_drop, p_rise, p_hot = -7.0, 8.0, 12.0
+
+    tot30 = max(0, int(up30) + int(down30))
+    down_ratio = (float(down30) / float(tot30)) if tot30 > 0 else 0.0
+
+    if isinstance(eps_change, dict):
+        de_pct = eps_change.get("pct")
+        de_eff = eps_change.get("eff_pct")
+        de_disp = str(eps_change.get("display", "N/A"))
+    else:
+        de_val = _clean_opt_float(eps_change)
+        de_pct = de_val
+        de_eff = de_val
+        de_disp = f"{de_val:+.1f}%" if de_val is not None else "N/A"
+
+    dp = _clean_opt_float(delta_price_pct)
+    if dp is None or de_eff is None:
+        return {
+            "available": False,
+            "window_days": window_days,
+            "branch": 7,
+            "code": "UNAVAILABLE",
+            "tone": "NEUTRAL",
+            "label": "⚪ 컨센서스 변동 데이터 부족",
+            "delta_price_pct": dp,
+            "delta_eps_pct": de_pct,
+            "delta_eps_display": de_disp,
+            "up30": int(up30),
+            "down30": int(down30),
+            "tot30": tot30,
+            "down_ratio": round(down_ratio, 4),
+            "rule_tip": "해당 기간의 주가 또는 EPS 추정치 이력이 충분하지 않습니다.",
+        }
+
+    # Strict 1 -> 7 priority order (zero blind spots)
+    if dp <= p_drop and (de_eff <= -2.5 or (int(down30) >= 3 and down_ratio >= 0.70)):
+        branch = 1
+        code = "DOWN_WITH_CUTS"
+        tone = "RED"
+        label = "🔴 추정치 하향 동반 하락 (컨센서스 악화 주의)"
+        tip = f"주가 {p_drop:.0f}% 이하 하락({dp:+.1f}%)과 동시에 추정 EPS 하향({de_disp}, ≤-2.5% 또는 30일 하향비율 ≥70%)이 동반된 실적 악화 경계 구간입니다."
+    elif dp > p_drop and de_eff <= -5.0:
+        branch = 2
+        code = "ESTIMATE_LEADING_DROP"
+        tone = "RED"
+        label = "🔴 이익 추정치 선행 급락 (하방 압력 주의)"
+        tip = f"주가는 아직 큰 낙폭 전({dp:+.1f}%)이나 이익 추정치가 선행 급락({de_disp} ≤ -5.0%)해 밸류에이션 부담과 하방 압력이 커진 구간입니다."
+    elif dp <= p_drop and de_eff >= -1.0 and (tot30 == 0 or down_ratio < 0.60):
+        branch = 3
+        code = "SOLID_EST_PRICE_DIP"
+        tone = "GREEN"
+        label = "🟢 추정치 견조 · 주가 눌림 (실적 대비 과도한 조정)"
+        tip = f"주가는 {dp:+.1f}% 조정(≤{p_drop:.0f}%)받았으나 이익 추정치는 견조({de_disp} ≥ -1.0%, 하향비율 &lt;60%)해 펀더멘털 훼손 없는 가격 눌림 구간입니다."
+    elif dp >= p_hot and de_eff <= 1.0:
+        branch = 4
+        code = "PRICE_AHEAD_OF_EST"
+        tone = "ORANGE"
+        label = "🟠 추정치 정체 · 주가 앞서감 (멀티플 팽창 주의)"
+        tip = f"주가가 {dp:+.1f}% 급등(≥+{p_hot:.0f}%)했으나 이익 추정치 상향은 미미({de_disp} ≤ +1.0%)해 단기 멀티플 팽창에 따른 추격 매수 주의 구간입니다."
+    elif (dp >= p_rise and de_eff >= 2.5) or (p_drop < dp < p_rise and de_eff >= 4.0):
+        branch = 5
+        tone = "BLUE"
+        if dp >= p_rise and de_eff >= 2.5:
+            code = "EARNINGS_LED_RALLY"
+            label = "🔵 추정치 상향 동반 상승 (실적 기반 랠리)"
+            tip = f"주가 상승({dp:+.1f}% ≥ +{p_rise:.0f}%)과 이익 추정치 상향({de_disp} ≥ +2.5%)이 동반된 건강한 실적 주도 상승 구간입니다."
+        else:
+            code = "EST_UP_PRICE_LAGGING"
+            label = "🔵 추정치 상향 · 주가 미반영 (밸류 부담 완화)"
+            tip = f"주가는 횡보·소폭 등락({dp:+.1f}%) 중이나 이익 추정치가 뚜렷이 상향({de_disp} ≥ +4.0%)되어 선행 밸류에이션 부담이 낮아진 구간입니다."
+    elif dp <= p_drop:
+        branch = 6
+        code = "MILD_BOTH_PULLBACK"
+        tone = "YELLOW"
+        label = "🟡 주가 · 추정치 완만한 조정 (추이 관찰)"
+        tip = f"주가 하락({dp:+.1f}% ≤ {p_drop:.0f}%)과 함께 추정치도 소폭 조정({de_disp}) 중이므로 하향세 진정 여부를 관찰할 구간입니다."
+    else:
+        branch = 7
+        code = "ALIGNED_NEUTRAL"
+        tone = "NEUTRAL"
+        label = "⚪ 주가 · 추정치 방향 부합 (특이 괴리 없음)"
+        tip = f"최근 {window_days}일 주가({dp:+.1f}%)와 이익 추정치({de_disp}) 간 과도한 괴리 없이 정상 범위에서 움직이고 있습니다."
+
+    return {
+        "available": True,
+        "window_days": window_days,
+        "branch": branch,
+        "code": code,
+        "tone": tone,
+        "label": label,
+        "delta_price_pct": round(dp, 2),
+        "delta_eps_pct": round(de_pct, 2) if de_pct is not None else None,
+        "delta_eps_display": de_disp,
+        "up30": int(up30),
+        "down30": int(down30),
+        "tot30": tot30,
+        "down_ratio": round(down_ratio, 4),
+        "rule_tip": tip,
+    }
+
+
+def rebase_estimate_series_on_fiscal_rollover(
+    df_period: pd.DataFrame,
+    value_col: str = "rev_avg",
+) -> pd.DataFrame:
+    """Compute cumulative % change series while neutralizing artificial jumps on `fiscal_ref` rollover days."""
+    if df_period is None or df_period.empty or value_col not in df_period.columns:
+        return pd.DataFrame(columns=["date", "raw_val", "fiscal_ref", "cum_pct", "is_rollover"])
+
+    w = df_period.copy()
+    w["date"] = pd.to_datetime(w["date"], errors="coerce").dt.tz_localize(None)
+    w["raw_val"] = pd.to_numeric(w[value_col], errors="coerce")
+    w["fiscal_ref"] = w["fiscal_ref"].fillna("").astype(str).str.strip() if "fiscal_ref" in w.columns else ""
+    w = w.dropna(subset=["date", "raw_val"])
+    w = w[w["raw_val"] > 0].sort_values("date", ascending=True).drop_duplicates(subset=["date"], keep="last").reset_index(drop=True)
+    if w.empty:
+        return pd.DataFrame(columns=["date", "raw_val", "fiscal_ref", "cum_pct", "is_rollover"])
+
+    chain = 1.0
+    cum_pcts: list[float] = [0.0]
+    rollovers: list[bool] = [False]
+    vals = w["raw_val"].to_numpy(dtype="float64")
+    frefs = w["fiscal_ref"].tolist()
+
+    for i in range(1, len(w)):
+        prev_ref, curr_ref = frefs[i - 1], frefs[i]
+        if prev_ref and curr_ref and prev_ref != curr_ref:
+            step_ratio = 1.0
+            is_roll = True
+        elif vals[i - 1] > 0 and vals[i] > 0:
+            step_ratio = float(vals[i] / vals[i - 1])
+            is_roll = False
+        else:
+            step_ratio = 1.0
+            is_roll = False
+        chain *= step_ratio
+        cum_pcts.append(round((chain - 1.0) * 100.0, 3))
+        rollovers.append(is_roll)
+
+    w["cum_pct"] = cum_pcts
+    w["is_rollover"] = rollovers
+    return w[["date", "raw_val", "fiscal_ref", "cum_pct", "is_rollover"]]
+
+
+def load_accumulated_estimate_history(
+    force_refresh: bool = False,
+    cache: SQLiteCacheManager | None = None,
+) -> pd.DataFrame | None:
+    """Load daily accumulated estimate snapshots CSV from local `data/` or GitHub `data-history` branch (12h cached)."""
+    cache_mgr = cache or default_cache
+    if not force_refresh:
+        cached = cache_mgr.get(ESTIMATE_HISTORY_CACHE_KEY, max_age_seconds=TTL_DAILY_DATA)
+        if isinstance(cached, pd.DataFrame):
+            return cached if not cached.empty else None
+        if isinstance(cached, dict) and cached.get("missing"):
+            return None
+
+    # 1) Local CSV check (if checked out or generated locally)
+    local_csv = BASE_DIR / ESTIMATE_HISTORY_CSV_RELPATH
+    csv_text: str | None = None
+    if local_csv.exists():
+        try:
+            csv_text = local_csv.read_text(encoding="utf-8")
+        except Exception:
+            csv_text = None
+
+    # 2) Remote `data-history` branch fetch (GitHub Contents API with token, raw URL fallback)
+    if not csv_text:
+        repo = get_github_repo()
+        token = get_github_token()
+        if repo and "/" in repo:
+            if token:
+                api_url = f"https://api.github.com/repos/{repo}/contents/{ESTIMATE_HISTORY_CSV_RELPATH}?ref={ESTIMATE_HISTORY_BRANCH}"
+                headers = {
+                    "Accept": "application/vnd.github.v3.raw",
+                    "Authorization": f"Bearer {token}",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }
+                try:
+                    resp = requests.get(api_url, headers=headers, timeout=6)
+                    if resp.status_code == 200 and "date,ticker" in resp.text[:200]:
+                        csv_text = resp.text
+                except Exception as exc:
+                    logger.debug("GitHub API estimate history fetch skipped: %s", exc)
+
+            if not csv_text:
+                raw_url = f"https://raw.githubusercontent.com/{repo}/{ESTIMATE_HISTORY_BRANCH}/{ESTIMATE_HISTORY_CSV_RELPATH}"
+                try:
+                    resp_raw = requests.get(raw_url, timeout=6)
+                    if resp_raw.status_code == 200 and "date,ticker" in resp_raw.text[:200]:
+                        csv_text = resp_raw.text
+                except Exception as exc:
+                    logger.debug("GitHub Raw estimate history fetch skipped: %s", exc)
+
+    if not csv_text:
+        cache_mgr.set(ESTIMATE_HISTORY_CACHE_KEY, {"missing": True}, ttl_seconds=TTL_DAILY_DATA)
+        return None
+
+    try:
+        df = pd.read_csv(io.StringIO(csv_text))
+        if df.empty or not {"date", "ticker", "period"}.issubset(df.columns):
+            cache_mgr.set(ESTIMATE_HISTORY_CACHE_KEY, {"missing": True}, ttl_seconds=TTL_DAILY_DATA)
+            return None
+        df["ticker"] = df["ticker"].astype(str).map(normalize_ticker)
+        df["date"] = pd.to_datetime(df["date"], errors="coerce").dt.tz_localize(None)
+        df = df.dropna(subset=["date", "ticker"])
+        cache_mgr.set(ESTIMATE_HISTORY_CACHE_KEY, df, ttl_seconds=TTL_DAILY_DATA)
+        return df
+    except Exception as exc:
+        logger.warning("Failed to parse estimate_snapshots.csv: %s", exc)
+        cache_mgr.set(ESTIMATE_HISTORY_CACHE_KEY, {"missing": True}, ttl_seconds=TTL_DAILY_DATA)
+        return None
+
+
+def _match_calendar_prices(
+    price_df: pd.DataFrame | None,
+    fallback_close: float | None = None,
+) -> dict[str, Any]:
+    """Match calendar-day offsets (90, 60, 30, 7) via backward `asof` on daily trading closes."""
+    empty = {
+        "has_prices": False,
+        "t0": None,
+        "p0": fallback_close,
+        "matched": {},
+        "delta_p": {},
+        "delta_p_5d_pct": None,
+        "lag_warning": False,
+        "price_series_90d": [],
+    }
+    if price_df is None or price_df.empty or "Close" not in price_df.columns:
+        return empty
+
+    df = price_df.copy()
+    if not isinstance(df.index, pd.DatetimeIndex):
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            df = df.dropna(subset=["Date"]).set_index("Date")
+        else:
+            df.index = pd.to_datetime(df.index, errors="coerce")
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.sort_index(ascending=True)
+    df = df[~df.index.duplicated(keep="last")]
+    close_s = pd.to_numeric(df["Close"], errors="coerce").dropna()
+    if close_s.empty:
+        return empty
+
+    t0 = pd.Timestamp(close_s.index[-1]).normalize()
+    p0 = float(close_s.iloc[-1])
+
+    matched: dict[int, dict[str, Any]] = {0: {"date": t0.strftime("%Y-%m-%d"), "price": p0}}
+    delta_p: dict[int, float | None] = {0: 0.0}
+
+    for w in (90, 60, 30, 7):
+        target_dt = t0 - pd.Timedelta(days=w)
+        sub = close_s[close_s.index <= target_dt]
+        if not sub.empty:
+            m_dt = pd.Timestamp(sub.index[-1]).normalize()
+            p_w = float(sub.iloc[-1])
+        else:
+            m_dt = pd.Timestamp(close_s.index[0]).normalize()
+            p_w = float(close_s.iloc[0])
+        matched[w] = {"date": m_dt.strftime("%Y-%m-%d"), "price": round(p_w, 4)}
+        delta_p[w] = round((p0 - p_w) / p_w * 100.0, 2) if p_w > 0 else None
+
+    # 5-trading-day recent spike/plunge lag warning (|ΔP_5d| >= 8.0%)
+    idx_5d = -6 if len(close_s) >= 6 else 0
+    p_5d = float(close_s.iloc[idx_5d])
+    dp_5d = round((p0 - p_5d) / p_5d * 100.0, 2) if p_5d > 0 else 0.0
+    lag_warn = bool(abs(dp_5d) >= 8.0)
+
+    # 90-day normalized daily price curve anchored at matched[90]["date"] = 0.0%
+    t_base = pd.Timestamp(matched[90]["date"])
+    p_base = float(matched[90]["price"])
+    slice_90 = close_s[close_s.index >= t_base]
+    price_series_90d: list[dict[str, Any]] = []
+    if p_base > 0 and not slice_90.empty:
+        for dt_i, c_i in slice_90.items():
+            price_series_90d.append({
+                "date": pd.Timestamp(dt_i).strftime("%Y-%m-%d"),
+                "close": round(float(c_i), 2),
+                "cum_pct": round((float(c_i) / p_base - 1.0) * 100.0, 2),
+            })
+
+    return {
+        "has_prices": True,
+        "t0": t0.strftime("%Y-%m-%d"),
+        "p0": round(p0, 2),
+        "matched": matched,
+        "delta_p": delta_p,
+        "delta_p_5d_pct": dp_5d,
+        "lag_warning": lag_warn,
+        "price_series_90d": price_series_90d,
+    }
+
+
+def _fetch_raw_yf_estimate_bundle(sym: str) -> dict[str, Any]:
+    """Fetch raw estimate tables & upgrade/downgrade actions from `yf.Ticker(sym)` with full fault isolation."""
+    bundle: dict[str, Any] = {
+        "fetched": False,
+        "currency": "USD",
+        "fiscal_ref_0y": "",
+        "fiscal_ref_1y": "",
+        "earnings_est": {},
+        "revenue_est": {},
+        "eps_trend": {},
+        "eps_revisions": {},
+        "upgrades_downgrades": [],
+    }
+    try:
+        tk = yf.Ticker(sym)
+        ee = getattr(tk, "earnings_estimate", None)
+        re_df = getattr(tk, "revenue_estimate", None)
+        et = getattr(tk, "eps_trend", None)
+        er = getattr(tk, "eps_revisions", None)
+
+        detected_ccy = ""
+        for pk in ESTIMATE_PERIOD_KEYS:
+            e_row = _extract_period_row(ee, pk)
+            r_row = _extract_period_row(re_df, pk)
+            t_row = _extract_eps_trend_row(et, pk)
+            v_row = _extract_eps_revisions_row(er, pk)
+            if e_row:
+                bundle["earnings_est"][pk] = e_row
+            if r_row:
+                bundle["revenue_est"][pk] = r_row
+            if t_row:
+                bundle["eps_trend"][pk] = t_row
+            bundle["eps_revisions"][pk] = v_row
+            if not detected_ccy:
+                detected_ccy = e_row.get("currency") or r_row.get("currency") or t_row.get("currency") or ""
+
+        try:
+            ud_raw = getattr(tk, "upgrades_downgrades", None)
+            bundle["upgrades_downgrades"] = _extract_recent_upgrades_downgrades(ud_raw, lookback_days=30, max_items=5)
+        except Exception as exc_ud:
+            logger.debug("upgrades_downgrades unavailable for %s: %s", sym, exc_ud)
+
+        try:
+            info = tk.info or {}
+            if not detected_ccy:
+                detected_ccy = str(info.get("financialCurrency") or info.get("currency") or "USD").upper().strip()
+            nfy_ts = info.get("nextFiscalYearEnd") or info.get("lastFiscalYearEnd")
+            if nfy_ts:
+                dt_fy = datetime.fromtimestamp(int(nfy_ts), tz=timezone.utc)
+                if not info.get("nextFiscalYearEnd") and info.get("lastFiscalYearEnd"):
+                    fy0_year = dt_fy.year + 1
+                else:
+                    fy0_year = dt_fy.year
+                bundle["fiscal_ref_0y"] = f"{fy0_year:04d}-{dt_fy.month:02d}"
+                bundle["fiscal_ref_1y"] = f"{fy0_year + 1:04d}-{dt_fy.month:02d}"
+        except Exception:
+            pass
+
+        bundle["currency"] = (detected_ccy or "USD").upper().strip()
+        bundle["fetched"] = bool(bundle["earnings_est"] or bundle["revenue_est"] or bundle["eps_trend"])
+    except Exception as exc:
+        logger.debug("Estimate revision bundle fetch failed for %s: %s", sym, exc)
+
+    return bundle
+
+
+def _assemble_estimate_revision_payload(
+    sym: str,
+    raw_bundle: dict[str, Any],
+    price_df: pd.DataFrame | None,
+    stock_row: dict[str, Any] | pd.Series | None,
+    cache_mgr: SQLiteCacheManager,
+    history_df: pd.DataFrame | None = None,
+) -> dict[str, Any]:
+    """Assemble full estimate revision, 7-way 30d/90d divergence, 90d normalized chart, and unified FY1/FY2 target price."""
+    row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
+    curr_close = _clean_opt_float(row_dict.get("Close"))
+    p_match = _match_calendar_prices(price_df, fallback_close=curr_close)
+    if curr_close is None or curr_close <= 0:
+        curr_close = _clean_opt_float(p_match.get("p0"))
+
+    raw_per_5y = _clean_opt_float(row_dict.get("PER_5Y_Median"))
+    if raw_per_5y is not None and raw_per_5y <= 0:
+        raw_per_5y = None
+    fwd_pe_snap = _clean_opt_float(row_dict.get("Fwd_PER"))
+    if fwd_pe_snap is not None and fwd_pe_snap <= 0:
+        fwd_pe_snap = None
+    ttm_eps_snap = _clean_opt_float(row_dict.get("TTM_EPS"))
+
+    is_capped = bool(raw_per_5y is not None and raw_per_5y > CONSENSUS_PER_CAP)
+    base_multiple = min(raw_per_5y, CONSENSUS_PER_CAP) if raw_per_5y is not None else None
+
+    src_ccy = str(raw_bundle.get("currency") or "USD").upper().strip() or "USD"
+    fx_rate = 1.0
+    fx_converted = False
+    if src_ccy != "USD":
+        fx_obj = _get_fx_series(src_ccy, "USD", cache_mgr)
+        if isinstance(fx_obj, pd.Series) and not fx_obj.empty:
+            last_fx = pd.to_numeric(fx_obj.iloc[-1], errors="coerce")
+            if pd.notna(last_fx) and float(last_fx) > 0:
+                fx_rate = float(last_fx)
+                fx_converted = True
+        elif isinstance(fx_obj, (int, float)) and float(fx_obj) > 0 and float(fx_obj) != 1.0:
+            fx_rate = float(fx_obj)
+            fx_converted = True
+
+    ee_map = raw_bundle.get("earnings_est") or {}
+    re_map = raw_bundle.get("revenue_est") or {}
+    et_map = raw_bundle.get("eps_trend") or {}
+    er_map = raw_bundle.get("eps_revisions") or {}
+
+    # ADR per-share bundle calibration using FY1 (`0y`) or FY2 (`+1y`) EPS vs Close / Fwd_PER
+    ref_eps_raw = (ee_map.get("0y") or {}).get("avg")
+    if ref_eps_raw is None:
+        ref_eps_raw = (ee_map.get("+1y") or {}).get("avg")
+    if ref_eps_raw is None:
+        ref_eps_raw = (et_map.get("0y") or {}).get("current")
+    ref_eps_usd_pre = (float(ref_eps_raw) * fx_rate) if ref_eps_raw is not None else None
+    implied_fwd_eps = (curr_close / fwd_pe_snap) if (curr_close and fwd_pe_snap) else None
+    adr_scale = _snap_adr_eps_scale(ref_eps_usd_pre, implied_fwd_eps)
+
+    # Dual-class unit contamination guard (e.g. BRK-A EPS on BRK-B price)
+    check_eps_raw = (ee_map.get("+1y") or {}).get("avg") or (ee_map.get("0y") or {}).get("avg") or (et_map.get("+1y") or {}).get("current")
+    check_eps_usd = (float(check_eps_raw) * fx_rate * adr_scale) if check_eps_raw is not None else None
+    unit_mismatch = is_dual_class_unit_contaminated(
+        close_price=curr_close,
+        eps_usd=check_eps_usd,
+        snapshot_fwd_pe=fwd_pe_snap,
+        ttm_eps=ttm_eps_snap,
+    )
+
+    if unit_mismatch:
+        mismatch_reason = "컨센서스 단위 불일치/미제공으로 괴리율 및 예상 주가 산출을 생략합니다."
+        empty_target = {
+            "ticker": sym,
+            "available": False,
+            "unit_mismatch": True,
+            "source_currency": src_ccy,
+            "fx_converted": fx_converted,
+            "fx_rate_to_usd": round(fx_rate, 4),
+            "adr_scale_applied": float(adr_scale),
+            "current_price": round(curr_close, 2) if curr_close is not None else None,
+            "raw_per_5y_median": round(raw_per_5y, 2) if raw_per_5y is not None else None,
+            "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
+            "is_capped_at_45": is_capped,
+            "can_estimate_price": False,
+            "skip_reason": mismatch_reason,
+            "periods": [],
+        }
+        return {
+            "ticker": sym,
+            "available": False,
+            "unit_mismatch": True,
+            "skip_reason": mismatch_reason,
+            "source_currency": src_ccy,
+            "fx_converted": fx_converted,
+            "fx_rate_to_usd": round(fx_rate, 4),
+            "adr_scale_applied": float(adr_scale),
+            "current_price": round(curr_close, 2) if curr_close is not None else None,
+            "lag_warning": bool(p_match.get("lag_warning", False)),
+            "delta_p_5d_pct": p_match.get("delta_p_5d_pct"),
+            "verdict_30d": classify_price_estimate_divergence(None, None, window_days=30),
+            "verdict_90d": classify_price_estimate_divergence(None, None, window_days=90),
+            "revisions_summary": {"up7": 0, "down7": 0, "up30": 0, "down30": 0, "tot30": 0, "down_ratio": 0.0, "down_ratio_pct_str": "0.0%"},
+            "consensus_rows_4": [],
+            "consensus_target": empty_target,
+            "chart_90d": {"available": False, "price_daily": [], "eps_points": [], "rev_history_ready": False, "rev_trading_days": 0, "rev_series": {}},
+            "upgrades_downgrades": raw_bundle.get("upgrades_downgrades") or [],
+        }
+
+    def _conv_eps(v: float | None) -> float | None:
+        return round(float(v) * fx_rate * adr_scale, 4) if v is not None else None
+
+    def _conv_rev_b(v: float | None) -> float | None:
+        return round((float(v) * fx_rate) / 1e9, 3) if v is not None else None
+
+    # Scale eps_trend for all 4 periods into USD per share
+    trend_usd: dict[str, dict[str, float | None]] = {}
+    for pk in ESTIMATE_PERIOD_KEYS:
+        tr = et_map.get(pk) or {}
+        e_curr_fallback = (ee_map.get(pk) or {}).get("avg")
+        curr_e = tr.get("current") if tr.get("current") is not None else e_curr_fallback
+        trend_usd[pk] = {
+            "current": _conv_eps(curr_e),
+            "7daysAgo": _conv_eps(tr.get("7daysAgo")),
+            "30daysAgo": _conv_eps(tr.get("30daysAgo")),
+            "60daysAgo": _conv_eps(tr.get("60daysAgo")),
+            "90daysAgo": _conv_eps(tr.get("90daysAgo")),
+        }
+
+    # Build unified 4-row consensus table (`0q`, `+1q`, `0y`, `+1y`) AND FY1/FY2 target price from IDENTICAL numbers
+    consensus_rows_4: list[dict[str, Any]] = []
+    fy_target_periods: list[dict[str, Any]] = []
+    any_target_ok = False
+    has_any_fy_eps = False
+    has_neg_fy_eps = False
+
+    for pk in ESTIMATE_PERIOD_KEYS:
+        e_src = ee_map.get(pk) or {}
+        r_src = re_map.get(pk) or {}
+        t_src = trend_usd.get(pk) or {}
+        v_src = er_map.get(pk) or {"up7": 0, "up30": 0, "down7": 0, "down30": 0}
+
+        eps_avg_u = _conv_eps(e_src.get("avg")) if e_src.get("avg") is not None else t_src.get("current")
+        eps_low_u = _conv_eps(e_src.get("low"))
+        eps_high_u = _conv_eps(e_src.get("high"))
+        rev_avg_b = _conv_rev_b(r_src.get("avg"))
+        rev_low_b = _conv_rev_b(r_src.get("low"))
+        rev_high_b = _conv_rev_b(r_src.get("high"))
+
+        chg_30_pk = compute_eps_revision_change(eps_avg_u, t_src.get("30daysAgo"))
+        chg_90_pk = compute_eps_revision_change(eps_avg_u, t_src.get("90daysAgo"))
+        analysts_cnt = e_src.get("analysts") or r_src.get("analysts")
+
+        row_item = {
+            "period_key": pk,
+            "label": ESTIMATE_PERIOD_LABELS[pk],
+            "revenue_b": round(rev_avg_b, 2) if rev_avg_b is not None else None,
+            "revenue_low_b": round(rev_low_b, 2) if rev_low_b is not None else None,
+            "revenue_high_b": round(rev_high_b, 2) if rev_high_b is not None else None,
+            "rev_growth_pct": round(float(r_src["growth_pct"]), 2) if r_src.get("growth_pct") is not None else None,
+            "eps_usd": round(eps_avg_u, 2) if eps_avg_u is not None else None,
+            "eps_low_usd": round(eps_low_u, 2) if eps_low_u is not None else None,
+            "eps_high_usd": round(eps_high_u, 2) if eps_high_u is not None else None,
+            "eps_growth_pct": round(float(e_src["growth_pct"]), 2) if e_src.get("growth_pct") is not None else None,
+            "eps_rev_30d_pct": chg_30_pk.get("pct"),
+            "eps_rev_30d_display": chg_30_pk.get("display", "N/A"),
+            "eps_rev_90d_display": chg_90_pk.get("display", "N/A"),
+            "up30": v_src.get("up30", 0),
+            "down30": v_src.get("down30", 0),
+            "analysts": analysts_cnt,
+        }
+        consensus_rows_4.append(row_item)
+
+        if pk in ("0y", "+1y"):
+            fy_code = "FY1" if pk == "0y" else "FY2"
+            fy_label = ESTIMATE_PERIOD_LABELS[pk]
+            if row_item["eps_usd"] is not None:
+                has_any_fy_eps = True
+                if row_item["eps_usd"] <= 0:
+                    has_neg_fy_eps = True
+
+            implied_price = None
+            upside_pct = None
+            if base_multiple is not None and eps_avg_u is not None and eps_avg_u > 0:
+                implied_price = round(base_multiple * round(eps_avg_u, 2), 2)
+                any_target_ok = True
+                if curr_close is not None and curr_close > 0:
+                    upside_pct = round((implied_price / curr_close - 1.0) * 100.0, 2)
+
+            fy_target_periods.append({
+                "period": fy_code,
+                "period_key": pk,
+                "label": fy_label,
+                "revenue_b": row_item["revenue_b"],
+                "rev_growth_pct": row_item["rev_growth_pct"],
+                "eps_usd": row_item["eps_usd"],
+                "eps_growth_pct": row_item["eps_growth_pct"],
+                "analysts": analysts_cnt,
+                "implied_price": implied_price,
+                "upside_pct": upside_pct,
+            })
+
+    skip_reason = ""
+    if not any_target_ok:
+        if not has_any_fy_eps or has_neg_fy_eps:
+            skip_reason = "컨센서스 EPS 추정치 미제공(또는 적자 전망)으로 예상 주가 산출 생략"
+        elif base_multiple is None:
+            skip_reason = "과거 5년 중앙값 PER 미확인으로 예상 주가 산출 생략"
+        else:
+            skip_reason = "유효한 컨센서스 EPS 추정치 부족으로 예상 주가 산출 생략"
+
+    consensus_target = {
+        "ticker": sym,
+        "available": bool(raw_bundle.get("fetched", False)),
+        "unit_mismatch": False,
+        "source_currency": src_ccy,
+        "fx_converted": fx_converted,
+        "fx_rate_to_usd": round(fx_rate, 4),
+        "adr_scale_applied": float(adr_scale),
+        "current_price": round(curr_close, 2) if curr_close is not None else None,
+        "raw_per_5y_median": round(raw_per_5y, 2) if raw_per_5y is not None else None,
+        "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
+        "is_capped_at_45": is_capped,
+        "can_estimate_price": any_target_ok,
+        "skip_reason": skip_reason,
+        "periods": fy_target_periods,
+    }
+
+    # Choose primary EPS horizon for divergence: `+1y` (내년 FY2) default, fallback to `0y` (올해 FY1)
+    t_1y = trend_usd.get("+1y") or {}
+    t_0y = trend_usd.get("0y") or {}
+    if t_1y.get("current") is not None and (t_1y.get("30daysAgo") is not None or t_1y.get("90daysAgo") is not None):
+        primary_pk = "+1y"
+        primary_lbl = "FY2 (내년)"
+    elif t_0y.get("current") is not None and (t_0y.get("30daysAgo") is not None or t_0y.get("90daysAgo") is not None):
+        primary_pk = "0y"
+        primary_lbl = "FY1 (올해)"
+    else:
+        primary_pk = "+1y"
+        primary_lbl = "FY2 (내년)"
+
+    p_tr = trend_usd.get(primary_pk) or {}
+    p_rev_cnt = er_map.get(primary_pk) or {"up7": 0, "up30": 0, "down7": 0, "down30": 0}
+    up30 = int(p_rev_cnt.get("up30", 0))
+    down30 = int(p_rev_cnt.get("down30", 0))
+    tot30 = up30 + down30
+    down_ratio = (float(down30) / float(tot30)) if tot30 > 0 else 0.0
+
+    eps_chg_30 = compute_eps_revision_change(p_tr.get("current"), p_tr.get("30daysAgo"))
+    eps_chg_90 = compute_eps_revision_change(p_tr.get("current"), p_tr.get("90daysAgo"))
+    dp_map = p_match.get("delta_p") or {}
+
+    verdict_30d = classify_price_estimate_divergence(
+        delta_price_pct=dp_map.get(30),
+        eps_change=eps_chg_30,
+        up30=up30,
+        down30=down30,
+        window_days=30,
+    )
+    verdict_90d = classify_price_estimate_divergence(
+        delta_price_pct=dp_map.get(90),
+        eps_change=eps_chg_90,
+        up30=up30,
+        down30=down30,
+        window_days=90,
+    )
+
+    # Build 5-point normalized 90-day EPS curves (-90d = 0.0% -> -60d -> -30d -> -7d -> t0)
+    matched_dates = p_match.get("matched") or {}
+    eps_points_90d: list[dict[str, Any]] = []
+    if p_match.get("has_prices") and 90 in matched_dates:
+        base_1y = t_1y.get("90daysAgo")
+        base_0y = t_0y.get("90daysAgo")
+        step_defs = [
+            (90, "90daysAgo", "-90일"),
+            (60, "60daysAgo", "-60일"),
+            (30, "30daysAgo", "-30일"),
+            (7, "7daysAgo", "-7일"),
+            (0, "current", "현재"),
+        ]
+        for w_day, col_k, tag_lbl in step_defs:
+            dt_str = (matched_dates.get(w_day) or {}).get("date")
+            if not dt_str:
+                continue
+            v1 = t_1y.get(col_k)
+            v0 = t_0y.get(col_k)
+            c1 = None
+            if base_1y is not None and v1 is not None and abs(base_1y) >= 0.05 and (base_1y * v1 > 0):
+                c1 = round((v1 - base_1y) / abs(base_1y) * 100.0, 2)
+            c0 = None
+            if base_0y is not None and v0 is not None and abs(base_0y) >= 0.05 and (base_0y * v0 > 0):
+                c0 = round((v0 - base_0y) / abs(base_0y) * 100.0, 2)
+            eps_points_90d.append({
+                "offset_days": w_day,
+                "tag": tag_lbl,
+                "date": dt_str,
+                "eps_1y_usd": round(v1, 2) if v1 is not None else None,
+                "eps_0y_usd": round(v0, 2) if v0 is not None else None,
+                "eps_1y_cum_pct": c1,
+                "eps_0y_cum_pct": c0,
+            })
+
+    # Optional accumulated daily revenue estimate history from `data-history` CSV (>=14 trading days)
+    rev_trading_days = 0
+    rev_series_out: dict[str, list[dict[str, Any]]] = {}
+    if isinstance(history_df, pd.DataFrame) and not history_df.empty:
+        sub_h = history_df[history_df["ticker"] == sym].copy()
+        if not sub_h.empty and p_match.get("has_prices") and 90 in matched_dates:
+            t_base_dt = pd.Timestamp(matched_dates[90]["date"])
+            sub_h = sub_h[sub_h["date"] >= t_base_dt]
+            rev_trading_days = int(sub_h["date"].dt.normalize().nunique())
+            if rev_trading_days >= MIN_REV_HISTORY_TRADING_DAYS:
+                for pk_h in ("+1y", "0y"):
+                    p_df_h = sub_h[sub_h["period"] == pk_h]
+                    rebased = rebase_estimate_series_on_fiscal_rollover(p_df_h, value_col="rev_avg")
+                    if len(rebased) >= 2:
+                        rev_series_out[pk_h] = [
+                            {
+                                "date": pd.Timestamp(r["date"]).strftime("%Y-%m-%d"),
+                                "rev_b": round(float(r["raw_val"]) * fx_rate / 1e9, 2),
+                                "cum_pct": round(float(r["cum_pct"]), 2),
+                                "is_rollover": bool(r["is_rollover"]),
+                            }
+                            for _, r in rebased.iterrows()
+                        ]
+
+    has_revision = bool(verdict_30d.get("available") or verdict_90d.get("available"))
+    implied_fwd_pe_now = (
+        round(curr_close / p_tr["current"], 2)
+        if (curr_close and p_tr.get("current") and p_tr["current"] > 0)
+        else fwd_pe_snap
+    )
+
+    return {
+        "ticker": sym,
+        "available": has_revision,
+        "unit_mismatch": False,
+        "skip_reason": "" if has_revision else "해당 종목의 컨센서스 EPS 수정 추이 데이터가 제공되지 않습니다.",
+        "source_currency": src_ccy,
+        "fx_converted": fx_converted,
+        "fx_rate_to_usd": round(fx_rate, 4),
+        "adr_scale_applied": float(adr_scale),
+        "current_price": round(curr_close, 2) if curr_close is not None else None,
+        "t0_date": p_match.get("t0"),
+        "primary_period_key": primary_pk,
+        "primary_period_label": primary_lbl,
+        "primary_eps_current": round(p_tr["current"], 2) if p_tr.get("current") is not None else None,
+        "implied_fwd_pe": implied_fwd_pe_now,
+        "lag_warning": bool(p_match.get("lag_warning", False)),
+        "delta_p_5d_pct": p_match.get("delta_p_5d_pct"),
+        "verdict_30d": verdict_30d,
+        "verdict_90d": verdict_90d,
+        "revisions_summary": {
+            "up7": int(p_rev_cnt.get("up7", 0)),
+            "down7": int(p_rev_cnt.get("down7", 0)),
+            "up30": up30,
+            "down30": down30,
+            "tot30": tot30,
+            "down_ratio": round(down_ratio, 4),
+            "down_ratio_pct_str": f"{down_ratio * 100.0:.0f}%" if tot30 > 0 else "0%",
+        },
+        "consensus_rows_4": consensus_rows_4,
+        "consensus_target": consensus_target,
+        "chart_90d": {
+            "available": bool(p_match.get("price_series_90d") and eps_points_90d),
+            "base_date": (matched_dates.get(90) or {}).get("date"),
+            "price_daily": p_match.get("price_series_90d") or [],
+            "eps_points": eps_points_90d,
+            "rev_history_ready": bool(rev_trading_days >= MIN_REV_HISTORY_TRADING_DAYS and rev_series_out),
+            "rev_trading_days": rev_trading_days,
+            "rev_series": rev_series_out,
+        },
+        "upgrades_downgrades": raw_bundle.get("upgrades_downgrades") or [],
+    }
+
+
+def get_estimate_revision_data(
+    ticker: str,
+    price_df: pd.DataFrame | None = None,
+    stock_row: dict[str, Any] | pd.Series | None = None,
+    force_refresh: bool = False,
+    cache: SQLiteCacheManager | None = None,
+) -> dict[str, Any]:
+    """On-demand fetcher for forward EPS/Revenue estimate revisions, 7-way divergence, and unified FY1/FY2 target price (12h cached)."""
+    sym = normalize_ticker(ticker)
+    cache_mgr = cache or default_cache
+    if not sym:
+        return _assemble_estimate_revision_payload("", {"fetched": False}, price_df, stock_row, cache_mgr)
+
+    cache_key = f"{ESTIMATE_REV_CACHE_PREFIX}{sym}"
+    raw_bundle: dict[str, Any] | None = None
+
+    if not force_refresh:
+        cached = cache_mgr.get(cache_key, max_age_seconds=TTL_DAILY_DATA)
+        if isinstance(cached, dict) and "earnings_est" in cached and "eps_trend" in cached:
+            raw_bundle = cached
+
+    if raw_bundle is None:
+        raw_bundle = _fetch_raw_yf_estimate_bundle(sym)
+        if raw_bundle.get("fetched"):
+            cache_mgr.set(cache_key, raw_bundle, ttl_seconds=TTL_DAILY_DATA)
+        else:
+            stale = cache_mgr.get(cache_key, allow_stale=True)
+            if isinstance(stale, dict) and "earnings_est" in stale:
+                raw_bundle = stale
+            else:
+                cache_mgr.set(cache_key, raw_bundle, ttl_seconds=TTL_DAILY_DATA)
+
+    history_df = load_accumulated_estimate_history(force_refresh=force_refresh, cache=cache_mgr)
+    return _assemble_estimate_revision_payload(
+        sym=sym,
+        raw_bundle=raw_bundle,
+        price_df=price_df,
+        stock_row=stock_row,
+        cache_mgr=cache_mgr,
+        history_df=history_df,
+    )
+
+
 def _compute_consensus_payload(
     ticker: str,
     raw_est: dict[str, Any],
     stock_row: dict[str, Any] | pd.Series | None,
     cache_mgr: SQLiteCacheManager,
 ) -> dict[str, Any]:
-    """Convert raw FY1/FY2 consensus estimates to USD, apply 45x PER cap, and compute implied prices."""
+    """Backward-compatible helper building FY1/FY2 consensus target payload (with dual-class contamination guard)."""
     row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
     curr_close = pd.to_numeric(row_dict.get("Close"), errors="coerce")
     curr_close_f = float(curr_close) if (pd.notna(curr_close) and float(curr_close) > 0) else None
@@ -1949,6 +3001,8 @@ def _compute_consensus_payload(
     raw_per_5y_f = float(raw_per_5y) if (pd.notna(raw_per_5y) and float(raw_per_5y) > 0) else None
     fwd_pe = pd.to_numeric(row_dict.get("Fwd_PER"), errors="coerce")
     fwd_pe_f = float(fwd_pe) if (pd.notna(fwd_pe) and float(fwd_pe) > 0) else None
+    ttm_eps = pd.to_numeric(row_dict.get("TTM_EPS"), errors="coerce")
+    ttm_eps_f = float(ttm_eps) if pd.notna(ttm_eps) else None
 
     is_capped = bool(raw_per_5y_f is not None and raw_per_5y_f > CONSENSUS_PER_CAP)
     base_multiple = min(raw_per_5y_f, CONSENSUS_PER_CAP) if raw_per_5y_f is not None else None
@@ -1970,10 +3024,28 @@ def _compute_consensus_payload(
     fy1_raw = raw_est.get("fy1") or {}
     fy2_raw = raw_est.get("fy2") or {}
 
-    # Cross-check ADR share bundle ratio against Close / Fwd_PER
     fy1_eps_usd_pre = (fy1_raw.get("eps_avg") * fx_rate) if fy1_raw.get("eps_avg") is not None else None
     implied_fwd_eps = (curr_close_f / fwd_pe_f) if (curr_close_f is not None and fwd_pe_f is not None) else None
     adr_scale = _snap_adr_eps_scale(fy1_eps_usd_pre, implied_fwd_eps)
+
+    check_eps = ((fy2_raw.get("eps_avg") or fy1_raw.get("eps_avg")) * fx_rate * adr_scale) if (fy2_raw.get("eps_avg") or fy1_raw.get("eps_avg")) is not None else None
+    if is_dual_class_unit_contaminated(curr_close_f, check_eps, snapshot_fwd_pe=fwd_pe_f, ttm_eps=ttm_eps_f):
+        return {
+            "ticker": ticker,
+            "available": False,
+            "unit_mismatch": True,
+            "source_currency": src_ccy,
+            "fx_converted": fx_converted,
+            "fx_rate_to_usd": round(fx_rate, 4),
+            "adr_scale_applied": float(adr_scale),
+            "current_price": round(curr_close_f, 2) if curr_close_f is not None else None,
+            "raw_per_5y_median": round(raw_per_5y_f, 2) if raw_per_5y_f is not None else None,
+            "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
+            "is_capped_at_45": is_capped,
+            "can_estimate_price": False,
+            "skip_reason": "컨센서스 단위 불일치/미제공으로 괴리율 및 예상 주가 산출을 생략합니다.",
+            "periods": [],
+        }
 
     periods_out: list[dict[str, Any]] = []
     any_target_ok = False
@@ -1994,7 +3066,7 @@ def _compute_consensus_payload(
         implied_price = None
         upside_pct = None
         if base_multiple is not None and eps_usd is not None and eps_usd > 0:
-            implied_price = round(base_multiple * eps_usd, 2)
+            implied_price = round(base_multiple * round(eps_usd, 2), 2)
             any_target_ok = True
             if curr_close_f is not None and curr_close_f > 0:
                 upside_pct = round((implied_price / curr_close_f - 1.0) * 100.0, 2)
@@ -2023,6 +3095,7 @@ def _compute_consensus_payload(
     return {
         "ticker": ticker,
         "available": bool(raw_est.get("available", False)),
+        "unit_mismatch": False,
         "source_currency": src_ccy,
         "fx_converted": fx_converted,
         "fx_rate_to_usd": round(fx_rate, 4),
@@ -2042,62 +3115,17 @@ def fetch_consensus_estimates(
     stock_row: dict[str, Any] | pd.Series | None = None,
     force_refresh: bool = False,
     cache: SQLiteCacheManager | None = None,
+    price_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
-    """Fetch FY1/FY2 consensus Revenue & EPS estimates from yfinance (12h cached, FX/ADR-safe)."""
-    sym = normalize_ticker(ticker)
-    cache_mgr = cache or default_cache
-    if not sym:
-        return _compute_consensus_payload("", {"available": False}, stock_row, cache_mgr)
-
-    cache_key = f"{CONSENSUS_CACHE_PREFIX}{sym}"
-    raw_est: dict[str, Any] | None = None
-
-    if not force_refresh:
-        cached = cache_mgr.get(cache_key, max_age_seconds=TTL_DAILY_DATA)
-        if isinstance(cached, dict) and "fy1" in cached and "fy2" in cached:
-            raw_est = cached
-
-    if raw_est is None:
-        raw_est = {"available": False, "currency": "USD", "fy1": {}, "fy2": {}}
-        try:
-            tk = yf.Ticker(sym)
-            ee = getattr(tk, "earnings_estimate", None)
-            re_df = getattr(tk, "revenue_estimate", None)
-
-            fy1_e = _extract_period_row(ee, "0y")
-            fy2_e = _extract_period_row(ee, "+1y")
-            fy1_r = _extract_period_row(re_df, "0y")
-            fy2_r = _extract_period_row(re_df, "+1y")
-
-            ccy = fy1_e.get("currency") or fy1_r.get("currency") or fy2_e.get("currency") or fy2_r.get("currency") or "USD"
-            raw_est = {
-                "available": bool(fy1_e or fy2_e or fy1_r or fy2_r),
-                "currency": ccy,
-                "fy1": {
-                    "eps_avg": fy1_e.get("avg"),
-                    "eps_growth_pct": fy1_e.get("growth_pct"),
-                    "eps_analysts": fy1_e.get("analysts"),
-                    "rev_avg": fy1_r.get("avg"),
-                    "rev_growth_pct": fy1_r.get("growth_pct"),
-                    "rev_analysts": fy1_r.get("analysts"),
-                },
-                "fy2": {
-                    "eps_avg": fy2_e.get("avg"),
-                    "eps_growth_pct": fy2_e.get("growth_pct"),
-                    "eps_analysts": fy2_e.get("analysts"),
-                    "rev_avg": fy2_r.get("avg"),
-                    "rev_growth_pct": fy2_r.get("growth_pct"),
-                    "rev_analysts": fy2_r.get("analysts"),
-                },
-            }
-            cache_mgr.set(cache_key, raw_est, ttl_seconds=TTL_DAILY_DATA)
-        except Exception as exc:
-            logger.debug("Consensus estimates unavailable for %s: %s", sym, exc)
-            stale = cache_mgr.get(cache_key, allow_stale=True)
-            if isinstance(stale, dict) and "fy1" in stale:
-                raw_est = stale
-
-    return _compute_consensus_payload(sym, raw_est, stock_row, cache_mgr)
+    """Fetch FY1/FY2 consensus Revenue & EPS estimates via unified `get_estimate_revision_data` source."""
+    rev = get_estimate_revision_data(
+        ticker=ticker,
+        price_df=price_df,
+        stock_row=stock_row,
+        force_refresh=force_refresh,
+        cache=cache,
+    )
+    return rev["consensus_target"]
 
 
 # ---------------------------------------------------------------------------

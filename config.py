@@ -61,6 +61,22 @@ def get_edgar_identity() -> str | None:
     return get_secret("EDGAR_IDENTITY")
 
 
+DEFAULT_GITHUB_REPO: str = "acafree0-lang/us-value-screener"
+ESTIMATE_HISTORY_BRANCH: str = "data-history"
+ESTIMATE_HISTORY_CSV_RELPATH: str = "data/estimate_snapshots.csv"
+
+
+def get_github_repo() -> str:
+    """Retrieve target GitHub repository ('owner/repo') for accumulated estimate CSV history."""
+    val = get_secret("GITHUB_REPO", DEFAULT_GITHUB_REPO)
+    return (val or DEFAULT_GITHUB_REPO).strip().strip("/")
+
+
+def get_github_token() -> str | None:
+    """Retrieve optional GitHub Personal Access Token for private/rate-limit-safe raw CSV reads."""
+    return get_secret("GITHUB_TOKEN")
+
+
 # ---------------------------------------------------------------------------
 # SQLite Cache TTLs (in seconds)
 # ---------------------------------------------------------------------------
@@ -350,3 +366,15 @@ FALLBACK_TICKER_METADATA: dict[str, dict[str, Any]] = {
     "CMCSA": {"Company": "Comcast Corp", "Sector": "Communication Services", "Industry": "Telecom Services"},
     "GILD": {"Company": "Gilead Sciences Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
 }
+
+
+def get_fallback_universe_tickers() -> list[str]:
+    """Return deduplicated normalized backup universe tickers (S&P 500 Top 30 + Nasdaq-100 Top 30)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in FALLBACK_SP500_TOP30 + FALLBACK_NDX100_TOP30:
+        norm = normalize_ticker(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out

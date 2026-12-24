@@ -20,24 +20,30 @@ import scorer as _scorer_mod
 # Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
 if (
     not hasattr(_config_mod, "RSI_PERIOD")
+    or not hasattr(_config_mod, "get_github_repo")
     or getattr(_config_mod, "GEMINI_MODEL_NAME", "") != "gemini-4-neon"
     or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _config_mod = importlib.reload(_config_mod)
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
-if getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v4:":
+if (
+    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v5:"
+    or not hasattr(_ai_mod, "get_ai_report_cache_key")
+):
     _ai_mod = importlib.reload(_ai_mod)
 if (
     not hasattr(_stock_mod, "build_short_term_timing_summary")
     or not hasattr(_stock_mod, "fetch_consensus_estimates")
     or not hasattr(_stock_mod, "build_financial_statement_tables")
+    or not hasattr(_stock_mod, "get_estimate_revision_data")
 ):
     _stock_mod = importlib.reload(_stock_mod)
 if (
     not hasattr(_scorer_mod, "classify_bento_bucket")
     or not hasattr(_scorer_mod, "build_score_breakdown")
     or not hasattr(_scorer_mod, "generate_rule_based_commentary")
+    or "rev_data" not in _scorer_mod.generate_rule_based_commentary.__code__.co_varnames
     or "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _scorer_mod = importlib.reload(_scorer_mod)
@@ -64,6 +70,7 @@ from stock_engine import (
     build_short_term_timing_summary,
     build_universe_dataset,
     fetch_consensus_estimates,
+    get_estimate_revision_data,
 )
 from universe import build_universe, parse_custom_tickers
 
@@ -1608,12 +1615,12 @@ CUSTOM_CSS = """
     .cons-table {
         width: 100%;
         border-collapse: collapse;
-        font-size: 0.77rem;
+        font-size: 0.74rem;
         color: var(--text-color);
     }
     .cons-table th,
     .cons-table td {
-        padding: 7px 6px;
+        padding: 6px 4px;
         border-bottom: 1px solid rgba(148, 163, 184, 0.22);
         text-align: right;
         white-space: nowrap;
@@ -1657,13 +1664,131 @@ CUSTOM_CSS = """
         margin-top: 8px;
         line-height: 1.45;
     }
+    .cons-bridge-box {
+        margin-top: 8px;
+        padding: 8px 11px;
+        border-radius: 9px;
+        font-size: 0.77rem;
+        font-weight: 600;
+        line-height: 1.45;
+        color: var(--text-color);
+        background: rgba(245, 158, 11, 0.11);
+        border: 1px solid rgba(245, 158, 11, 0.34);
+        border-left: 3.5px solid #f59e0b;
+        word-break: keep-all;
+    }
+    .cons-caution-box {
+        margin-top: 8px;
+        padding: 8px 11px;
+        border-radius: 9px;
+        font-size: 0.77rem;
+        font-weight: 650;
+        line-height: 1.45;
+        color: var(--text-color);
+        background: rgba(244, 63, 94, 0.10);
+        border: 1px solid rgba(244, 63, 94, 0.34);
+        border-left: 3.5px solid #f43f5e;
+        word-break: keep-all;
+    }
+
+    /* Section 05B: Price vs Forward Estimate Revision Divergence Card */
+    .rev-verdict-bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 10px 13px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-left: 4px solid #64748b;
+        background: rgba(148, 163, 184, 0.09);
+        color: var(--text-color);
+        margin: 6px 0 10px 0;
+        overflow: visible !important;
+    }
+    .rev-tone-red { background: rgba(244, 63, 94, 0.10); border-color: rgba(244, 63, 94, 0.34); border-left-color: #f43f5e; }
+    .rev-tone-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.36); border-left-color: #10b981; }
+    .rev-tone-orange { background: rgba(245, 158, 11, 0.11); border-color: rgba(245, 158, 11, 0.36); border-left-color: #f59e0b; }
+    .rev-tone-blue { background: rgba(59, 130, 246, 0.11); border-color: rgba(59, 130, 246, 0.36); border-left-color: #3b82f6; }
+    .rev-tone-yellow { background: rgba(234, 179, 8, 0.11); border-color: rgba(234, 179, 8, 0.36); border-left-color: #eab308; }
+    .rev-tone-neutral { background: rgba(148, 163, 184, 0.09); border-color: rgba(148, 163, 184, 0.28); border-left-color: #64748b; }
+
+    .rev-verdict-title {
+        font-size: 0.90rem;
+        font-weight: 800;
+        color: var(--text-color);
+        line-height: 1.35;
+        word-break: keep-all;
+    }
+    .rev-lag-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        font-size: 0.74rem;
+        font-weight: 750;
+        color: var(--text-color);
+        background: rgba(245, 158, 11, 0.18);
+        border: 1px solid rgba(245, 158, 11, 0.45);
+        font-variant-numeric: tabular-nums;
+    }
+    .rev-kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+        margin: 8px 0 10px 0;
+        overflow: visible !important;
+    }
+    .rev-kpi-tile {
+        display: block;
+        width: 100%;
+        min-width: 0;
+        box-sizing: border-box;
+        padding: 9px 11px;
+        border-radius: 10px;
+        background: rgba(148, 163, 184, 0.07);
+        border: 1px solid rgba(148, 163, 184, 0.22);
+        color: var(--text-color);
+        overflow: visible !important;
+    }
+    .rev-kpi-lbl {
+        display: block;
+        font-size: 0.73rem;
+        font-weight: 700;
+        color: var(--text-color);
+        opacity: 0.80;
+        margin-bottom: 3px;
+        word-break: keep-all;
+    }
+    .rev-kpi-val {
+        display: block;
+        font-size: 1.02rem;
+        font-weight: 850;
+        color: var(--text-color);
+        line-height: 1.3;
+        font-variant-numeric: tabular-nums;
+    }
+    .rev-kpi-sub {
+        display: block;
+        font-size: 0.73rem;
+        font-weight: 650;
+        color: var(--text-color);
+        opacity: 0.80;
+        margin-top: 3px;
+        line-height: 1.3;
+        font-variant-numeric: tabular-nums;
+        word-break: keep-all;
+    }
 
     @media (max-width: 980px) {
         .bento-tiles {
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .snap-grid-4,
-        .mq-grid-4 {
+        .mq-grid-4,
+        .rev-kpi-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .mq-grid-3,
@@ -1695,6 +1820,7 @@ CUSTOM_CSS = """
         .snap-grid-4,
         .mq-grid-4,
         .mq-grid-3,
+        .rev-kpi-grid,
         .cat-bar-grid,
         .pos-gauge-bar {
             grid-template-columns: 1fr;
@@ -1727,6 +1853,7 @@ CUSTOM_CSS = """
         .uv-card,
         .action-banner,
         .st-timing-wrap,
+        .rev-verdict-bar,
         .chart-guide-box {
             break-inside: avoid !important;
             page-break-inside: avoid !important;
@@ -2551,6 +2678,139 @@ def build_financial_metric_bar_chart(
     return fig
 
 
+def build_price_vs_estimate_90d_chart(
+    ticker: str,
+    rev_data: dict[str, Any],
+    show_rev_line: bool = False,
+) -> go.Figure:
+    """Build 90-day normalized comparison chart (0.0% at -90d): daily stock price vs 5-point forward EPS & optional revenue."""
+    fig = go.Figure()
+    c90 = (rev_data or {}).get("chart_90d") or {}
+    price_daily = c90.get("price_daily") or []
+    eps_points = c90.get("eps_points") or []
+
+    if not price_daily or not eps_points:
+        fig.add_annotation(
+            text=f"{ticker} · 최근 90일 주가 vs 추정 EPS 비교 시계열이 충분하지 않습니다.",
+            showarrow=False,
+            font=dict(size=13),
+        )
+        fig.update_layout(
+            height=305,
+            margin=dict(l=36, r=20, t=38, b=36),
+            paper_bgcolor="rgba(0,0,0,0)",
+            plot_bgcolor="rgba(0,0,0,0)",
+        )
+        return fig
+
+    p_dates = [p["date"] for p in price_daily]
+    p_pcts = [p["cum_pct"] for p in price_daily]
+    p_closes = [p["close"] for p in price_daily]
+
+    fig.add_hline(y=0.0, line_dash="dot", line_color="rgba(148, 163, 184, 0.55)", line_width=1.2)
+
+    fig.add_trace(
+        go.Scatter(
+            x=p_dates,
+            y=p_pcts,
+            mode="lines",
+            name="주가 누적 변화율 (%)",
+            line=dict(color="#3b82f6", width=2.4),
+            customdata=p_closes,
+            hovertemplate="<b>%{x}</b><br>주가 누적 변화: <b>%{y:+.2f}%</b> (종가 $%{customdata:,.2f})<extra></extra>",
+        )
+    )
+
+    pts_1y = [pt for pt in eps_points if pt.get("eps_1y_cum_pct") is not None]
+    if len(pts_1y) >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=[pt["date"] for pt in pts_1y],
+                y=[pt["eps_1y_cum_pct"] for pt in pts_1y],
+                mode="lines+markers",
+                name="FY2 (내년, +1y) 추정 EPS (%)",
+                line=dict(color="#10b981", width=2.8),
+                marker=dict(size=8, symbol="circle", line=dict(width=1.2, color="#064e3b")),
+                customdata=[[pt.get("tag", ""), pt.get("eps_1y_usd") or 0.0] for pt in pts_1y],
+                hovertemplate=(
+                    "<b>%{x} (%{customdata[0]})</b><br>"
+                    "FY2 추정 EPS 변화: <b>%{y:+.2f}%</b> (컨센서스 $%{customdata[1]:,.2f})<extra></extra>"
+                ),
+            )
+        )
+
+    pts_0y = [pt for pt in eps_points if pt.get("eps_0y_cum_pct") is not None]
+    if len(pts_0y) >= 2:
+        fig.add_trace(
+            go.Scatter(
+                x=[pt["date"] for pt in pts_0y],
+                y=[pt["eps_0y_cum_pct"] for pt in pts_0y],
+                mode="lines+markers",
+                name="FY1 (올해, 0y) 추정 EPS (%)",
+                line=dict(color="#f59e0b", width=2.1, dash="dash"),
+                marker=dict(size=7, symbol="diamond"),
+                customdata=[[pt.get("tag", ""), pt.get("eps_0y_usd") or 0.0] for pt in pts_0y],
+                hovertemplate=(
+                    "<b>%{x} (%{customdata[0]})</b><br>"
+                    "FY1 추정 EPS 변화: <b>%{y:+.2f}%</b> (컨센서스 $%{customdata[1]:,.2f})<extra></extra>"
+                ),
+            )
+        )
+
+    if show_rev_line and c90.get("rev_history_ready"):
+        rev_series_map = c90.get("rev_series") or {}
+        rev_pk = "+1y" if rev_series_map.get("+1y") else ("0y" if rev_series_map.get("0y") else "")
+        if rev_pk:
+            r_pts = rev_series_map[rev_pk]
+            r_lbl = "FY2 (내년) 추정 매출 (%)" if rev_pk == "+1y" else "FY1 (올해) 추정 매출 (%)"
+            fig.add_trace(
+                go.Scatter(
+                    x=[rp["date"] for rp in r_pts],
+                    y=[rp["cum_pct"] for rp in r_pts],
+                    mode="lines+markers",
+                    name=r_lbl,
+                    line=dict(color="#8b5cf6", width=2.2, dash="dot"),
+                    marker=dict(size=5),
+                    customdata=[rp.get("rev_b") or 0.0 for rp in r_pts],
+                    hovertemplate=(
+                        "<b>%{x}</b><br>"
+                        + r_lbl
+                        + ": <b>%{y:+.2f}%</b> ($%{customdata:,.2f}B, 회계연도 전환 보정)<extra></extra>"
+                    ),
+                )
+            )
+
+    base_dt = c90.get("base_date") or (p_dates[0] if p_dates else "")
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{ticker} 최근 90일 주가 vs 추정 EPS 누적 변화율 비교</b> <span style='font-size:11.5px;opacity:0.75;'>(기준일 {base_dt} = 0.0%)</span>",
+            font=dict(size=13.5),
+            x=0.01,
+            y=0.96,
+        ),
+        height=320,
+        margin=dict(l=52, r=18, t=54, b=38),
+        yaxis=dict(
+            title="90일 전 대비 변화율 (%)",
+            ticksuffix="%",
+            zeroline=False,
+            automargin=True,
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.18)",
+        ),
+        xaxis=dict(
+            showgrid=True,
+            gridcolor="rgba(148,163,184,0.12)",
+            tickfont=dict(size=11),
+        ),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="right", x=1.0, font=dict(size=11)),
+        hovermode="x unified",
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+    )
+    return fig
+
+
 def _fmt_num_signed(val: Any, suffix: str = "", decimals: int = 1) -> str:
     if val is None or pd.isna(val):
         return "N/A"
@@ -3186,17 +3446,25 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             width="stretch",
         )
     if run_ai:
-        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표를 분석 중입니다..."):
+        with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표 및 추정치 괴리를 분석 중입니다..."):
+            card_p_df = histories_map.get(sym, {}).get("price_df", pd.DataFrame())
+            card_rev_data = get_estimate_revision_data(
+                ticker=sym,
+                price_df=card_p_df,
+                stock_row=row,
+            )
             card_short_timing = build_short_term_timing_summary(
                 ticker=sym,
-                price_df=histories_map.get(sym, {}).get("price_df", pd.DataFrame()),
+                price_df=card_p_df,
                 stock_row=row,
                 macro_dash=macro_dash,
+                rev_data=card_rev_data,
             )
             st.session_state["ai_reports"][sym] = analyze_stock_with_gemini(
                 row,
                 macro_context=macro_dash,
                 short_term_timing=card_short_timing,
+                estimate_revision=card_rev_data,
             )
 
     if sym in st.session_state["ai_reports"]:
@@ -3867,6 +4135,14 @@ else:
     track_kr = "순수 금융 트랙" if is_fin_sel else "일반 기업 트랙"
     active_bucket = str(sel_row.get("Bento_Bucket") or classify_bento_bucket(sel_row))
 
+    # On-demand single-ticker forward estimate revision & unified FY1/FY2 consensus lookup (12h SQLite cached)
+    sel_rev_data = get_estimate_revision_data(
+        ticker=selected_ticker,
+        price_df=sel_hist.get("price_df", pd.DataFrame()),
+        stock_row=sel_dict,
+        force_refresh=bool(hard_refresh_now),
+    )
+
     # -----------------------------------------------------------------------
     # [01 종합 판단] — Left: Signal & 5-Stage Gauge | Right: Score Breakdown
     # -----------------------------------------------------------------------
@@ -3943,7 +4219,7 @@ else:
             seg_inner = f'<span class="pg-seg {g_cls} {act_cls}">{g_lbl}</span>'
             gauge_segs_html += _tip_html(seg_inner, f"<b>{g_lbl}</b><br/>{g_tip}", align=g_align, block=True)
 
-        auto_comment = generate_rule_based_commentary(sel_row)
+        auto_comment = generate_rule_based_commentary(sel_row, rev_data=sel_rev_data)
         comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"
 
         _render_html(
@@ -4387,6 +4663,7 @@ else:
         stock_row=sel_dict,
         macro_dash=macro_dash,
         force_refresh=bool(hard_refresh_now),
+        rev_data=sel_rev_data,
     )
     st_ind = sel_short_timing.get("indicators", {})
     st_earn = sel_short_timing.get("earnings", {})
@@ -4614,15 +4891,23 @@ else:
         '<div id="sec-05" class="sec-anchor"></div>'
         '<div class="step-sec-head">'
         '<div class="step-sec-title"><span class="step-num-badge">05</span>미래 실적 기반 예상 주가 &amp; Gemini AI 심층 진단</div>'
-        '<span class="uv-card-sub">FY1·FY2 컨센서스(5Y PER 중앙값 · 45x 상한) · 뉴스 · 온디맨드 AI</span>'
+        '<span class="uv-card-sub">FY1·FY2 예상 주가 · 주가 vs 추정 실적 괴리 진단 · 뉴스 · 온디맨드 AI</span>'
         '</div>'
     )
 
-    cons_data = fetch_consensus_estimates(
+    # Single unified data source shared between FY1/FY2 Target Price card and 4-row Consensus Divergence table
+    cons_data = sel_rev_data.get("consensus_target") or fetch_consensus_estimates(
         ticker=selected_ticker,
         stock_row=sel_dict,
         force_refresh=bool(hard_refresh_now),
     )
+
+    if st.session_state.get("rev_window_ctrl") not in ("30일 기준", "90일 기준"):
+        st.session_state["rev_window_ctrl"] = "30일 기준"
+    active_rev_win_pre = st.session_state.get("rev_window_ctrl", "30일 기준")
+    v30_obj = sel_rev_data.get("verdict_30d") or {}
+    v90_obj = sel_rev_data.get("verdict_90d") or {}
+    active_v_pre = v90_obj if active_rev_win_pre == "90일 기준" else v30_obj
 
     c_base_m = cons_data.get("base_multiple")
     c_raw_m = cons_data.get("raw_per_5y_median")
@@ -4642,12 +4927,39 @@ else:
     if c_adr_scale != 1.0:
         pills_html += f'<span class="cons-pill uv-num">ADR 주당 비율 보정(×{c_adr_scale:g})</span>'
 
+    # Time-horizon bridge caption / caution banner reconciling long-term 5Y multiple upside vs short-term revision trend
+    upside_candidates = [
+        float(p["upside_pct"])
+        for p in (cons_data.get("periods") or [])
+        if p.get("upside_pct") is not None and pd.notna(p.get("upside_pct"))
+    ]
+    max_upside_pct = max(upside_candidates) if upside_candidates else None
+    is_rev_red = (str(v30_obj.get("tone", "")) == "RED") or (str(active_v_pre.get("tone", "")) == "RED")
+    is_rev_ahead = (str(v30_obj.get("code", "")) == "PRICE_AHEAD_OF_EST") or (
+        str(active_v_pre.get("code", "")) == "PRICE_AHEAD_OF_EST"
+    )
+    has_lag_warn = bool(sel_rev_data.get("lag_warning", False))
+
+    horizon_notice_html = ""
+    if is_rev_red or has_lag_warn:
+        horizon_notice_html = (
+            '<div class="cons-caution-box">'
+            "※ 최근 이익 추정치 하향(또는 급등락 직후 반영 시차) 구간이므로 예상 주가가 추가 조정될 수 있습니다."
+            "</div>"
+        )
+    elif max_upside_pct is not None and max_upside_pct >= 10.0 and is_rev_ahead:
+        horizon_notice_html = (
+            '<div class="cons-bridge-box">'
+            "※ 5년 중앙값 멀티플 대비 장기 여력은 남아 있으나, 최근 단기 주가가 추정치 상향 없이 빠르게 반등한 구간입니다."
+            "</div>"
+        )
+
     if cons_data.get("can_estimate_price"):
-        cons_left, cons_right = st.columns([1.38, 1.0], gap="medium")
+        cons_left, cons_right = st.columns([1.48, 1.0], gap="medium")
         with cons_left:
             tbody_html = ""
             for p_row in cons_data.get("periods", []):
-                rev_txt = f"${p_row['revenue_b']:,.1f}B" if p_row.get("revenue_b") is not None else "N/A"
+                rev_txt = f"${p_row['revenue_b']:,.2f}B" if p_row.get("revenue_b") is not None else "N/A"
                 rg_v = p_row.get("rev_growth_pct")
                 rg_txt = _fmt_signed_pct(rg_v) if rg_v is not None else "N/A"
                 rg_cls = "txt-pos" if (rg_v is not None and float(rg_v) >= 0) else ("txt-neg" if rg_v is not None else "")
@@ -4690,6 +5002,7 @@ else:
                             <tbody>{tbody_html}</tbody>
                         </table>
                     </div>
+                    {horizon_notice_html}
                     <div class="cons-footnote">※ 과거 5년 중앙값 멀티플 회귀 및 애널리스트 컨센서스 EPS 달성을 가정한 단순 참고치입니다.</div>
                 </div>
                 """
@@ -4707,10 +5020,253 @@ else:
                     <span class="uv-card-sub">산출 보류</span>
                 </div>
                 <div class="auto-comm-box">{_esc_tip(skip_txt)}</div>
+                {horizon_notice_html}
                 <div class="cons-footnote">※ 과거 5년 중앙값 멀티플 회귀 및 애널리스트 컨센서스 EPS 달성을 가정한 단순 참고치입니다.</div>
             </div>
             """
         )
+
+    # -----------------------------------------------------------------------
+    # [05B 주가 급등락 vs 미래 실적(추정 EPS·매출) 변동 괴리 진단 카드]
+    # -----------------------------------------------------------------------
+    st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
+    rev_hdr_col, rev_tog_col = st.columns([2.8, 1.1], vertical_alignment="center")
+    with rev_hdr_col:
+        _render_html(
+            '<div class="uv-card-title" style="margin-bottom:2px;">'
+            '<span>📉 주가 급등락 vs 미래 실적(추정 EPS·매출) 변동 괴리 진단</span>'
+            '<span class="uv-card-sub">달력 일수 기준 주가 · 컨센서스 EPS 7분류 정합성 판정</span>'
+            '</div>'
+        )
+    with rev_tog_col:
+        rev_win_choice = st.segmented_control(
+            "괴리 판정 기간",
+            options=["30일 기준", "90일 기준"],
+            key="rev_window_ctrl",
+            required=True,
+            label_visibility="collapsed",
+        ) or "30일 기준"
+
+    if not sel_rev_data.get("available"):
+        rev_skip_msg = sel_rev_data.get("skip_reason") or "컨센서스 추정치 이력 미제공으로 괴리율 산출을 생략합니다."
+        _render_html(
+            f'<div class="uv-card"><div class="auto-comm-box">{_esc_tip(rev_skip_msg)}</div></div>'
+        )
+    else:
+        is_90_mode = rev_win_choice == "90일 기준"
+        win_days_num = 90 if is_90_mode else 30
+        active_v = v90_obj if is_90_mode else v30_obj
+        v_tone = str(active_v.get("tone", "NEUTRAL")).upper()
+        tone_cls_map = {
+            "RED": "rev-tone-red",
+            "GREEN": "rev-tone-green",
+            "ORANGE": "rev-tone-orange",
+            "BLUE": "rev-tone-blue",
+            "YELLOW": "rev-tone-yellow",
+            "NEUTRAL": "rev-tone-neutral",
+        }
+        v_bar_cls = tone_cls_map.get(v_tone, "rev-tone-neutral")
+
+        verdict_tip_html = _tip_html(
+            f'<span class="rev-verdict-title">{_esc_tip(active_v.get("label", ""))} ⓘ</span>',
+            f"<b>[{win_days_num}일 괴리 판정 기준]</b><br/>{active_v.get('rule_tip', '')}",
+            align="left",
+        )
+
+        dp5_val = sel_rev_data.get("delta_p_5d_pct")
+        if has_lag_warn and dp5_val is not None:
+            lag_pill_html = _tip_html(
+                f'<span class="rev-lag-pill">⚡ 최근 5거래일 주가 {float(dp5_val):+.1f}% 급변동 · 반영 시차 주의</span>',
+                "최근 5거래일 주가 등락폭이 ±8% 이상일 때는 증권사 애널리스트의 실적 추정치 수정이 수일~2주 뒤늦게 반영될 수 있으므로 시차를 감안해 해석하세요.",
+                align="right",
+            )
+        else:
+            lag_pill_html = ""
+
+        dp_win = active_v.get("delta_price_pct")
+        de_win_pct = active_v.get("delta_eps_pct")
+        de_win_disp = str(active_v.get("delta_eps_display", "N/A"))
+        dp_cls = "txt-pos" if (dp_win is not None and float(dp_win) > 0) else ("txt-neg" if (dp_win is not None and float(dp_win) < 0) else "")
+        de_cls = (
+            "txt-pos"
+            if (de_win_pct is not None and float(de_win_pct) > 0) or ("흑자전환" in de_win_disp)
+            else ("txt-neg" if (de_win_pct is not None and float(de_win_pct) < 0) or ("적자전환" in de_win_disp) else "")
+        )
+
+        p_lbl = str(sel_rev_data.get("primary_period_label") or "FY2 (내년)")
+        p_eps_now = sel_rev_data.get("primary_eps_current")
+        rev_sum = sel_rev_data.get("revisions_summary") or {}
+        imp_pe = sel_rev_data.get("implied_fwd_pe")
+
+        kpi_1 = _tip_html(
+            f'<span class="rev-kpi-tile">'
+            f'<span class="rev-kpi-lbl">최근 {win_days_num}일 주가 변화율</span>'
+            f'<span class="rev-kpi-val {dp_cls}">{_fmt_signed_pct(dp_win)}</span>'
+            f'<span class="rev-kpi-sub">현재가 {_fmt_num(sel_rev_data.get("current_price"), prefix="$")} ({_esc_tip(sel_rev_data.get("t0_date") or "-")})</span>'
+            f'</span>',
+            f"달력 {win_days_num}일 전(당일 또는 직전 거래일 종가) 대비 현재 종가 변화율입니다.",
+            align="left",
+            block=True,
+        )
+        kpi_2 = _tip_html(
+            f'<span class="rev-kpi-tile">'
+            f'<span class="rev-kpi-lbl">최근 {win_days_num}일 {_esc_tip(p_lbl)} EPS 수정</span>'
+            f'<span class="rev-kpi-val {de_cls}">{_esc_tip(de_win_disp)}</span>'
+            f'<span class="rev-kpi-sub">현재 컨센서스 EPS {_fmt_num(p_eps_now, prefix="$")}</span>'
+            f'</span>',
+            f"달력 {win_days_num}일 전 컨센서스 대비 현재 {_esc_tip(p_lbl)} 추정 EPS 변화율입니다 (분모 절대값 기준, 적자·부호 전환 시 별도 표기).",
+            align="center",
+            block=True,
+        )
+        kpi_3 = _tip_html(
+            f'<span class="rev-kpi-tile">'
+            f'<span class="rev-kpi-lbl">최근 30일 애널리스트 EPS 수정</span>'
+            f'<span class="rev-kpi-val">상향 {int(rev_sum.get("up30", 0))} · 하향 {int(rev_sum.get("down30", 0))}</span>'
+            f'<span class="rev-kpi-sub">총 {int(rev_sum.get("tot30", 0))}건 · 하향 비중 {_esc_tip(rev_sum.get("down_ratio_pct_str", "0%"))}</span>'
+            f'</span>',
+            "최근 30일 동안 애널리스트들이 해당 연도 EPS 추정치를 상향/하향 조정한 건수와 하향 비율입니다 (3건 이상 &amp; 하향 70% 이상 시 경계).",
+            align="center",
+            block=True,
+        )
+        pe_vs_5y_sub = f"5Y 중앙값 PER {_fmt_num(c_raw_m, suffix='x', decimals=1)}" if c_raw_m is not None else "선행 이익 대비 배수"
+        kpi_4 = _tip_html(
+            f'<span class="rev-kpi-tile">'
+            f'<span class="rev-kpi-lbl">내재 선행 PER ({_esc_tip(p_lbl)})</span>'
+            f'<span class="rev-kpi-val">{_fmt_num(imp_pe, suffix="x", decimals=1)}</span>'
+            f'<span class="rev-kpi-sub">{_esc_tip(pe_vs_5y_sub)}</span>'
+            f'</span>',
+            f"현재 주가를 {_esc_tip(p_lbl)} 컨센서스 EPS로 나눈 내재 선행 주가수익비율입니다.",
+            align="right",
+            block=True,
+        )
+
+        _render_html(
+            f"""
+            <div class="uv-card">
+                <div class="rev-verdict-bar {v_bar_cls}">
+                    <div>{verdict_tip_html}</div>
+                    <div>{lag_pill_html}</div>
+                </div>
+                <div class="rev-kpi-grid">{kpi_1}{kpi_2}{kpi_3}{kpi_4}</div>
+            </div>
+            """
+        )
+
+        c90_info = sel_rev_data.get("chart_90d") or {}
+        if c90_info.get("rev_history_ready"):
+            show_rev_curve = st.toggle(
+                "📊 일일 누적 추정 매출 변화율(%) 선 함께 보기 (회계연도 전환 자동 보정)",
+                value=True,
+                key=f"show_rev_curve_{selected_ticker}",
+            )
+        else:
+            show_rev_curve = False
+            acc_days = int(c90_info.get("rev_trading_days") or 0)
+            st.caption(
+                f"📊 추정 매출 변화율 추세선: 일일 컨센서스 스냅샷 누적 중 (현재 **{acc_days}/14 거래일** — 14거래일 이상 누적 시 차트에 자동 활성화)"
+            )
+
+        fig_rev_90d = build_price_vs_estimate_90d_chart(
+            ticker=selected_ticker,
+            rev_data=sel_rev_data,
+            show_rev_line=bool(show_rev_curve),
+        )
+        st.plotly_chart(fig_rev_90d, width="stretch", key=f"chart_rev90_{selected_ticker}_{int(bool(show_rev_curve))}")
+
+        # 4-Row Consensus Summary Table (0q, +1q, FY1 올해, FY2 내년) — shares exact FY1/FY2 numbers with Target Price card
+        rows_4 = sel_rev_data.get("consensus_rows_4") or []
+        if rows_4:
+            tbl_records: list[dict[str, Any]] = []
+            for r4 in rows_4:
+                rev_b_v = r4.get("revenue_b")
+                eps_u_v = r4.get("eps_usd")
+                eps_l_v = r4.get("eps_low_usd")
+                eps_h_v = r4.get("eps_high_usd")
+                if eps_l_v is not None and eps_h_v is not None:
+                    eps_range_str = f"${eps_l_v:,.2f} ~ ${eps_h_v:,.2f}"
+                else:
+                    eps_range_str = "-"
+                tbl_records.append(
+                    {
+                        "구분": r4.get("label", ""),
+                        "예상 매출": f"${rev_b_v:,.2f}B" if rev_b_v is not None else "-",
+                        "매출 성장률": _fmt_signed_pct(r4.get("rev_growth_pct")) if r4.get("rev_growth_pct") is not None else "-",
+                        "예상 EPS": f"${eps_u_v:,.2f}" if eps_u_v is not None else "-",
+                        "EPS 추정 범위": eps_range_str,
+                        "EPS 성장률": _fmt_signed_pct(r4.get("eps_growth_pct")) if r4.get("eps_growth_pct") is not None else "-",
+                        "30일 EPS 수정": r4.get("eps_rev_30d_display") if r4.get("eps_rev_30d_display") not in (None, "N/A") else "-",
+                        "90일 EPS 수정": r4.get("eps_rev_90d_display") if r4.get("eps_rev_90d_display") not in (None, "N/A") else "-",
+                        "30일 상향/하향": f"▲{int(r4.get('up30', 0))} / ▼{int(r4.get('down30', 0))}",
+                        "애널리스트 수": f"{int(r4['analysts'])}명" if r4.get("analysts") is not None else "-",
+                    }
+                )
+            cons_4_df = pd.DataFrame(tbl_records)
+            st.dataframe(
+                cons_4_df,
+                column_config={
+                    "구분": st.column_config.TextColumn("구분", help="이번 분기(0q) · 다음 분기(+1q) · FY1(올해, 0y) · FY2(내년, +1y) 기간 구분 (상단 예상 주가 표와 동일 데이터 원천)"),
+                    "예상 매출": st.column_config.TextColumn("예상 매출", help="애널리스트 평균 예상 매출액 (십억 달러, USD 환산 기준)"),
+                    "매출 성장률": st.column_config.TextColumn("매출 성장률", help="전년 동기/동연도 대비 예상 매출 성장률 (%)"),
+                    "예상 EPS": st.column_config.TextColumn("예상 EPS", help="애널리스트 평균 예상 주당순이익 (USD 기준)"),
+                    "EPS 추정 범위": st.column_config.TextColumn("EPS 추정 범위", help="최저(Low) ~ 최고(High) 애널리스트 EPS 추정치 분포"),
+                    "EPS 성장률": st.column_config.TextColumn("EPS 성장률", help="전년 동기/동연도 대비 예상 EPS 성장률 (%)"),
+                    "30일 EPS 수정": st.column_config.TextColumn("30일 EPS 수정", help="30일 전 컨센서스 대비 현재 예상 EPS 변화율"),
+                    "90일 EPS 수정": st.column_config.TextColumn("90일 EPS 수정", help="90일 전 컨센서스 대비 현재 예상 EPS 변화율"),
+                    "30일 상향/하향": st.column_config.TextColumn("30일 상향/하향", help="최근 30일 내 EPS 추정치 상향(▲) 및 하향(▼) 조정 애널리스트 건수"),
+                    "애널리스트 수": st.column_config.TextColumn("애널리스트 수", help="컨센서스 집계에 참여한 증권사 애널리스트 수"),
+                },
+                width="stretch",
+                hide_index=True,
+            )
+
+        ud_items = sel_rev_data.get("upgrades_downgrades") or []
+        with st.expander(f"🏦 최근 30일 증권사 투자의견 · 목표주가 변동 ({len(ud_items)}건)", expanded=False):
+            if not ud_items:
+                st.caption("최근 30일 이내 집계된 주요 증권사 투자의견·목표주가 변경 내역이 없습니다.")
+            else:
+                act_kr_map = {
+                    "up": "⬆️ 상향",
+                    "down": "⬇️ 하향",
+                    "main": "➡️ 유지",
+                    "init": "🆕 신규 커버",
+                    "reit": "🔁 재확인",
+                }
+                ud_rows = []
+                for u in ud_items:
+                    raw_act = str(u.get("action") or "").lower().strip()
+                    act_disp = act_kr_map.get(raw_act, u.get("action") or "-")
+                    fg = u.get("from_grade") or ""
+                    tg = u.get("to_grade") or "-"
+                    grade_disp = f"{fg} → {tg}" if fg and fg != tg else tg
+                    cpt = u.get("current_pt")
+                    ppt = u.get("prior_pt")
+                    if cpt and ppt and cpt != ppt:
+                        pt_disp = f"${ppt:,.0f} → ${cpt:,.0f}"
+                    elif cpt:
+                        pt_disp = f"${cpt:,.0f}"
+                    else:
+                        pt_disp = "-"
+                    ud_rows.append(
+                        {
+                            "일자": u.get("date", "-"),
+                            "증권사": u.get("firm", "-"),
+                            "액션": act_disp,
+                            "투자의견": grade_disp,
+                            "목표주가": pt_disp,
+                        }
+                    )
+                st.dataframe(
+                    pd.DataFrame(ud_rows),
+                    column_config={
+                        "일자": st.column_config.TextColumn("일자", help="투자의견 또는 목표주가 발표일 (UTC 기준 최근 30일)"),
+                        "증권사": st.column_config.TextColumn("증권사", help="리포트를 발간한 글로벌 증권사/리서치 기관"),
+                        "액션": st.column_config.TextColumn("액션", help="투자의견 상향/하향/유지/신규 커버 구분"),
+                        "투자의견": st.column_config.TextColumn("투자의견", help="직전 등급 → 변경 후 투자의견 등급"),
+                        "목표주가": st.column_config.TextColumn("목표주가", help="직전 목표주가 → 현재 제시 목표주가 ($)"),
+                    },
+                    width="stretch",
+                    hide_index=True,
+                )
 
     st.markdown("<div style='height:12px;'></div>", unsafe_allow_html=True)
     news_col, ai_col = st.columns([1.05, 1.35])
@@ -4745,17 +5301,18 @@ else:
                 "🔄 재생성",
                 key=f"deep_ai_force_{selected_ticker}",
                 width="stretch",
-                help="24시간 SQLite 캐시를 무시하고 최신 뉴스·지표로 AI 리포트를 다시 생성합니다.",
+                help="24시간 SQLite 캐시를 무시하고 최신 뉴스·지표·추정치 괴리로 AI 리포트를 다시 생성합니다.",
             )
 
         if trigger_deep_ai or force_deep_ai:
-            with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션 및 단기 차트 시점을 심층 진단 중입니다..."):
+            with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션·30/90일 추정치 괴리 및 단기 시점을 심층 진단 중입니다..."):
                 st.session_state["ai_reports"][selected_ticker] = analyze_stock_with_gemini(
                     sel_row,
                     news_items=news_items,
                     force_refresh=bool(force_deep_ai),
                     macro_context=macro_dash,
                     short_term_timing=sel_short_timing,
+                    estimate_revision=sel_rev_data,
                 )
 
         if selected_ticker in st.session_state["ai_reports"]:
@@ -4768,6 +5325,6 @@ else:
             st.markdown(rep_deep["markdown"])
         else:
             st.info(
-                "위 **[🤖 Gemini AI 심층 진단 실행]** 버튼을 클릭하면 최신 뉴스·5년 밸류에이션·단기 차트 수치를 결합해 "
-                "① 주가 조정/할인 핵심 원인, ② 일시적 노이즈 vs 본업 해자 훼손 판별, ③ 다음 실적 체크포인트, ④ 단기 차트 기준 최종 매매 시점 의견을 분석합니다."
+                "위 **[🤖 Gemini AI 심층 진단 실행]** 버튼을 클릭하면 최신 뉴스·5년 밸류에이션·단기 차트 및 30·90일 추정치 변동을 결합해 "
+                "① 주가 조정/할인 원인, ② 일시적 노이즈 vs 해자 훼손 판별, ③ 주가 급등락 vs 미래 실적 추정치 정합성 진단, ④ 다음 실적 체크포인트, ⑤ 단기 차트 기준 최종 매매 시점 의견을 분석합니다."
             )
