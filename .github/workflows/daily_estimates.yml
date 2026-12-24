@@ -1,0 +1,75 @@
+name: Daily Consensus Estimate Snapshot
+
+on:
+  schedule:
+    # 1st run: Weekday evenings after US market close (22:23 UTC = 18:23 EDT / 17:23 EST)
+    - cron: "23 22 * * 1-5"
+    # 2nd backup run: Early next morning UTC (02:37 UTC) — auto-skips in ~2s if 1st run already succeeded
+    - cron: "37 2 * * 2-6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: daily-estimates-data-history
+  cancel-in-progress: false
+
+jobs:
+  collect-estimates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout main codebase
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Mount data-history branch via git worktree
+        run: |
+          if git ls-remote --exit-code --heads origin data-history >/dev/null 2>&1; then
+            echo "Found existing data-history branch on origin; mounting worktree..."
+            git fetch origin data-history:data-history
+            git worktree add _data_history data-history
+          else
+            echo "Initializing new orphan data-history branch via isolated worktree..."
+            git worktree add --detach _data_history
+            pushd _data_history
+            git checkout --orphan data-history
+            git rm -rf --ignore-unmatch .
+            git clean -fd
+            popd
+          fi
+          mkdir -p _data_history/data
+
+      - name: Run daily consensus estimate collector
+        env:
+          EDGAR_IDENTITY: ${{ secrets.EDGAR_IDENTITY }}
+        run: |
+          python scripts/collect_estimates.py --csv-path _data_history/data/estimate_snapshots.csv
+
+      - name: Commit & push snapshot exclusively to data-history branch
+        run: |
+          cd _data_history
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/estimate_snapshots.csv
+          if git diff --cached --quiet; then
+            echo "No new rows added to data/estimate_snapshots.csv; skipping commit."
+          else
+            SNAP_DATE=$(tail -n 1 data/estimate_snapshots.csv | cut -d',' -f1)
+            git commit -m "chore(data): append estimate snapshot for ${SNAP_DATE}"
+            git push origin HEAD:data-history
+          fi
