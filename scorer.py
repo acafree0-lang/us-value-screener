@@ -775,27 +775,29 @@ def build_score_breakdown(
 
     # Category 3: Technical Proximity (Identical for Both Tracks: 10 + 10 = 20 pts)
     sma_diff_txt = _fmt_score_raw_num(row.get("SMA_200_diff_pct"), suffix="%", signed=True)
-    sma_price_txt = _fmt_score_raw_num(row.get("Target_SMA200"), prefix="$", decimals=2)
+    sma_ref_val = row.get("Target_SMA200") if pd.notna(row.get("Target_SMA200")) else row.get("SMA_200")
+    sma_price_txt = _fmt_score_raw_num(sma_ref_val, prefix="$", decimals=2)
     items.append({
         "category": "TIMING",
         "category_label": "목표가 근접도",
         "label": "200일선 이격도",
         "score": round(_tp("sma_200_pts"), 2),
         "max_score": 10.0,
-        "raw_text": f"{sma_diff_txt} ({sma_price_txt})",
-        "rule_tip": "200일선 대비 -10% 이하 10점 · -10~0% 6~9.5점 · 0~+10% 1~5점 · +10% 초과 0점",
+        "raw_text": f"{sma_diff_txt} (200일선 {sma_price_txt})",
+        "rule_tip": f"현재 200일선 {sma_price_txt} · 이격도 -10% 이하 10점 · -10~0% 6~9.5점 · 0~+10% 1~5점 · +10% 초과 0점",
     })
 
     pct_b_txt = _fmt_score_raw_num(row.get("BB40_pct_b"), decimals=2)
-    bb_low_txt = _fmt_score_raw_num(row.get("Target_BB40_Lower"), prefix="$", decimals=2)
+    bb_ref_val = row.get("Target_BB40_Lower") if pd.notna(row.get("Target_BB40_Lower")) else row.get("BB40_lower")
+    bb_low_txt = _fmt_score_raw_num(bb_ref_val, prefix="$", decimals=2)
     items.append({
         "category": "TIMING",
         "category_label": "목표가 근접도",
         "label": "볼린저(40,2) 하단 근접도",
         "score": round(_tp("bb40_pct_b_pts"), 2),
         "max_score": 10.0,
-        "raw_text": f"%B {pct_b_txt} ({bb_low_txt})",
-        "rule_tip": "BB(40,2) %B ≤0.00 10점 · 0~0.25 6~9.5점 · 0.25~0.50 2~5점 · 0.50 초과 0점",
+        "raw_text": f"%B {pct_b_txt} (하단 {bb_low_txt})",
+        "rule_tip": f"현재 볼린저(40,2) 하단 {bb_low_txt} · %B ≤0.00 10점 · 0~0.25 6~9.5점 · 0.25~0.50 2~5점 · 0.50 초과 0점",
     })
 
     return items
@@ -936,6 +938,10 @@ def score_universe(
         return pd.DataFrame()
 
     df = metrics_df.copy()
+    if "SMA_200" in df.columns:
+        df["Target_SMA200"] = pd.to_numeric(df["SMA_200"], errors="coerce").round(2)
+    if "BB40_lower" in df.columns:
+        df["Target_BB40_Lower"] = pd.to_numeric(df["BB40_lower"], errors="coerce").round(2)
 
     # Pre-compute sector median Gross & Operating Margins across Standard-track peers
     std_mask = ~df.apply(

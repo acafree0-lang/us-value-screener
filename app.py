@@ -28,7 +28,7 @@ if (
 if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
     _macro_mod = importlib.reload(_macro_mod)
 if (
-    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v5:"
+    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v6:"
     or not hasattr(_ai_mod, "get_ai_report_cache_key")
 ):
     _ai_mod = importlib.reload(_ai_mod)
@@ -1455,7 +1455,7 @@ CUSTOM_CSS = """
     }
     .bd-row {
         display: grid;
-        grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.95fr) 74px;
+        grid-template-columns: minmax(0, 1.10fr) minmax(0, 1.20fr) 74px;
         align-items: center;
         gap: 6px;
         width: 100%;
@@ -1688,6 +1688,19 @@ CUSTOM_CSS = """
         background: rgba(244, 63, 94, 0.10);
         border: 1px solid rgba(244, 63, 94, 0.34);
         border-left: 3.5px solid #f43f5e;
+        word-break: keep-all;
+    }
+    .cons-neutral-box {
+        margin-top: 8px;
+        padding: 8px 11px;
+        border-radius: 9px;
+        font-size: 0.77rem;
+        font-weight: 600;
+        line-height: 1.45;
+        color: var(--text-color);
+        background: rgba(59, 130, 246, 0.08);
+        border: 1px solid rgba(59, 130, 246, 0.28);
+        border-left: 3.5px solid #3b82f6;
         word-break: keep-all;
     }
 
@@ -2789,9 +2802,9 @@ def build_price_vs_estimate_90d_chart(
             y=0.96,
         ),
         height=320,
-        margin=dict(l=52, r=18, t=54, b=38),
+        margin=dict(l=64, r=18, t=54, b=38),
         yaxis=dict(
-            title="90일 전 대비 변화율 (%)",
+            title=dict(text="누적 변화율 (%)", standoff=8),
             ticksuffix="%",
             zeroline=False,
             automargin=True,
@@ -3024,9 +3037,8 @@ def _tip_html(inner_html: str, tip_html: str, align: str = "center", block: bool
 
 
 def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, pd.DataFrame]]) -> pd.DataFrame:
-    """Attach 52W drawdown %, YTD % fallback, and PER 5Y premium % (negative = undervalued) from cached price_df."""
+    """Attach 52W drawdown %, unified daily-bar YTD %, and PER 5Y premium % (negative = undervalued) from cached price_df."""
     out = df.copy()
-    curr_year = pd.Timestamp.now().year
     dd_list: list[float] = []
     ytd_list: list[float] = []
     per_prem_list: list[float] = []
@@ -3035,25 +3047,42 @@ def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, 
         sym = str(row.get("Ticker", ""))
         p_df = (histories.get(sym) or {}).get("price_df", pd.DataFrame())
         dd_52w = np.nan
-        ytd_val = pd.to_numeric(row.get("Perf_YTD_Pct"), errors="coerce")
+        daily_ytd = np.nan
 
         if p_df is not None and not p_df.empty and "Close" in p_df.columns:
             p_tail = p_df.tail(252)
-            curr_c = pd.to_numeric(p_df["Close"].iloc[-1], errors="coerce")
+            close_s = pd.to_numeric(p_df["Close"], errors="coerce").dropna()
+            curr_c = float(close_s.iloc[-1]) if not close_s.empty else np.nan
             high_col = p_tail["High"] if "High" in p_tail.columns else p_tail["Close"]
             high_52w = pd.to_numeric(high_col, errors="coerce").max()
             if pd.notna(curr_c) and pd.notna(high_52w) and float(high_52w) > 0:
                 dd_52w = round((float(curr_c) / float(high_52w) - 1.0) * 100.0, 2)
 
-            if pd.isna(ytd_val) and isinstance(p_df.index, pd.DatetimeIndex):
-                prev_yr = p_df[p_df.index.year < curr_year]
-                if not prev_yr.empty:
-                    base_c = pd.to_numeric(prev_yr["Close"].iloc[-1], errors="coerce")
-                    if pd.notna(base_c) and float(base_c) > 0 and pd.notna(curr_c):
-                        ytd_val = round((float(curr_c) / float(base_c) - 1.0) * 100.0, 2)
+            if not close_s.empty:
+                dt_idx = (
+                    pd.to_datetime(p_df.loc[close_s.index, "Date"], errors="coerce")
+                    if "Date" in p_df.columns
+                    else pd.to_datetime(close_s.index, errors="coerce")
+                )
+                valid_dt = ~pd.isna(dt_idx)
+                if valid_dt.any():
+                    c_dated = pd.Series(close_s.to_numpy()[valid_dt], index=pd.DatetimeIndex(dt_idx[valid_dt])).sort_index()
+                    last_yr = int(c_dated.index[-1].year)
+                    prev_yr = c_dated[c_dated.index.year < last_yr]
+                    if not prev_yr.empty:
+                        base_c = float(prev_yr.iloc[-1])
+                        if pd.notna(base_c) and base_c > 0 and pd.notna(curr_c):
+                            daily_ytd = round((float(curr_c) / base_c - 1.0) * 100.0, 2)
+
+        if pd.isna(daily_ytd):
+            fallback_ytd = pd.to_numeric(row.get("YTD_Return_Pct"), errors="coerce")
+            if pd.isna(fallback_ytd):
+                fallback_ytd = pd.to_numeric(row.get("Perf_YTD_Pct"), errors="coerce")
+            if pd.notna(fallback_ytd):
+                daily_ytd = round(float(fallback_ytd), 2)
 
         dd_list.append(dd_52w)
-        ytd_list.append(round(float(ytd_val), 2) if pd.notna(ytd_val) else np.nan)
+        ytd_list.append(daily_ytd)
 
         # Convention for Value/Margin Comparison table: negative = historically cheaper than 5Y median
         curr_pe = pd.to_numeric(row.get("Current_PER"), errors="coerce")
@@ -3066,11 +3095,11 @@ def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, 
 
     out["High_52W_DD_Pct"] = dd_list
     out["Display_YTD_Pct"] = ytd_list
+    out["YTD_Return_Pct"] = ytd_list
+    out["Perf_YTD_Pct"] = ytd_list
     out["PER_5Y_Gap_Pct"] = per_prem_list
     if "High_52W_Drawdown_Pct" not in out.columns:
         out["High_52W_Drawdown_Pct"] = dd_list
-    if "YTD_Return_Pct" not in out.columns:
-        out["YTD_Return_Pct"] = ytd_list
     if "Bento_Bucket" not in out.columns:
         out["Bento_Bucket"] = [classify_bento_bucket(r) for _, r in out.iterrows()]
     return out
@@ -4939,12 +4968,26 @@ else:
         str(active_v_pre.get("code", "")) == "PRICE_AHEAD_OF_EST"
     )
     has_lag_warn = bool(sel_rev_data.get("lag_warning", False))
+    raw_dp5 = sel_rev_data.get("delta_p_5d_pct")
+    dp5_num = float(raw_dp5) if (raw_dp5 is not None and pd.notna(raw_dp5)) else None
 
     horizon_notice_html = ""
-    if is_rev_red or has_lag_warn:
+    if is_rev_red:
         horizon_notice_html = (
             '<div class="cons-caution-box">'
-            "※ 최근 이익 추정치 하향(또는 급등락 직후 반영 시차) 구간이므로 예상 주가가 추가 조정될 수 있습니다."
+            "※ 최근 이익 추정치 하향 구간이므로 컨센서스 기반 예상 주가가 추가 조정될 수 있습니다."
+            "</div>"
+        )
+    elif has_lag_warn and dp5_num is not None and dp5_num <= -8.0:
+        horizon_notice_html = (
+            '<div class="cons-bridge-box">'
+            f"※ 최근 5거래일 주가 급락({dp5_num:+.1f}%) 직후로 최신 악재가 아직 애널리스트 추정치에 반영되지 않았을 시차(3~10일) 가능성이 있습니다."
+            "</div>"
+        )
+    elif has_lag_warn and dp5_num is not None and dp5_num >= 8.0:
+        horizon_notice_html = (
+            '<div class="cons-neutral-box">'
+            f"※ 최근 5거래일 주가 급변동({dp5_num:+.1f}%) 구간입니다 — 직전 뉴스·가이던스 이슈의 컨센서스 반영 시차를 함께 확인하세요."
             "</div>"
         )
     elif max_upside_pct is not None and max_upside_pct >= 10.0 and is_rev_ahead:

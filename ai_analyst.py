@@ -24,8 +24,8 @@ from db_cache import SQLiteCacheManager, default_cache
 logger = logging.getLogger(__name__)
 
 MODEL_DISCOVERY_VERSION: int = 3
-PROMPT_SCHEMA_VERSION: int = 5
-AI_CACHE_PREFIX = "ai_report:v5:"
+PROMPT_SCHEMA_VERSION: int = 6
+AI_CACHE_PREFIX = "ai_report:v6:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
 
 
@@ -299,6 +299,12 @@ def _build_analyst_prompt(
     else:
         rev_block = "- 컨센서스 수정 추이: 별도 추정치 변화 데이터 미제공"
 
+    ytd_for_prompt = stock_row.get("YTD_Return_Pct")
+    if ytd_for_prompt is None or pd.isna(ytd_for_prompt):
+        ytd_for_prompt = stock_row.get("Display_YTD_Pct")
+    if ytd_for_prompt is None or pd.isna(ytd_for_prompt):
+        ytd_for_prompt = stock_row.get("Perf_YTD_Pct")
+
     return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
 아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치, 30일·90일 미래 실적 추정치 괴리 데이터 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
 단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
@@ -310,7 +316,7 @@ def _build_analyst_prompt(
 - 섹터 / 산업 / 평가 기준: {sector} / {industry} ({track})
 - 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점 (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/40 | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/40 | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/20)
 - 3단계 종목 분류: {raw_sig}
-- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(stock_row.get('Perf_YTD_Pct'), '%')})
+- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(ytd_for_prompt, '%')})
 - 목표 매수가 기준: 200일 이동평균선(${_fmt_val(stock_row.get('Target_SMA200') or stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('Target_BB40_Lower') or stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})
 - 수익성/성장성: 매출 YoY {_fmt_val(stock_row.get('Rev_YoY_Pct'), '%')} | 영업이익률 {_fmt_val(stock_row.get('Oper_Margin_Pct'), '%')} (YoY {_fmt_val(stock_row.get('OM_YoY_Diff_Pct'), '%p')}) | ROE {_fmt_val(stock_row.get('ROE_Pct'), '%')} | ROIC {_fmt_val(stock_row.get('ROIC_Pct'), '%')} | 향후 5년 EPS 성장률 추정 {_fmt_val(stock_row.get('EPS_Next_5Y_Pct'), '%')}
 - 밸류에이션: 현재 PER {_fmt_val(stock_row.get('Current_PER'), 'x')} (5년 중앙값 {_fmt_val(stock_row.get('PER_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('PER_5Y_Discount_Pct'), '%')}) | Fwd PER {_fmt_val(stock_row.get('Fwd_PER'), 'x')} | Fwd PEG {_fmt_val(stock_row.get('Fwd_PEG'))}
@@ -340,6 +346,8 @@ def _build_analyst_prompt(
 
 #### ⑤ 단기 차트 기준 최종 매매 시점 의견
 - **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하고, 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·단기 차트 수치 5종·미래 추정치 추이와 다음 실적 발표 일정을 근거로 2~3줄로 명확히 결론 내리세요.
+
+※ 필수 작성 원칙: ①~⑤번 모든 섹션을 빠짐없이 끝까지 작성하되 각 항목은 핵심 위주(2~4줄)로 간결하게 완결할 것 (중간 문장 끊김이나 섹션 생략 절대 금지).
 """
 
 
@@ -407,7 +415,7 @@ def analyze_stock_with_gemini(
     )
 
     try:
-        client = _build_genai_client(api_key=api_key, timeout_ms=60_000)
+        client = _build_genai_client(api_key=api_key, timeout_ms=90_000)
     except Exception as exc:
         return {
             "ok": False,
@@ -429,7 +437,7 @@ def analyze_stock_with_gemini(
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     temperature=0.25,
-                    max_output_tokens=4096,
+                    max_output_tokens=8192,
                 ),
             )
             text = (getattr(response, "text", None) or "").strip()

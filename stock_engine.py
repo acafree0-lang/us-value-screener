@@ -1121,7 +1121,7 @@ def build_ticker_analytics(
 
     snap_ytd = pd.to_numeric(snap_row.get("Perf_YTD_Pct"), errors="coerce")
     eff_ytd = float(p_stats["ytd_pct"]) if pd.notna(p_stats["ytd_pct"]) else (float(snap_ytd) if pd.notna(snap_ytd) else np.nan)
-    eff_perf_ytd = float(snap_ytd) if pd.notna(snap_ytd) else (float(p_stats["ytd_pct"]) if pd.notna(p_stats["ytd_pct"]) else np.nan)
+    eff_perf_ytd = eff_ytd
     ret_1y = p_stats["return_1y_pct"]
     sp_ret_1y = float(sp500_ret_1y_pct) if pd.notna(sp500_ret_1y_pct) else np.nan
     vs_sp500_1y = (ret_1y - sp_ret_1y) if (pd.notna(ret_1y) and pd.notna(sp_ret_1y)) else np.nan
@@ -1857,13 +1857,17 @@ def evaluate_short_term_timing(
         code = "NEUTRAL_WAIT"
         tone = "NEUTRAL"
         verdict_badge = "⚪ 중립 · 대기"
+        has_sma5 = pd.notna(pd.to_numeric(ind.get("sma5"), errors="coerce"))
         is_waiting_target = (
-            ("목표 매수가 대기" in sig)
+            (not is_strong_buy)
+            or ("목표 매수가 대기" in sig)
             or (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
-            or ((not in_target_or_near_zone) and above_sma5 and rsi_turning_up)
         )
-        if is_waiting_target:
-            verdict_message = "단기 반등 중이더라도 목표 매수가(200일선·볼린저 하단) 미도달 — 추격 매수 자제 및 대기"
+        if is_waiting_target and has_sma5:
+            if above_sma5:
+                verdict_message = "단기 반등 흐름이나 목표 매수가(200일선 아래 & 볼린저 하단) 동시 조건 미도달 — 추격 매수 자제 및 대기"
+            else:
+                verdict_message = "단기 조정 진행 중이며 볼린저 하단 목표 매수가 미도달 — 하락 진정 및 목표 매수가 도달 대기"
         else:
             verdict_message = "특이 변곡 없음 — 기존 보유·관망 유지"
 

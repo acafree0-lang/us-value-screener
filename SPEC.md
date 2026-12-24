@@ -72,7 +72,7 @@ us-value-screener/
      5. `NORMAL_HOLD` (`🟢`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): all remaining states (with sub-tags for `YELLOW` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
 6. **Gemini API (`google-genai` SDK)**:
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
-   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v5:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
+   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v6:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
    - Injects **both 30-day and 90-day** price vs forward EPS changes, 7-way divergence verdicts, 30d up/down analyst counts, 30d upgrades/downgrades, and 5-day price spike `lag_warning` so cached AI reports stay consistent regardless of the UI `[30일 기준 | 90일 기준]` toggle.
 7. **2-Tier SQLite Caching (`db_cache.py`)**:
    - Store serialized DataFrames/JSON in local `screener_cache.db`.
@@ -138,7 +138,7 @@ us-value-screener/
   - **`05 미래 실적 기반 예상 주가 & Gemini AI 심층 진단`**:
     - **Unified Implied Target Price Card**: Left 5-column `FY1 (올해)`/`FY2 (내년)` consensus table (`예상 매출 (성장률)`, `예상 EPS (성장률)`, `예상 주가`, `기대 상승률`, `5Y 중앙값 PER` basis with `45배 상한 캡`, FX/ADR/dual-class safeguards, and time-horizon bridge/caution banners) + Right 3-bar Plotly chart (`현재 주가` → `FY1` → `FY2`), sharing the exact same single `rev_data` source as the 4-row table below.
     - **Price vs Forward Estimate Revision Divergence Card**: `[30일 기준 | 90일 기준]` toggle, 7-way divergence verdict banner (with `.uv-tooltip` & 5-day spike `lag_warning` pill), 4 KPI tiles, 90-day normalized (`0.0%` at `-90d`) Plotly comparison chart (daily price % vs 5-point `FY2`/`FY1` EPS % + accumulated revenue % curve once `>= 14` trading days), 4-row (`이번 분기` · `다음 분기` · `FY1` · `FY2`) consensus table with header tooltips, and 30-day analyst upgrades/downgrades expander.
-    - **News & On-Demand Gemini AI**: Recent headlines + `[🤖 Gemini AI 심층 진단 실행]` (5-part report including `③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단` covering both 30d & 90d horizons using fixed `gemini-4-neon`, cached 24h under `ai_report:v5:`).
+    - **News & On-Demand Gemini AI**: Recent headlines + `[🤖 Gemini AI 심층 진단 실행]` (5-part report including `③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단` covering both 30d & 90d horizons using fixed `gemini-4-neon`, cached 24h under `ai_report:v6:`).
 - **View 3 — `밸류·마진 비교` (Scoreboard & Sector Health Heatmap)**:
   - Sector/Index/Track filters, CSV download (excluding internal dict/list breakdown columns), and **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch.
   - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 할인율(%) < 0` (undervalued) with theme-safe emerald/coral RGBA fills.
