@@ -629,6 +629,49 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertNotIn("⚠️", pill_warn)
         self.assertNotIn("▲", pill_warn)
 
+    def test_14_view3_multiselect_empty_means_all_and_wrap_css(self) -> None:
+        # Verify stMultiSelect natural tag wrap & mask removal CSS exists in ui_styles.CUSTOM_CSS
+        self.assertIn('[data-testid="stMultiSelectTagsContainer"]', ui_styles.CUSTOM_CSS)
+        self.assertIn("flex-wrap: wrap !important;", ui_styles.CUSTOM_CSS)
+        self.assertIn("mask-image: none !important;", ui_styles.CUSTOM_CSS)
+
+        # Verify View 3 filter semantics without spinning up full Streamlit server
+        df = pd.DataFrame(
+            [
+                {"Ticker": "NVDA", "Sector": "Technology", "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"], "Index_Tag": "BOTH", "Track": "Standard"},
+                {"Ticker": "JPM", "Sector": "Financial", "Action_Signal": config.ACTION_SIGNAL_LABELS["HOLD"], "Index_Tag": "SP500", "Track": "Financial"},
+                {"Ticker": "LLY", "Sector": "Healthcare", "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"], "Index_Tag": "SP500", "Track": "Standard"},
+                {"Ticker": "NKE", "Sector": "Consumer Cyclical", "Action_Signal": config.ACTION_SIGNAL_LABELS["WARNING"], "Index_Tag": "CUSTOM", "Track": "Standard"},
+            ]
+        )
+
+        # Import apply_view3_filters helper from app source AST (zero side-effect execution of top-level Streamlit script)
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src)
+        fn_node = next(
+            node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "apply_view3_filters"
+        )
+        ns: dict[str, object] = {"pd": pd}
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), filename="app.py", mode="exec"), ns)
+        apply_fn = ns["apply_view3_filters"]
+        assert callable(apply_fn)
+
+        # 1) Empty multiselects (`[]`, `[]`) -> returns ALL 4 rows
+        res_all = apply_fn(df, selected_sectors=[], selected_signals=[])
+        self.assertEqual(len(res_all), 4)
+
+        # 2) Selecting 2 sectors filters cleanly to matching rows
+        res_sec = apply_fn(df, selected_sectors=["Technology", "Financial"], selected_signals=[])
+        self.assertEqual(res_sec["Ticker"].tolist(), ["NVDA", "JPM"])
+
+        # 3) Selecting 1 signal + clearing sectors (`[]`) filters by signal across all sectors
+        res_sig = apply_fn(df, selected_sectors=[], selected_signals=[config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]])
+        self.assertEqual(res_sig["Ticker"].tolist(), ["NVDA", "LLY"])
+
+        # 4) Clearing both back to `[]` restores all 4 rows
+        res_cleared = apply_fn(df, selected_sectors=[], selected_signals=[])
+        self.assertEqual(len(res_cleared), 4)
+
 
 if __name__ == "__main__":
     unittest.main()

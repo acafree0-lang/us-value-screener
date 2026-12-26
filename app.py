@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import inspect
 from typing import Any
 
 import numpy as np
@@ -175,6 +176,38 @@ ACTION_SIGNAL_DISPLAY: dict[str, str] = {
 def _display_signal(sig: Any) -> str:
     s = str(sig or "")
     return ACTION_SIGNAL_DISPLAY.get(s, s)
+
+
+_MS_WRAP_KW: dict[str, Any] = (
+    {"wrap": True} if "wrap" in inspect.signature(st.multiselect).parameters else {}
+)
+
+
+def apply_view3_filters(
+    df: pd.DataFrame,
+    selected_sectors: list[str] | None = None,
+    selected_signals: list[str] | None = None,
+    only_watchlist: bool = False,
+    selected_index: str = "전체",
+    selected_track: str = "전체",
+    persistent_wl: set[str] | None = None,
+    manual_wl: set[str] | None = None,
+) -> pd.DataFrame:
+    """Filter View 3 comparison DataFrame; empty `selected_sectors` / `selected_signals` means include ALL."""
+    out = df.copy()
+    if selected_sectors:
+        out = out[out["Sector"].isin(selected_sectors)]
+    if selected_signals:
+        out = out[out["Action_Signal"].isin(selected_signals)]
+    if only_watchlist or selected_index == "★ 관심종목":
+        out = out[out["Ticker"].isin(persistent_wl or set())]
+    elif selected_index == "🔍 수동 분석 티커":
+        out = out[out["Ticker"].isin(manual_wl or set())]
+    elif selected_index != "전체":
+        out = out[out["Index_Tag"] == selected_index]
+    if selected_track != "전체":
+        out = out[out["Track"] == selected_track]
+    return out
 
 
 def _fmt_num(val: Any, prefix: str = "", suffix: str = "", decimals: int = 2) -> str:
@@ -1242,6 +1275,7 @@ if active_view == "시그널 보드":
             on_change=_on_wl_quick_editor_change,
             format_func=lambda t: editor_label_map.get(t, f"{t} (유니버스 외 추가 종목)"),
             placeholder="티커 또는 기업명 검색 (예: NVDA, MSFT, AVGO, JPM...)",
+            **_MS_WRAP_KW,
         )
         da_col1, da_col2 = st.columns([2.6, 0.9], vertical_alignment="bottom")
         with da_col1:
@@ -1327,8 +1361,26 @@ elif active_view == "밸류·마진 비교":
     ]
     present_signals = [s for s in all_signals if s in set(scored_df["Action_Signal"])]
 
+    # Sanitize existing widget session state so invalid/stale items never cause errors
+    if "vm_sector_multiselect" in st.session_state:
+        st.session_state["vm_sector_multiselect"] = [
+            s for s in (st.session_state.get("vm_sector_multiselect") or []) if s in set(all_sectors)
+        ]
+    if "vm_signal_multiselect" in st.session_state:
+        st.session_state["vm_signal_multiselect"] = [
+            s for s in (st.session_state.get("vm_signal_multiselect") or []) if s in set(present_signals)
+        ]
+
     with f_col1:
-        sel_sectors = st.multiselect("섹터 필터", options=all_sectors, default=all_sectors)
+        sel_sectors = st.multiselect(
+            "섹터 필터",
+            options=all_sectors,
+            default=[],
+            key="vm_sector_multiselect",
+            placeholder="전체",
+            help="비워두면 전체 섹터가 표시되며, 원하는 섹터를 1개 이상 선택해 좁혀볼 수 있습니다.",
+            **_MS_WRAP_KW,
+        )
     with f_col2:
         idx_filter_opts = ["전체"]
         if persistent_watchlist:
@@ -1341,24 +1393,27 @@ elif active_view == "밸류·마진 비교":
         sel_signals = st.multiselect(
             "투자 신호 필터",
             options=present_signals,
-            default=present_signals,
+            default=[],
+            key="vm_signal_multiselect",
             format_func=_display_signal,
+            placeholder="전체",
+            help="비워두면 전체 투자 신호가 표시되며, 특정 신호만 선택해 필터링할 수 있습니다.",
+            **_MS_WRAP_KW,
         )
     with f_col4:
         track_label_map = {"전체": "전체", "Standard": "일반기업 평가", "Financial": "금융주 평가"}
         sel_track = st.selectbox("평가 기준", options=["전체", "Standard", "Financial"], format_func=lambda k: track_label_map.get(k, k))
 
-    filtered_df = scored_df[
-        scored_df["Sector"].isin(sel_sectors) & scored_df["Action_Signal"].isin(sel_signals)
-    ].copy()
-    if only_watchlist_mode or sel_index == "★ 관심종목":
-        filtered_df = filtered_df[filtered_df["Ticker"].isin(persistent_wl_set)]
-    elif sel_index == "🔍 수동 분석 티커":
-        filtered_df = filtered_df[filtered_df["Ticker"].isin(user_watchlist_set)]
-    elif sel_index != "전체":
-        filtered_df = filtered_df[filtered_df["Index_Tag"] == sel_index]
-    if sel_track != "전체":
-        filtered_df = filtered_df[filtered_df["Track"] == sel_track]
+    filtered_df = apply_view3_filters(
+        df=scored_df,
+        selected_sectors=sel_sectors,
+        selected_signals=sel_signals,
+        only_watchlist=bool(only_watchlist_mode),
+        selected_index=sel_index,
+        selected_track=sel_track,
+        persistent_wl=persistent_wl_set,
+        manual_wl=user_watchlist_set,
+    )
 
     if only_watchlist_mode and not persistent_watchlist:
         st.info("현재 등록된 ⭐ 관심종목이 없습니다. `01 시그널 보드` 또는 `02 종목 상세`에서 ☆ 버튼을 눌러 관심종목을 추가해 보세요.")

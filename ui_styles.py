@@ -108,6 +108,32 @@ CUSTOM_CSS = """
         padding-right: 11px !important;
     }
 
+    /* MultiSelect Multi-Tag Natural Line Wrap & Zero Left-Edge Clipping (BaseWeb + Streamlit 1.6x+) */
+    [data-testid="stMultiSelect"] > div,
+    [data-testid="stMultiSelect"] > div > div,
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div {
+        height: auto !important;
+        max-height: none !important;
+    }
+    [data-testid="stMultiSelectTagsContainer"],
+    [data-testid="stMultiSelect"] [data-baseweb="select"] > div > div:first-child {
+        display: flex !important;
+        flex-wrap: wrap !important;
+        align-items: center !important;
+        overflow-x: hidden !important;
+        overflow-y: visible !important;
+        height: auto !important;
+        max-height: none !important;
+        mask-image: none !important;
+        -webkit-mask-image: none !important;
+        row-gap: 2px !important;
+    }
+    [data-testid="stMultiSelectTagsContainer"] > span > span,
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] {
+        flex: 0 0 auto !important;
+        max-width: calc(100% - 6px) !important;
+    }
+
     /* Global Black Hover Tooltip (.uv-tooltip) */
     .uv-tip {
         position: relative;
