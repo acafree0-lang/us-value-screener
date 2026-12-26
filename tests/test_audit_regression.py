@@ -33,6 +33,7 @@ import db_cache
 import scorer
 import stock_engine
 import ui_styles
+import watchlist_store
 from scripts import collect_estimates
 
 
@@ -479,6 +480,154 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertTrue(isinstance(comm, str) and len(comm) > 0)
         prompt = ai_analyst._build_analyst_prompt(nan_row, [])
         self.assertIn("ZZZZZZINVALID", prompt)
+
+    def test_10_family_profiles_default_override_and_case_insensitive_resolution(self) -> None:
+        old_fp = os.environ.pop("FAMILY_PROFILES", None)
+        try:
+            self.assertEqual(
+                config.DEFAULT_FAMILY_PROFILES,
+                [("default", "본인"), ("bg", "BG"), ("sm", "SM")],
+            )
+            self.assertEqual(
+                config.get_family_profiles(),
+                [("default", "본인"), ("bg", "BG"), ("sm", "SM")],
+            )
+            self.assertEqual(config.sanitize_profile_id("BG"), "bg")
+            self.assertEqual(config.sanitize_profile_id("  SM! "), "sm")
+            self.assertEqual(config.sanitize_profile_id(""), "default")
+
+            self.assertEqual(config.resolve_profile("BG"), ("bg", "BG"))
+            self.assertEqual(config.resolve_profile("bg"), ("bg", "BG"))
+            self.assertEqual(config.resolve_profile("SM"), ("sm", "SM"))
+            self.assertEqual(config.resolve_profile("default"), ("default", "본인"))
+            self.assertEqual(config.resolve_profile("본인"), ("default", "본인"))
+            self.assertEqual(config.resolve_profile("unknown_user"), ("default", "본인"))
+            self.assertEqual(config.resolve_profile(None), ("default", "본인"))
+
+            os.environ["FAMILY_PROFILES"] = "default:본인, bg:BG, sm:SM, guest:게스트"
+            self.assertEqual(
+                config.get_family_profiles(),
+                [("default", "본인"), ("bg", "BG"), ("sm", "SM"), ("guest", "게스트")],
+            )
+            self.assertEqual(config.resolve_profile("GUEST"), ("guest", "게스트"))
+        finally:
+            if old_fp is None:
+                os.environ.pop("FAMILY_PROFILES", None)
+            else:
+                os.environ["FAMILY_PROFILES"] = old_fp
+
+    def test_11_multi_profile_watchlist_isolation_and_legacy_path_preservation(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uvs_multi_prof_") as tmp:
+            t_root = pathlib.Path(tmp)
+
+            # Verify exact remote & local paths preserve `data/watchlist.json` for `default` while isolating `bg` & `sm`
+            uid_d, rem_d, loc_d = watchlist_store.resolve_watchlist_paths("default", base_dir=t_root)
+            uid_b, rem_b, loc_b = watchlist_store.resolve_watchlist_paths("BG", base_dir=t_root)
+            uid_s, rem_s, loc_s = watchlist_store.resolve_watchlist_paths("SM", base_dir=t_root)
+
+            self.assertEqual((uid_d, rem_d, loc_d.name), ("default", "data/watchlist.json", "local_watchlist.json"))
+            self.assertEqual((uid_b, rem_b, loc_b.name), ("bg", "data/watchlist_bg.json", "local_watchlist_bg.json"))
+            self.assertEqual((uid_s, rem_s, loc_s.name), ("sm", "data/watchlist_sm.json", "local_watchlist_sm.json"))
+
+            self.assertEqual(
+                watchlist_store.format_watchlist_commit_message("BG"),
+                "chore(watchlist): sync watchlist (bg) [skip ci]",
+            )
+
+            # Local persistence & toggle isolation across `default`, `bg`, `sm`
+            watchlist_store.save_watchlist_record(["NVDA", "MSFT"], token="", user_id="default", base_dir=t_root)
+            watchlist_store.save_watchlist_record(["avgo", "TSM"], token="", user_id="BG", base_dir=t_root)
+            watchlist_store.save_watchlist_record(["AAPL", "brk.b"], token="", user_id="SM", base_dir=t_root)
+
+            rec_d = watchlist_store.load_watchlist_record(token="", user_id="default", base_dir=t_root)
+            rec_b = watchlist_store.load_watchlist_record(token="", user_id="bg", base_dir=t_root)
+            rec_s = watchlist_store.load_watchlist_record(token="", user_id="sm", base_dir=t_root)
+
+            self.assertEqual(rec_d["tickers"], ["NVDA", "MSFT"])
+            self.assertEqual(rec_b["tickers"], ["AVGO", "TSM"])
+            self.assertEqual(rec_s["tickers"], ["AAPL", "BRK-B"])
+
+            # Removing TSM from `bg` and adding NKE must NOT touch `default` or `sm`
+            after_rm, added1 = watchlist_store.compute_toggled_watchlist(rec_b["tickers"], "TSM")
+            self.assertFalse(added1)
+            after_add, added2 = watchlist_store.compute_toggled_watchlist(after_rm, "NKE")
+            self.assertTrue(added2)
+            watchlist_store.save_watchlist_record(after_add, token="", user_id="bg", base_dir=t_root)
+
+            self.assertEqual(
+                watchlist_store.load_watchlist_record(token="", user_id="default", base_dir=t_root)["tickers"],
+                ["NVDA", "MSFT"],
+            )
+            self.assertEqual(
+                watchlist_store.load_watchlist_record(token="", user_id="bg", base_dir=t_root)["tickers"],
+                ["AVGO", "NKE"],
+            )
+            self.assertEqual(
+                watchlist_store.load_watchlist_record(token="", user_id="sm", base_dir=t_root)["tickers"],
+                ["AAPL", "BRK-B"],
+            )
+
+    def test_12_collect_estimates_multi_profile_watchlist_union(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="uvs_multi_union_") as tmp:
+            data_dir = pathlib.Path(tmp) / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+            (data_dir / "watchlist.json").write_text(json.dumps({"tickers": ["NVDA", "nke"]}), encoding="utf-8")
+            (data_dir / "watchlist_bg.json").write_text(json.dumps({"tickers": ["tsm", "brk.b"]}), encoding="utf-8")
+            (data_dir / "watchlist_sm.json").write_text(json.dumps({"tickers": ["goog", "NKE", "DIS"]}), encoding="utf-8")
+            # Local fallback files must be ignored by remote `data-history` collector
+            (data_dir / "local_watchlist_bg.json").write_text(json.dumps({"tickers": ["SHOULD_SKIP"]}), encoding="utf-8")
+
+            merged = collect_estimates._load_sibling_watchlist_tickers(data_dir / "estimate_snapshots.csv")
+            self.assertEqual(merged, ["NVDA", "NKE", "TSM", "BRK-B", "GOOGL", "DIS"])
+            self.assertNotIn("SHOULD_SKIP", merged)
+
+    def test_13_circular_css_status_dot_helpers_and_color_tokens(self) -> None:
+        # Verify exact CSS circular geometry (`border-radius: 50%`) and high-contrast Light/Dark tokens
+        css = ui_styles.CUSTOM_CSS
+        self.assertIn(".uv-dot", css)
+        self.assertIn("border-radius: 50% !important;", css)
+        for token in (
+            "#059669",
+            "#10B981",
+            "#065F46",
+            "#D1FAE5",
+            "#6EE7B7",
+            "#F59E0B",
+            "#B45309",
+            "#FBBF24",
+            "#92400E",
+            "#FEF3C7",
+            "#FDE68A",
+            "#EA580C",
+            "#F97316",
+            "#DC2626",
+            "#EF4444",
+            "#2563EB",
+            "#3B82F6",
+            "#7C3AED",
+            "#8B5CF6",
+            "#64748B",
+            "#94A3B8",
+        ):
+            self.assertIn(token, css, f"Missing expected high-contrast color token in CUSTOM_CSS: {token}")
+
+        # Verify leading 3D sphere / triangle emoji stripping & circular HTML badge output
+        pill_g = ui_styles.render_status_badge_html("🟢 Macro 안정 · 비중 100%", tone="GREEN", pill=True)
+        self.assertIn("uv-status-pill uv-pill-green", pill_g)
+        self.assertIn("uv-dot uv-dot-green", pill_g)
+        self.assertNotIn("🟢", pill_g)
+        self.assertIn("Macro 안정 · 비중 100%", pill_g)
+
+        pill_y = ui_styles.render_status_badge_html("🟡 주의 (경계 강화)", tone="YELLOW", pill=True, size="sm")
+        self.assertIn("uv-pill-yellow", pill_y)
+        self.assertIn("uv-dot-yellow uv-dot-sm", pill_y)
+        self.assertNotIn("🟡", pill_y)
+
+        pill_warn = ui_styles.render_status_badge_html("⚠️ 실적 하향 주의", pill=True)
+        self.assertIn("uv-pill-red", pill_warn)
+        self.assertIn("uv-dot-red", pill_warn)
+        self.assertNotIn("⚠️", pill_warn)
+        self.assertNotIn("▲", pill_warn)
 
 
 if __name__ == "__main__":

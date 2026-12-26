@@ -121,26 +121,31 @@ def is_trade_date_already_recorded(csv_path: Path, trade_date: str) -> bool:
 
 
 def _load_sibling_watchlist_tickers(csv_path: Path | None) -> list[str]:
-    """Load and normalize any custom/watched tickers stored in sibling `watchlist.json` on `data-history`."""
-    if csv_path is None:
+    """Load and union-merge normalized tickers across all sibling `watchlist*.json` files on `data-history`."""
+    if csv_path is None or not csv_path.parent.exists():
         return []
-    wl_path = csv_path.parent / "watchlist.json"
-    if not wl_path.exists() or wl_path.stat().st_size == 0:
-        return []
-    try:
-        raw = json.loads(wl_path.read_text(encoding="utf-8"))
-        items = raw.get("tickers", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
-        out: list[str] = []
-        seen: set[str] = set()
-        for item in items:
-            norm = normalize_ticker(str(item or ""))
-            if norm and norm not in seen:
-                seen.add(norm)
-                out.append(norm)
-        return out
-    except Exception as exc:
-        logger.warning("Could not parse sibling watchlist.json (%s): %s", wl_path, exc)
-        return []
+
+    out: list[str] = []
+    seen: set[str] = set()
+    candidates = sorted(
+        p
+        for p in csv_path.parent.glob("watchlist*.json")
+        if p.is_file() and not p.name.lower().startswith("local_watchlist")
+    )
+    for wl_path in candidates:
+        if wl_path.stat().st_size == 0:
+            continue
+        try:
+            raw = json.loads(wl_path.read_text(encoding="utf-8"))
+            items = raw.get("tickers", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+            for item in items:
+                norm = normalize_ticker(str(item or ""))
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    out.append(norm)
+        except Exception as exc:
+            logger.warning("Could not parse sibling watchlist file (%s): %s", wl_path, exc)
+    return out
 
 
 def resolve_target_tickers(override_tickers: str | None = None, csv_path: Path | None = None) -> list[str]:

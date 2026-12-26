@@ -23,11 +23,16 @@ if (
     not hasattr(_config_mod, "RSI_PERIOD")
     or not hasattr(_config_mod, "get_github_repo")
     or not hasattr(_config_mod, "normalize_github_repo")
+    or not hasattr(_config_mod, "get_family_profiles")
     or getattr(_config_mod, "GEMINI_MODEL_NAME", "") != "gemini-4-neon"
     or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _config_mod = importlib.reload(_config_mod)
-if not hasattr(_wl_mod, "toggle_watchlist_cb") or not hasattr(_wl_mod, "init_watchlist_session"):
+if (
+    not hasattr(_wl_mod, "toggle_watchlist_cb")
+    or not hasattr(_wl_mod, "init_watchlist_session")
+    or not hasattr(_wl_mod, "resolve_watchlist_paths")
+):
     _wl_mod = importlib.reload(_wl_mod)
 if (
     getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v5"
@@ -66,6 +71,9 @@ from ai_analyst import (
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
+    get_family_profiles,
+    resolve_profile,
+    sanitize_profile_id,
 )
 from db_cache import clear_all_cache, clear_daily_caches, default_cache
 from macro_engine import resolve_tier_header_badges
@@ -83,7 +91,11 @@ from stock_engine import (
     get_estimate_revision_data,
 )
 from universe import build_universe, parse_custom_tickers
-if not hasattr(_ui_styles_mod, "CUSTOM_CSS") or not hasattr(_ui_styles_mod, "_tip_html"):
+if (
+    not hasattr(_ui_styles_mod, "CUSTOM_CSS")
+    or not hasattr(_ui_styles_mod, "_tip_html")
+    or not hasattr(_ui_styles_mod, "render_status_badge_html")
+):
     _ui_styles_mod = importlib.reload(_ui_styles_mod)
 if not hasattr(_charts_mod, "np") or not hasattr(_charts_mod, "build_price_vs_estimate_90d_chart"):
     _charts_mod = importlib.reload(_charts_mod)
@@ -102,6 +114,9 @@ from ui_styles import (
     _esc_tip,
     _render_html,
     _tip_html,
+    render_dot_html,
+    render_status_badge_html,
+    strip_leading_status_emoji,
 )
 from watchlist_store import (
     get_watchlist_meta,
@@ -150,7 +165,7 @@ def load_core_screener_data(
 
 
 ACTION_SIGNAL_DISPLAY: dict[str, str] = {
-    ACTION_SIGNAL_LABELS["WARNING"]: "⚠️ 실적 하향 주의",
+    ACTION_SIGNAL_LABELS["WARNING"]: "🔴 실적 하향 주의",
     ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🟢 강력 분할매수 — 목표 매수가 도달",
     ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]: "👀 저평가 우량 Top 5 — 목표 매수가 대기",
     ACTION_SIGNAL_LABELS["HOLD"]: "⚪ 보유 · 관망",
@@ -258,7 +273,82 @@ def _clear_custom_tickers() -> None:
     st.session_state["_last_watchlist_tuple"] = ()
 
 
+# ---------------------------------------------------------------------------
+# Zero-PIN Family Profile Resolution (`본인 / BG / SM`) & `?user=` URL Sync
+# ---------------------------------------------------------------------------
+family_profiles: list[tuple[str, str]] = get_family_profiles()
+profile_label_map: dict[str, str] = dict(family_profiles)
+
+try:
+    _qp_raw_obj = st.query_params.get("user", "")
+    if isinstance(_qp_raw_obj, (list, tuple)):
+        _qp_raw_obj = _qp_raw_obj[0] if _qp_raw_obj else ""
+    raw_qp_user = str(_qp_raw_obj or "").strip()
+except Exception:
+    raw_qp_user = ""
+
+if "active_profile_id" not in st.session_state:
+    init_uid, _ = resolve_profile(raw_qp_user, family_profiles)
+    st.session_state["active_profile_id"] = init_uid
+    st.session_state["_synced_qp_user"] = init_uid
+    if raw_qp_user and raw_qp_user != init_uid:
+        try:
+            st.query_params["user"] = init_uid
+        except Exception:
+            pass
+elif raw_qp_user and sanitize_profile_id(raw_qp_user, fallback="") != st.session_state.get("_synced_qp_user"):
+    # Sync if URL `?user=` was edited directly in the browser address bar
+    ext_uid, _ = resolve_profile(raw_qp_user, family_profiles)
+    st.session_state["active_profile_id"] = ext_uid
+    st.session_state["_synced_qp_user"] = ext_uid
+    if raw_qp_user != ext_uid:
+        try:
+            st.query_params["user"] = ext_uid
+        except Exception:
+            pass
+
+active_profile_id: str = resolve_profile(st.session_state.get("active_profile_id"), family_profiles)[0]
+st.session_state["active_profile_id"] = active_profile_id
+active_profile_label: str = profile_label_map.get(active_profile_id, "본인")
+
+
+def _on_switch_profile(target_uid: str) -> None:
+    """One-click zero-PIN profile switch callback updating `?user=` query param and profile watchlist immediately."""
+    uid, _ = resolve_profile(target_uid, family_profiles)
+    st.session_state["active_profile_id"] = uid
+    st.session_state["_synced_qp_user"] = uid
+    try:
+        st.query_params["user"] = uid
+    except Exception:
+        pass
+    init_watchlist_session(force_refresh=False, user_id=uid)
+
+
 with st.sidebar:
+    with st.container(key="sidebar_profile_box"):
+        _render_html(
+            f'<div class="profile-switcher-lbl">'
+            f'<span>👤 사용자 프로필</span>'
+            f'<span class="profile-active-tag">{_esc_tip(active_profile_label)}</span>'
+            f'</div>'
+        )
+        p_cols = st.columns(max(1, len(family_profiles)), gap="small")
+        for p_idx, (p_uid, p_lbl) in enumerate(family_profiles):
+            with p_cols[p_idx]:
+                st.button(
+                    p_lbl,
+                    key=f"prof_switch_btn_{p_uid}",
+                    type="primary" if p_uid == active_profile_id else "secondary",
+                    on_click=_on_switch_profile,
+                    args=(p_uid,),
+                    width="stretch",
+                )
+        _render_html(
+            '<div class="profile-switcher-cap">'
+            '주소창 URL을 홈 화면에 추가하면 현재 프로필로 바로 열립니다'
+            '</div>'
+        )
+
     st.markdown("## ⚙️ 스크리너 제어판")
     full_cache_reset = st.checkbox(
         "재무제표(7일)·AI 진단(24시간) 캐시까지 전체 초기화",
@@ -307,13 +397,16 @@ with st.sidebar:
 
 
 # ---------------------------------------------------------------------------
-# Load Persistent Watchlist + Macro + Stock Universe Data
+# Load Persistent Watchlist (Per Active Profile) + Macro + Stock Universe Data
 # ---------------------------------------------------------------------------
 hard_refresh_now = bool(st.session_state.get("_trigger_hard_refresh", False))
 full_force_now = bool(st.session_state.get("_trigger_full_force", False))
-persistent_watchlist: list[str] = init_watchlist_session(force_refresh=hard_refresh_now)
+persistent_watchlist: list[str] = init_watchlist_session(
+    force_refresh=hard_refresh_now,
+    user_id=active_profile_id,
+)
 persistent_wl_set: set[str] = set(persistent_watchlist)
-watchlist_sync_meta: dict[str, Any] = get_watchlist_meta()
+watchlist_sync_meta: dict[str, Any] = get_watchlist_meta(user_id=active_profile_id)
 
 manual_custom_tickers = parse_custom_tickers(custom_tickers_input)
 manual_custom_set = set(manual_custom_tickers)
@@ -402,10 +495,10 @@ with st.sidebar:
     if gemini_status["configured"]:
         gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` (고정)"
     else:
-        gemini_line = "🤖 Gemini 모델: ⚠️ `GEMINI_API_KEY` 미설정"
+        gemini_line = "🤖 Gemini 모델: 🔴 `GEMINI_API_KEY` 미설정"
     wl_mode_short = "GitHub 동기화" if watchlist_sync_meta.get("sync_mode") == "github" else "로컬 저장"
     st.caption(
-        f"📦 유니버스: **{len(scored_df)}개 종목** | ⭐ 관심종목: **{len(persistent_watchlist)}개** ({wl_mode_short})\n\n"
+        f"📦 유니버스: **{len(scored_df)}개 종목** | ⭐ 관심종목({active_profile_label}): **{len(persistent_watchlist)}개** ({wl_mode_short})\n\n"
         f"🗄️ SQLite 활성 캐시: **{cache_stats['active_entries']}건** | {gemini_line}\n\n"
         f"🕒 매크로 기준시각(UTC): `{str(macro_dash.get('fetched_at', ''))[:19].replace('T', ' ')}`"
     )
@@ -529,12 +622,17 @@ if tactical_action.startswith("BUY_STEP_"):
 else:
     _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
 
+_action_tone = str(tactical_details.get("action_color", "GREEN"))
 _badge_text = tactical_details.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지")
-_strategy_badge_html = _tip_html(
-    f'🧭 오늘의 투자 전략: {_esc_tip(_badge_text)} ⓘ',
-    _stage_tip,
-    align="left",
-    down=True,
+_strategy_pill_html = render_status_badge_html(_badge_text, tone=_action_tone, pill=True, size="lg")
+_strategy_badge_html = (
+    '<span style="white-space:nowrap;">🧭 오늘의 투자 전략:</span> '
+    + _tip_html(
+        f'{_strategy_pill_html} <span style="font-size:0.86rem;opacity:0.75;margin-left:3px;">ⓘ</span>',
+        _stage_tip,
+        align="left",
+        down=True,
+    )
 )
 _budget_tip = (
     f"<b>권장 매수 예산</b><br/>평시 대비 <b>{int(round(position_scale * 100))}%</b> 규모로 분할 접근을 권장합니다. "
@@ -572,7 +670,6 @@ _STRIP_SHORT_NAMES: dict[str, str] = {
     "sp500_rsi14": "S&P RSI",
     "skew": "SKEW",
 }
-_tone_dot_map = {"GREEN": "🟢", "YELLOW": "🟡", "RED": "🔴", "BLUE": "🔵", "ORANGE": "🟠", "RED_BLUE": "🔴"}
 _strip_cls_map = {
     "GREEN": "strip-chip-green",
     "YELLOW": "strip-chip-yellow",
@@ -594,7 +691,12 @@ tone_css_map = {
 def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) -> None:
     tone = str(card.get("display_tone", card.get("risk_level", "GREEN")))
     cls = tone_css_map.get(tone, "macro-card-green")
-    btm_html = '<span class="bottom-pill">🔵 고점 통과 · 하락 전환</span>' if card.get("is_bottom_signal") and card.get("group") in ("A", "B") else ""
+    status_pill_html = render_status_badge_html(card.get("status_label", ""), tone=tone, pill=True, size="sm")
+    btm_html = (
+        f'<span class="bottom-pill">{render_dot_html("BLUE", size="sm")}<span>고점 통과 · 하락 전환</span></span>'
+        if card.get("is_bottom_signal") and card.get("group") in ("A", "B")
+        else ""
+    )
     lock_html = '<div class="lock-pill">🔒 거시경제 위험으로 신규 매수 중단 중</div>' if lock_override else ""
     cooldown_html = (
         f'<div class="macro-sub" style="font-weight:700; margin-top:3px;">⏱️ {_esc_tip(card["cooldown_note"])}</div>'
@@ -602,7 +704,7 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         else ""
     )
     btm_note_html = (
-        f'<div class="macro-sub" style="font-weight:700; margin-top:3px;">🔵 {_esc_tip(card["bottom_note"])}</div>'
+        f'<div class="macro-sub" style="font-weight:700; margin-top:4px;"><span class="uv-dot-inline">{render_dot_html("BLUE", size="sm")}<span>{_esc_tip(card["bottom_note"])}</span></span></div>'
         if card.get("is_bottom_signal") and card.get("bottom_note") and card.get("group") in ("A", "B")
         else ""
     )
@@ -611,7 +713,7 @@ def _render_indicator_card(card: dict[str, Any], lock_override: bool = False) ->
         <div class="macro-card {cls}">
             <div class="macro-title">
                 <span><span class="freq-tag">{_esc_tip(card['frequency'])}</span>{_esc_tip(card['name'])}</span>
-                <span>{_esc_tip(card['status_label'])}{btm_html}</span>
+                <span>{status_pill_html}{btm_html}</span>
             </div>
             <div class="macro-val">{_esc_tip(card['display_value'])}</div>
             <div class="macro-sub-muted"><b>{_esc_tip(card['delta_text'])}</b> · 기준일 {_esc_tip(card['as_of'])} · {_esc_tip(card['source'])}</div>
@@ -667,7 +769,7 @@ def _render_macro_environment_zone() -> None:
         for idx, (ik, ic) in enumerate(_present_strip):
             tone = str(ic.get("display_tone", ic.get("risk_level", "GREEN")))
             s_cls = _strip_cls_map.get(tone, "strip-chip-green")
-            dot = _tone_dot_map.get(tone, "🟢")
+            dot_html = render_dot_html(tone, size="sm")
             short_nm = _STRIP_SHORT_NAMES.get(ik, str(ic.get("name", ik)))
             short_val = str(ic.get("display_value", "-"))
             if ik == "inflation_cross" and ic.get("cpi_yoy") is not None:
@@ -681,7 +783,7 @@ def _render_macro_environment_zone() -> None:
             )
             edge_align = "left" if idx <= 1 else ("right" if idx >= len(_present_strip) - 2 else "center")
             chip_inner = (
-                f'<span class="strip-chip {s_cls}"><span>{dot}</span>'
+                f'<span class="strip-chip {s_cls}">{dot_html}'
                 f'<span class="strip-name">{_esc_tip(short_nm)}</span>'
                 f'<span class="strip-val">{_esc_tip(short_val)}</span></span>'
             )
@@ -701,22 +803,22 @@ def _render_macro_environment_zone() -> None:
         }
         t1_pill_cls = tier_pill_cls_map.get(header_badges["tier1_badge_tone"], "tier-pill-green")
         t2_pill_cls = tier_pill_cls_map.get(header_badges["tier2_badge_tone"], "tier-pill-green")
-        t1_badge_txt = header_badges["tier1_header_badge"]
-        t2_badge_txt = header_badges["tier2_header_badge"]
+        t1_clean_txt, _ = strip_leading_status_emoji(header_badges["tier1_header_badge"])
+        t2_clean_txt, _ = strip_leading_status_emoji(header_badges["tier2_header_badge"])
         t1_tip_txt = {
             "GREEN": "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 경보 없음 — 권장 매수 비중 100%",
             "YELLOW": "<b>1단계 거시경제 주의</b><br/>그룹 A 주의 1개+ 또는 그룹 B 위험 1개 / 주의 2개+ — 권장 매수 비중 50% 축소",
             "RED": "<b>1단계 거시경제 위험</b><br/>그룹 A 위험 1개+ 또는 그룹 B 위험 2개+ — 신규 매수 중단(현금 방어 우선)",
         }.get(header_badges["tier1_badge_tone"], "1단계 거시경제 종합 상태")
         t1_pill_html = _tip_html(
-            f'<span class="tier-pill {t1_pill_cls}">{_esc_tip(t1_badge_txt)}</span>',
+            f'<span class="tier-pill {t1_pill_cls}">{render_dot_html(header_badges["tier1_badge_tone"])}<span>{_esc_tip(t1_clean_txt)}</span></span>',
             t1_tip_txt,
             align="right",
             bottom=True,
         )
         turn_badge_html = (
             _tip_html(
-                f'<span class="tier-pill tier-pill-turn">{_esc_tip(header_badges["tier1_turn_badge"])}</span>',
+                f'<span class="tier-pill tier-pill-turn">{render_dot_html("PURPLE", size="sm")}<span>{_esc_tip(header_badges["tier1_turn_badge"].replace("🌟", "").strip())}</span></span>',
                 "<b>매크로 바닥 전환 신호</b><br/>그룹 B 중 2개 이상(또는 그룹 B 1개+ &amp; 그룹 A 2개+) 고점 통과·완화 반전 감지",
                 align="right",
                 bottom=True,
@@ -725,7 +827,7 @@ def _render_macro_environment_zone() -> None:
             else ""
         )
         t2_pill_html = _tip_html(
-            f'<span class="tier-pill {t2_pill_cls}">{_esc_tip(t2_badge_txt)}</span>',
+            f'<span class="tier-pill {t2_pill_cls}">{render_dot_html(header_badges["tier2_badge_tone"])}<span>{_esc_tip(t2_clean_txt)}</span></span>',
             f"<b>2단계 시장 타이밍 종합</b><br/>최상단 '오늘의 투자 전략' 5순위 의사결정 트리와 1:1 동기화된 현재 타이밍 상태입니다.<br/>현재 권장 매수 금액: <b>{_esc_tip(scale_label)}</b>",
             align="right",
             bottom=True,
@@ -772,13 +874,19 @@ def _render_macro_environment_zone() -> None:
                         )
 
 
-_STAGE5_BADGE_MAP: dict[str, tuple[str, str, str]] = {
-    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "펀더멘털 55/80점+ &amp; 목표 매수가(200일선 아래·볼린저 하단) 도달"),
-    "QUALITY_WATCH": ("🔵 목표가 대기", "stage5-blue", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
-    "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-gray", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
-    "OVERVALUED_HOT": ("🟠 고평가 · 과열 주의", "stage5-amber", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간"),
-    "EARNINGS_WARNING": ("⚠️ 실적 하향 주의", "stage5-red", "매출 역성장·마진 하락·선행 EPS 하향 동반으로 매수 추천 제외"),
+_STAGE5_BADGE_MAP: dict[str, tuple[str, str, str, str]] = {
+    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "GREEN", "펀더멘털 55/80점+ &amp; 목표 매수가(200일선 아래·볼린저 하단) 도달"),
+    "QUALITY_WATCH": ("🔵 목표가 대기", "stage5-blue", "BLUE", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
+    "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-gray", "NEUTRAL", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
+    "OVERVALUED_HOT": ("🟠 고평가 · 과열 주의", "stage5-amber", "ORANGE", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간"),
+    "EARNINGS_WARNING": ("🔴 실적 하향 주의", "stage5-red", "RED", "매출 역성장·마진 하락·선행 EPS 하향 동반으로 매수 추천 제외"),
 }
+
+
+def _render_stage5_pill_html(st5_lbl: str, st5_cls: str, st5_tone: str, margin_zero: bool = False) -> str:
+    clean_lbl, _ = strip_leading_status_emoji(st5_lbl)
+    style_attr = ' style="margin-left:0;"' if margin_zero else ""
+    return f'<span class="stage5-pill {st5_cls}"{style_attr}>{render_dot_html(st5_tone, size="sm")}<span>{_esc_tip(clean_lbl)}</span></span>'
 
 
 def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
@@ -802,9 +910,9 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
         sec_tip = "기업가치(EV) 대비 현금영업이익(EBITDA) 배수로, 일회성 순이익 왜곡 없이 실제 현금창출력을 5년 중앙값과 비교합니다."
 
     bucket_code = str(row.get("Bento_Bucket") or classify_bento_bucket(row))
-    st5_lbl, st5_cls, st5_tip = _STAGE5_BADGE_MAP.get(bucket_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
+    st5_lbl, st5_cls, st5_tone, st5_tip = _STAGE5_BADGE_MAP.get(bucket_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
     stage5_pill_html = _tip_html(
-        f'<span class="stage5-pill {st5_cls}">{_esc_tip(st5_lbl)}</span>',
+        _render_stage5_pill_html(st5_lbl, st5_cls, st5_tone),
         f"<b>5단계 판정</b><br/>{st5_tip}",
         align="left",
     )
@@ -821,7 +929,11 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     elif is_active_buy_mode:
         macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {_esc_tip(scale_label)}</div>'
     elif is_overheated:
-        macro_alloc_html = '<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:rgba(249,115,22,0.46);">🟠 단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</div>'
+        macro_alloc_html = (
+            f'<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:#F97316;">'
+            f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</span></span>'
+            f'</div>'
+        )
     else:
         macro_alloc_html = f'<div class="scale-pill" style="background:rgba(148,163,184,0.16);border-color:rgba(148,163,184,0.36);">💰 목표 매수가 도달 시 권장 매수 금액: {_esc_tip(scale_label)}</div>'
 
@@ -861,8 +973,8 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                     "★ 관심" if is_starred else "☆ 관심",
                     key=f"wl_btn_{section_prefix}_{sym}",
                     on_click=toggle_watchlist_cb,
-                    args=(sym,),
-                    help="관심종목 해제 (클릭 시 목록에서 제거)" if is_starred else "관심종목 추가 (PC·모바일 영구 동기화)",
+                    args=(sym, active_profile_id),
+                    help=f"[{active_profile_label}] 관심종목 해제 (클릭 시 목록에서 제거)" if is_starred else f"[{active_profile_label}] 관심종목 추가 (PC·모바일 영구 동기화)",
                     width="content",
                 )
             q_max_card = _fmt_max_pts(row.get("Quality_Max"), 40.0)
@@ -963,7 +1075,7 @@ if active_view == "시그널 보드":
     if is_buy_locked:
         step3_budget_badge = "🔒 신규 매수 중단 · 권장 예산 0%"
     elif is_overheated:
-        step3_budget_badge = "🟠 단기 과열 경계 · 추격 매수 자제"
+        step3_budget_badge = f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열 경계 · 추격 매수 자제</span></span>'
     else:
         step3_budget_badge = f"💰 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)}"
 
@@ -975,7 +1087,7 @@ if active_view == "시그널 보드":
                     <div class="step3-eyebrow">STEP 03 · QUALITY &amp; VALUE STOCK SELECTION</div>
                     <div class="step3-main-title">STEP 03 · 우량 저평가 종목 추천</div>
                     <div class="uv-card-sub" style="margin-top:3px;">
-                        분석 대상 총 <b class="uv-num">{len(scored_df)}</b>종목 · 강력 분할매수 <b class="uv-num">{len(strong_buys_df)}</b>종목 · 상시 저평가 우량 Top 5 · 관심종목 <b class="uv-num">{len(persistent_watchlist)}</b>종목
+                        분석 대상 총 <b class="uv-num">{len(scored_df)}</b>종목 · 강력 분할매수 <b class="uv-num">{len(strong_buys_df)}</b>종목 · 상시 저평가 우량 Top 5 · 관심종목({_esc_tip(active_profile_label)}) <b class="uv-num">{len(persistent_watchlist)}</b>종목
                     </div>
                 </div>
                 <div class="step3-budget-pill">{step3_budget_badge}</div>
@@ -988,13 +1100,13 @@ if active_view == "시그널 보드":
         with st.container(key="bento_wl_strip", horizontal=True, vertical_alignment="center"):
             _render_html(
                 f'<span style="font-size:0.78rem;font-weight:800;color:var(--text-color);margin-right:4px;">'
-                f'⭐ 내 관심종목 바로가기 ({len(persistent_watchlist)}) :</span>'
+                f'⭐ 내 관심종목 · {_esc_tip(active_profile_label)} 바로가기 ({len(persistent_watchlist)}) :</span>'
             )
             for w_sym in persistent_watchlist:
                 if w_sym in valid_ticker_set:
                     st.button(
                         f"★ {w_sym}",
-                        key=f"bento_wl_jump_{w_sym}",
+                        key=f"bento_wl_jump_{active_profile_id}_{w_sym}",
                         on_click=_navigate_to_ticker,
                         args=(w_sym,),
                         help=f"{w_sym} 종목 상세 화면으로 바로 이동",
@@ -1002,12 +1114,27 @@ if active_view == "시그널 보드":
                     )
 
     if is_buy_locked:
-        st.error("🔴 신규 매수 중단 — 거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).")
+        _render_html(
+            f'<div class="st-timing-bar st-bar-blocked" style="margin:6px 0 12px 0;">'
+            f'<div>{render_status_badge_html("신규 매수 중단", tone="RED", pill=True)} '
+            f'<span style="margin-left:6px;">거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).</span></div>'
+            f'</div>'
+        )
     elif is_overheated:
-        st.warning("🟠 단기 과열 주의 — 성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.")
+        _render_html(
+            f'<div class="st-timing-bar st-bar-orange" style="margin:6px 0 12px 0;">'
+            f'<div>{render_status_badge_html("단기 과열 주의", tone="ORANGE", pill=True)} '
+            f'<span style="margin-left:6px;">성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.</span></div>'
+            f'</div>'
+        )
     elif is_active_buy_mode:
-        st.info(
-            f"🔵 **{_esc_tip(tactical_details.get('action_badge', ''))}** — 아래 추천 및 관심 Top 5 종목 매수 시 **권장 매수 금액({scale_label})** 기준을 적용하세요."
+        _act_b_clean, _ = strip_leading_status_emoji(tactical_details.get("action_badge", ""))
+        _act_b_tone = "PURPLE" if tactical_action == "BOTTOM_SCOUT" else "BLUE"
+        _render_html(
+            f'<div class="st-timing-bar" style="margin:6px 0 12px 0; border-left:5px solid #3B82F6; border-color:#3B82F6;">'
+            f'<div>{render_status_badge_html(_act_b_clean, tone=_act_b_tone, pill=True)} '
+            f'<span style="margin-left:6px;">아래 추천 및 관심 Top 5 종목 매수 시 <b>권장 매수 금액({_esc_tip(scale_label)})</b> 기준을 적용하세요.</span></div>'
+            f'</div>'
         )
 
     if user_watchlist:
@@ -1028,7 +1155,11 @@ if active_view == "시그널 보드":
                 with u_cols[idx % 2]:
                     _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="custom")
 
-    _render_html(f'<div class="tier-header"><div class="tier-title">🟢 강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)</div></div>')
+    _render_html(
+        f'<div class="tier-header"><div class="tier-title">'
+        f'<span class="uv-dot-inline">{render_dot_html("GREEN", size="lg")}<span>강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)</span></span>'
+        f'</div></div>'
+    )
     st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 200일선 아래이면서 볼린저밴드(40,2) 하단(%B ≤ 0.15) 도달")
 
     if strong_buys_df.empty:
@@ -1066,7 +1197,7 @@ if active_view == "시그널 보드":
 
     _render_html(
         f'<div class="tier-header" style="margin-top:22px;">'
-        f'<div class="tier-title">⭐ 관심종목 ({len(persistent_watchlist)}종목)</div>'
+        f'<div class="tier-title">⭐ 관심종목 · {_esc_tip(active_profile_label)} ({len(persistent_watchlist)}종목)</div>'
         f'</div>'
     )
     st.caption("카드 우측 상단의 ☆/★ 버튼이나 아래 빠른 편집기에서 등록한 관심종목입니다 (강력 분할매수·Top 5 포함 종목도 이곳에 함께 표시됩니다).")
@@ -1085,27 +1216,29 @@ if active_view == "시그널 보드":
         str(r["Ticker"]): f"{r['Ticker']} — {r.get('Company', r['Ticker'])} (#{int(r['Rank'])}위 · {float(r['Total_Score']):.1f}점)"
         for _, r in scored_df.iterrows()
     }
-    if "wl_quick_editor_ms" not in st.session_state:
-        st.session_state["wl_quick_editor_ms"] = [t for t in persistent_watchlist if t in set(all_editor_opts)]
+    _wl_ms_key = f"wl_quick_editor_ms_{active_profile_id}"
+    _wl_add_in_key = f"wl_direct_add_input_{active_profile_id}"
+    if _wl_ms_key not in st.session_state:
+        st.session_state[_wl_ms_key] = [t for t in persistent_watchlist if t in set(all_editor_opts)]
 
     def _on_wl_quick_editor_change() -> None:
-        picked_list = st.session_state.get("wl_quick_editor_ms", [])
-        set_watchlist_session(picked_list)
+        picked_list = st.session_state.get(_wl_ms_key, [])
+        set_watchlist_session(picked_list, user_id=active_profile_id)
 
     def _on_wl_direct_add() -> None:
-        raw_add = str(st.session_state.get("wl_direct_add_input", "") or "").strip()
+        raw_add = str(st.session_state.get(_wl_add_in_key, "") or "").strip()
         add_syms = normalize_watchlist_tickers(raw_add)
         if add_syms:
             merged_wl = list(dict.fromkeys([*st.session_state.get("watchlist", []), *add_syms]))
-            set_watchlist_session(merged_wl)
-            st.session_state.pop("wl_quick_editor_ms", None)
-        st.session_state["wl_direct_add_input"] = ""
+            set_watchlist_session(merged_wl, user_id=active_profile_id)
+            st.session_state.pop(_wl_ms_key, None)
+        st.session_state[_wl_add_in_key] = ""
 
     with st.expander("➕ 관심종목 빠른 추가 · 편집", expanded=(len(persistent_watchlist) == 0)):
         st.multiselect(
             "분석 유니버스 종목 검색 및 다중 선택 (선택·해제 즉시 동기화)",
             options=all_editor_opts,
-            key="wl_quick_editor_ms",
+            key=_wl_ms_key,
             on_change=_on_wl_quick_editor_change,
             format_func=lambda t: editor_label_map.get(t, f"{t} (유니버스 외 추가 종목)"),
             placeholder="티커 또는 기업명 검색 (예: NVDA, MSFT, AVGO, JPM...)",
@@ -1114,11 +1247,16 @@ if active_view == "시그널 보드":
         with da_col1:
             st.text_input(
                 "유니버스 외 미국 티커 직접 추가 (쉼표 구분)",
-                key="wl_direct_add_input",
+                key=_wl_add_in_key,
                 placeholder="예: NKE, TSM, BRK-B",
             )
         with da_col2:
-            st.button("⭐ 관심종목 추가", key="wl_direct_add_btn", on_click=_on_wl_direct_add, width="stretch")
+            st.button(
+                "⭐ 관심종목 추가",
+                key=f"wl_direct_add_btn_{active_profile_id}",
+                on_click=_on_wl_direct_add,
+                width="stretch",
+            )
 
     if persistent_watchlist:
         missing_fav = [t for t in persistent_watchlist if t not in set(fav_cards_df["Ticker"].tolist())]
@@ -1135,7 +1273,7 @@ if active_view == "시그널 보드":
     )
 
     if not warnings_df.empty:
-        with st.expander(f"⚠️ 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
+        with st.expander(f"🔴 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
             st.dataframe(
                 warnings_df[
                     ["Ticker", "Company", "Sector", "Total_Score", "Rev_YoY_Pct", "OM_YoY_Diff_Pct", "EPS_Next_Y_Pct", "Warning_Reason"]
@@ -1625,7 +1763,7 @@ else:
     is_fin_sel = sel_track == "Financial"
     track_kr = "순수 금융 트랙" if is_fin_sel else "일반 기업 트랙"
     active_bucket = str(sel_row.get("Bento_Bucket") or classify_bento_bucket(sel_row))
-    st5_lbl_sel, st5_cls_sel, _ = _STAGE5_BADGE_MAP.get(active_bucket, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
+    st5_lbl_sel, st5_cls_sel, st5_tone_sel, _ = _STAGE5_BADGE_MAP.get(active_bucket, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
     sel_q_max = float(sel_row.get("Quality_Max", 40.0) if pd.notna(sel_row.get("Quality_Max")) else 40.0)
     sel_v_max = float(sel_row.get("Valuation_Max", 40.0) if pd.notna(sel_row.get("Valuation_Max")) else 40.0)
     sel_t_max = float(sel_row.get("Timing_Max", 20.0) if pd.notna(sel_row.get("Timing_Max")) else 20.0)
@@ -1700,10 +1838,11 @@ else:
             f"(YoY {_fmt_signed_pct(sel_row.get('FCF_YoY_Pct'))}){zw_suffix}"
         )
 
+    _exp3_badge_plain = str(sel_short_timing.get("verdict_badge", "⚪ 중립 · 대기")).replace("⛔", "🔴").replace("⚠️", "🔴")
     exp3_title = (
         f"03 차트·단기시점  ｜  200일선 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))} · "
         f"볼린저 %B {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)} · "
-        f"{sel_short_timing.get('verdict_badge', '⚪ 중립 · 대기')}{zw_suffix}"
+        f"{_exp3_badge_plain}{zw_suffix}"
     )
 
     if st.session_state.get("rev_window_ctrl") not in ("30일 기준", "90일 기준"):
@@ -1801,7 +1940,11 @@ else:
             if is_buy_locked:
                 det_alloc_pill = '<div class="lock-pill">🔒 1·2단계 거시 경보 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
             elif is_overheated:
-                det_alloc_pill = '<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:rgba(249,115,22,0.46);">🟠 시장 단기 과열 주의 — 목표 매수가 도달 전 추격 매수 자제</div>'
+                det_alloc_pill = (
+                    f'<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:#F97316;">'
+                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>시장 단기 과열 주의 — 목표 매수가 도달 전 추격 매수 자제</span></span>'
+                    f'</div>'
+                )
             else:
                 det_alloc_pill = f'<div class="scale-pill" style="background:rgba(148,163,184,0.14);border-color:rgba(148,163,184,0.34);">💰 1·2단계 기준 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)}</div>'
 
@@ -1832,7 +1975,7 @@ else:
                             <div class="det-meta-badges">
                                 <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
                                 <span class="det-tag">{track_kr}</span>
-                                <span class="stage5-pill {st5_cls_sel}" style="margin-left:0;">{_esc_tip(st5_lbl_sel)}</span>
+                                {_render_stage5_pill_html(st5_lbl_sel, st5_cls_sel, st5_tone_sel, margin_zero=True)}
                                 {sel_top5_tag}
                             </div>
                             {det_alloc_pill}
@@ -1849,8 +1992,8 @@ else:
                             "★ 관심종목" if sel_is_starred else "☆ 관심종목 추가",
                             key=f"wl_btn_detail_{selected_ticker}",
                             on_click=toggle_watchlist_cb,
-                            args=(selected_ticker,),
-                            help="관심종목 해제" if sel_is_starred else "관심종목에 추가 (PC·모바일 영구 동기화)",
+                            args=(selected_ticker, active_profile_id),
+                            help=f"[{active_profile_label}] 관심종목 해제" if sel_is_starred else f"[{active_profile_label}] 관심종목에 추가 (PC·모바일 영구 동기화)",
                             width="content",
                         )
                     _render_html(
@@ -2136,14 +2279,14 @@ else:
         if sel_row.get("Action_Signal") == ACTION_SIGNAL_LABELS["WARNING"] or (
             pd.notna(rev_yoy) and float(rev_yoy) < 0 and pd.notna(om_diff) and float(om_diff) < 0
         ):
-            s1_verdict = "⚠️ <b>현재 진단 — 실적 둔화 경계:</b> 매출 성장세와 이익률이 동반 둔화하고 있어 단순 저평가 착시(가치 함정) 여부를 우선 확인해야 합니다."
+            s1_verdict = f'{render_dot_html("RED", size="sm")} <b>현재 진단 — 실적 둔화 경계:</b> 매출 성장세와 이익률이 동반 둔화하고 있어 단순 저평가 착시(가치 함정) 여부를 우선 확인해야 합니다.'
         elif pd.notna(rev_yoy) and float(rev_yoy) > 0 and (cash_growing or (pd.notna(om_diff) and float(om_diff) >= -1.0)):
             if pd.notna(sma_diff) and float(sma_diff) < 0:
-                s1_verdict = "🟢 <b>현재 진단 — 펀더멘털 견조 vs 주가 눌림목:</b> 본업 매출·현금창출력은 성장 중이나 주가는 장기 추세선 아래로 조정받아 괴리(매수 기회 후보)가 발생한 구간입니다."
+                s1_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 펀더멘털 견조 vs 주가 눌림목:</b> 본업 매출·현금창출력은 성장 중이나 주가는 장기 추세선 아래로 조정받아 괴리(매수 기회 후보)가 발생한 구간입니다.'
             else:
-                s1_verdict = "✅ <b>현재 진단 — 실적·주가 동행 우상향:</b> 외형 성장과 마진·현금창출력이 뒷받침되며 주가 상승을 정당화하고 있는 우량 성장 국면입니다."
+                s1_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 실적·주가 동행 우상향:</b> 외형 성장과 마진·현금창출력이 뒷받침되며 주가 상승을 정당화하고 있는 우량 성장 국면입니다.'
         else:
-            s1_verdict = "🟡 <b>현재 진단 — 실적 지표 혼조:</b> 매출 성장률·이익률·현금흐름 중 일부 지표가 둔화 또는 횡보 중이므로 다음 분기 마진 방어력을 점검하세요."
+            s1_verdict = f'{render_dot_html("YELLOW", size="sm")} <b>현재 진단 — 실적 지표 혼조:</b> 매출 성장률·이익률·현금흐름 중 일부 지표가 둔화 또는 횡보 중이므로 다음 분기 마진 방어력을 점검하세요.'
 
         om_diff_str = f"{float(om_diff):+.1f}%p" if pd.notna(om_diff) else "N/A"
         cash_label_hdr = "순이익" if sel_track == "Financial" else "EBITDA/FCF"
@@ -2195,13 +2338,13 @@ else:
         p_d = float(per_disc_5y) if pd.notna(per_disc_5y) else np.nan
         s_d = float(sec_disc_5y) if pd.notna(sec_disc_5y) else np.nan
         if pd.notna(p_d) and pd.notna(s_d) and p_d >= 10.0 and s_d >= 10.0:
-            s2_verdict = f"🟢 <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(빨간 파선) 아래로 충분히 내려온 역사적 할인 구간입니다."
+            s2_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(빨간 파선) 아래로 충분히 내려온 역사적 할인 구간입니다.'
         elif (pd.notna(p_d) and p_d > 0) or (pd.notna(s_d) and s_d > 0):
-            s2_verdict = f"🔵 <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 5년 장기 중앙값 아래에 위치해 밸류에이션 부담이 완화된 상태입니다."
+            s2_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 5년 장기 중앙값 아래에 위치해 밸류에이션 부담이 완화된 상태입니다.'
         elif (pd.notna(p_d) and p_d <= -15.0) and (pd.notna(s_d) and s_d <= -15.0):
-            s2_verdict = "🟠 <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 5년 중앙값보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다."
+            s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 5년 중앙값보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다.'
         else:
-            s2_verdict = "⚪ <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다."
+            s2_verdict = f'{render_dot_html("NEUTRAL", size="sm")} <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다.'
 
         st.markdown("#### ② 5년 / 1년 평균 밸류에이션 밴드 차트")
         _render_html(
@@ -2240,14 +2383,14 @@ else:
         below_sma200 = pd.notna(sma_diff) and float(sma_diff) < 0
         near_bb_low = pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.15
         if below_sma200 and near_bb_low:
-            s3_verdict = "🟢 <b>현재 진단 — 목표 매수가 도달 (강력 분할매수 구간):</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다."
+            s3_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 목표 매수가 도달 (강력 분할매수 구간):</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다.'
         elif below_sma200 or (pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.25):
-            s3_verdict = "🔵 <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다."
+            s3_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다.'
         elif pd.notna(bb_pct_b) and float(bb_pct_b) >= 0.85 and pd.notna(sma_diff) and float(sma_diff) > 10.0:
-            s3_verdict = "🟠 <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 부근(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다."
+            s3_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 부근(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다.'
         else:
             s3_verdict = (
-                f"⏳ <b>현재 진단 — 상승 추세 내 목표 매수가 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, "
+                f'{render_dot_html("NEUTRAL", size="sm")} <b>현재 진단 — 상승 추세 내 목표 매수가 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, '
                 f"기계적 목표 매수가(<b>{_fmt_num(sel_row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>) 도달 시까지 가격 알림 설정 후 대기하는 구간입니다."
             )
 
@@ -2292,7 +2435,13 @@ else:
             "YELLOW": "st-bar-yellow",
             "NEUTRAL": "st-bar-neutral",
         }
-        st_bar_cls = bar_tone_map.get(str(sel_short_timing.get("tone", "NEUTRAL")), "st-bar-neutral")
+        st_raw_tone = str(sel_short_timing.get("tone", "NEUTRAL"))
+        st_bar_cls = bar_tone_map.get(st_raw_tone, "st-bar-neutral")
+        st_verdict_pill_html = render_status_badge_html(
+            sel_short_timing.get("verdict_badge", "중립 · 대기"),
+            tone=st_raw_tone,
+            pill=True,
+        )
         if st_earn.get("is_imminent") and st_earn.get("badge_text"):
             dday_html = f'<span class="st-dday-warn">{st_earn["badge_text"]}</span>'
         elif st_earn.get("short_label"):
@@ -2335,7 +2484,7 @@ else:
                 </div>
                 <div class="st-timing-bar {st_bar_cls}">
                     <div>
-                        <span class="st-verdict-badge">{_esc_tip(sel_short_timing.get('verdict_badge', '⚪ 중립 · 대기'))}</span>
+                        <span class="st-verdict-badge">{st_verdict_pill_html}</span>
                         <span>{_esc_tip(sel_short_timing.get('verdict_message', ''))}</span>
                     </div>
                 </div>
@@ -2667,8 +2816,9 @@ else:
             }
             v_bar_cls = tone_cls_map.get(v_tone, "rev-tone-neutral")
 
+            rev_verdict_pill = render_status_badge_html(active_v.get("label", ""), tone=v_tone, pill=True)
             verdict_tip_html = _tip_html(
-                f'<span class="rev-verdict-title">{_esc_tip(active_v.get("label", ""))} ⓘ</span>',
+                f'<span class="rev-verdict-title">{rev_verdict_pill} <span style="font-size:0.82rem;opacity:0.75;margin-left:3px;">ⓘ</span></span>',
                 f"<b>[{win_days_num}일 괴리 판정 기준]</b><br/>{active_v.get('rule_tip', '')}",
                 align="left",
                 bottom=True,
@@ -2906,10 +3056,10 @@ else:
     # [Standalone Bottom Section: 🤖 Gemini AI 심층 진단]
     # -----------------------------------------------------------------------
     has_cached_or_session_ai = selected_ticker in st.session_state["ai_reports"]
-    model_pill_txt = (
-        f"⚡ 모델: {gemini_status['primary_model']} (고정)"
+    model_pill_html = (
+        f'<span class="ai-model-pill">⚡ 모델: {_esc_tip(gemini_status["primary_model"])} (고정)</span>'
         if gemini_status.get("configured")
-        else "⚠️ GEMINI_API_KEY 미설정"
+        else render_status_badge_html("GEMINI_API_KEY 미설정", tone="YELLOW", pill=True, size="sm")
     )
 
     with st.container(key=f"standalone_ai_card_{selected_ticker}"):
@@ -2917,7 +3067,7 @@ else:
             f"""
             <div class="ai-sec-head">
                 <div class="ai-sec-title">🤖 {_esc_tip(selected_ticker)} Gemini AI 심층 진단</div>
-                <span class="ai-model-pill">{_esc_tip(model_pill_txt)}</span>
+                {model_pill_html}
             </div>
             """
         )

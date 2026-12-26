@@ -369,47 +369,249 @@ CUSTOM_CSS = """
     .tier-pill {
         display: inline-flex;
         align-items: center;
-        gap: 5px;
+        gap: 6px;
         padding: 4px 12px;
         border-radius: 999px;
         font-size: 0.81rem;
         font-weight: 800;
         line-height: 1.32;
-        color: var(--text-color) !important;
         white-space: nowrap;
         font-variant-numeric: tabular-nums;
         box-sizing: border-box;
     }
-    .tier-pill-green {
-        background: rgba(16, 185, 129, 0.16);
-        border: 1.5px solid #10b981;
-        color: var(--text-color) !important;
+
+    /* High-Contrast Flat Circular Status Dots (.uv-dot, strictly border-radius: 50%) */
+    .uv-dot {
+        display: inline-block;
+        width: 9px;
+        height: 9px;
+        min-width: 9px;
+        border-radius: 50% !important;
+        flex-shrink: 0;
+        vertical-align: middle;
+        box-sizing: border-box;
     }
+    .uv-dot-sm {
+        width: 8px;
+        height: 8px;
+        min-width: 8px;
+    }
+    .uv-dot-lg {
+        width: 11px;
+        height: 11px;
+        min-width: 11px;
+    }
+    .uv-dot-inline {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        vertical-align: middle;
+    }
+    /* GREEN: Cool Deep Emerald (zero yellow tint) */
+    .uv-dot-green {
+        background-color: #059669;
+        background-color: light-dark(#059669, #10B981);
+        box-shadow: 0 0 0 2.5px rgba(5, 150, 105, 0.22);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(5, 150, 105, 0.22), rgba(16, 185, 129, 0.28));
+    }
+    /* YELLOW: Deep Golden Amber (zero green tint + 1px #B45309 outline in Light mode) */
+    .uv-dot-yellow {
+        background-color: #F59E0B;
+        background-color: light-dark(#F59E0B, #FBBF24);
+        border: 1px solid #B45309;
+        border: 1px solid light-dark(#B45309, rgba(217, 119, 6, 0.55));
+        box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.28);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(245, 158, 11, 0.28), rgba(251, 191, 36, 0.30));
+    }
+    /* ORANGE: Deep Orange / Coral (clearly separated from Amber) */
+    .uv-dot-orange {
+        background-color: #EA580C;
+        background-color: light-dark(#EA580C, #F97316);
+        box-shadow: 0 0 0 2.5px rgba(234, 88, 12, 0.24);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(234, 88, 12, 0.24), rgba(249, 115, 22, 0.28));
+    }
+    /* RED: Crimson Red */
+    .uv-dot-red {
+        background-color: #DC2626;
+        background-color: light-dark(#DC2626, #EF4444);
+        box-shadow: 0 0 0 2.5px rgba(220, 38, 38, 0.24);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(220, 38, 38, 0.24), rgba(239, 68, 68, 0.28));
+    }
+    /* BLUE: Split-Buy / Peak-Passed */
+    .uv-dot-blue {
+        background-color: #2563EB;
+        background-color: light-dark(#2563EB, #3B82F6);
+        box-shadow: 0 0 0 2.5px rgba(37, 99, 235, 0.22);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(37, 99, 235, 0.22), rgba(59, 130, 246, 0.28));
+    }
+    /* PURPLE: Bottom Scout */
+    .uv-dot-purple {
+        background-color: #7C3AED;
+        background-color: light-dark(#7C3AED, #8B5CF6);
+        box-shadow: 0 0 0 2.5px rgba(124, 58, 237, 0.22);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(124, 58, 237, 0.22), rgba(139, 92, 246, 0.28));
+    }
+    /* NEUTRAL: Neutral / Hold */
+    .uv-dot-neutral {
+        background-color: #64748B;
+        background-color: light-dark(#64748B, #94A3B8);
+        box-shadow: 0 0 0 2.5px rgba(100, 116, 139, 0.20);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(100, 116, 139, 0.20), rgba(148, 163, 184, 0.24));
+    }
+
+    /* Unified High-Contrast Status Pill Badges */
+    .uv-status-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 800;
+        line-height: 1.3;
+        white-space: nowrap;
+        box-sizing: border-box;
+        vertical-align: middle;
+    }
+    .uv-pill-sm {
+        padding: 2px 8px;
+        font-size: 0.74rem;
+        gap: 5px;
+    }
+    .uv-pill-lg {
+        padding: 4px 12px;
+        font-size: 0.94rem;
+        gap: 7px;
+    }
+    .uv-pill-green,
+    .tier-pill-green,
+    .stage5-green {
+        background: #D1FAE5 !important;
+        background: light-dark(#D1FAE5, rgba(16, 185, 129, 0.18)) !important;
+        border: 1.5px solid #10B981 !important;
+        color: #065F46 !important;
+        color: light-dark(#065F46, #6EE7B7) !important;
+    }
+    .uv-pill-yellow,
     .tier-pill-yellow {
-        background: rgba(245, 158, 11, 0.17);
-        border: 1.5px solid #f59e0b;
-        color: var(--text-color) !important;
+        background: #FEF3C7 !important;
+        background: light-dark(#FEF3C7, rgba(245, 158, 11, 0.22)) !important;
+        border: 1.5px solid #F59E0B !important;
+        color: #92400E !important;
+        color: light-dark(#92400E, #FDE68A) !important;
     }
-    .tier-pill-red {
-        background: rgba(239, 68, 68, 0.16);
-        border: 1.5px solid #ef4444;
-        color: var(--text-color) !important;
+    .uv-pill-orange,
+    .tier-pill-orange,
+    .stage5-amber,
+    .stage5-orange {
+        background: #FFEDD5 !important;
+        background: light-dark(#FFEDD5, rgba(234, 88, 12, 0.22)) !important;
+        border: 1.5px solid #F97316 !important;
+        color: #9A3412 !important;
+        color: light-dark(#9A3412, #FDBA74) !important;
     }
-    .tier-pill-blue {
-        background: rgba(59, 130, 246, 0.16);
-        border: 1.5px solid #3b82f6;
-        color: var(--text-color) !important;
+    .uv-pill-red,
+    .tier-pill-red,
+    .stage5-red {
+        background: #FEE2E2 !important;
+        background: light-dark(#FEE2E2, rgba(220, 38, 38, 0.22)) !important;
+        border: 1.5px solid #EF4444 !important;
+        color: #991B1B !important;
+        color: light-dark(#991B1B, #FCA5A5) !important;
     }
-    .tier-pill-orange {
-        background: rgba(249, 115, 22, 0.17);
-        border: 1.5px solid #f97316;
-        color: var(--text-color) !important;
+    .uv-pill-blue,
+    .tier-pill-blue,
+    .stage5-blue,
+    .bottom-pill {
+        background: #DBEAFE !important;
+        background: light-dark(#DBEAFE, rgba(59, 130, 246, 0.20)) !important;
+        border: 1.5px solid #3B82F6 !important;
+        color: #1E40AF !important;
+        color: light-dark(#1E40AF, #93C5FD) !important;
     }
+    .uv-pill-purple,
     .tier-pill-purple,
     .tier-pill-turn {
-        background: rgba(139, 92, 246, 0.17);
-        border: 1.5px solid #8b5cf6;
-        color: var(--text-color) !important;
+        background: #EDE9FE !important;
+        background: light-dark(#EDE9FE, rgba(139, 92, 246, 0.22)) !important;
+        border: 1.5px solid #8B5CF6 !important;
+        color: #5B21B6 !important;
+        color: light-dark(#5B21B6, #C4B5FD) !important;
+    }
+    .uv-pill-neutral,
+    .stage5-gray {
+        background: #F1F5F9 !important;
+        background: light-dark(#F1F5F9, rgba(148, 163, 184, 0.18)) !important;
+        border: 1.5px solid #94A3B8 !important;
+        border: 1.5px solid light-dark(#94A3B8, #64748B) !important;
+        color: #334155 !important;
+        color: light-dark(#334155, #E2E8F0) !important;
+    }
+
+    /* Sidebar Top Zero-PIN Family Profile Switcher (본인 / BG / SM) */
+    .st-key-sidebar_profile_box {
+        box-sizing: border-box;
+        background: rgba(148, 163, 184, 0.09);
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border-radius: 12px;
+        padding: 10px 12px 12px 12px;
+        margin-bottom: 10px;
+    }
+    .profile-switcher-lbl {
+        font-size: 0.78rem;
+        font-weight: 800;
+        color: var(--text-color);
+        margin-bottom: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+    }
+    .profile-active-tag {
+        font-size: 0.70rem;
+        font-weight: 750;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: rgba(37, 99, 235, 0.14);
+        border: 1px solid rgba(37, 99, 235, 0.38);
+        color: light-dark(#1E40AF, #93C5FD);
+    }
+    .st-key-sidebar_profile_box [data-testid="stHorizontalBlock"] {
+        gap: 5px !important;
+    }
+    .st-key-sidebar_profile_box button {
+        min-height: 33px !important;
+        height: 33px !important;
+        padding: 2px 6px !important;
+        border-radius: 9px !important;
+        font-size: 0.81rem !important;
+        font-weight: 750 !important;
+        white-space: nowrap !important;
+    }
+    .st-key-sidebar_profile_box button p {
+        font-size: 0.81rem !important;
+        font-weight: 750 !important;
+        margin: 0 !important;
+    }
+    .st-key-sidebar_profile_box button[data-testid="stBaseButton-primary"],
+    .st-key-sidebar_profile_box button[kind="primary"] {
+        background: #2563EB !important;
+        border: 1.5px solid #1D4ED8 !important;
+        color: #FFFFFF !important;
+        box-shadow: 0 2px 8px rgba(37, 99, 235, 0.25) !important;
+    }
+    .st-key-sidebar_profile_box button[data-testid="stBaseButton-primary"] p,
+    .st-key-sidebar_profile_box button[kind="primary"] p {
+        color: #FFFFFF !important;
+        font-weight: 800 !important;
+    }
+    .profile-switcher-cap {
+        font-size: 0.72rem;
+        color: var(--text-color);
+        opacity: 0.76;
+        line-height: 1.38;
+        margin-top: 6px;
+        word-break: keep-all;
     }
     .group-header {
         font-size: 0.89rem;
@@ -677,12 +879,12 @@ CUSTOM_CSS = """
         color: var(--text-color);
         overflow: visible !important;
     }
-    .banner-red { background: rgba(239, 68, 68, 0.11); border-color: rgba(239, 68, 68, 0.42); border-left: 5px solid #ef4444; }
-    .banner-purple { background: rgba(139, 92, 246, 0.12); border-color: rgba(139, 92, 246, 0.42); border-left: 5px solid #8b5cf6; }
-    .banner-blue { background: rgba(59, 130, 246, 0.11); border-color: rgba(59, 130, 246, 0.42); border-left: 5px solid #3b82f6; }
-    .banner-orange { background: rgba(249, 115, 22, 0.12); border-color: rgba(249, 115, 22, 0.42); border-left: 5px solid #f97316; }
-    .banner-yellow { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.44); border-left: 5px solid #f59e0b; }
-    .banner-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.40); border-left: 5px solid #10b981; }
+    .banner-red { background: light-dark(rgba(254, 226, 226, 0.65), rgba(220, 38, 38, 0.16)); border-color: #EF4444; border-left: 5px solid #EF4444; }
+    .banner-purple { background: light-dark(rgba(237, 233, 254, 0.70), rgba(139, 92, 246, 0.16)); border-color: #8B5CF6; border-left: 5px solid #8B5CF6; }
+    .banner-blue { background: light-dark(rgba(219, 234, 254, 0.65), rgba(59, 130, 246, 0.15)); border-color: #3B82F6; border-left: 5px solid #3B82F6; }
+    .banner-orange { background: light-dark(rgba(255, 237, 213, 0.75), rgba(234, 88, 12, 0.16)); border-color: #F97316; border-left: 5px solid #F97316; }
+    .banner-yellow { background: light-dark(rgba(254, 243, 199, 0.75), rgba(245, 158, 11, 0.16)); border-color: #F59E0B; border-left: 5px solid #F59E0B; }
+    .banner-green { background: light-dark(rgba(209, 250, 229, 0.65), rgba(16, 185, 129, 0.14)); border-color: #10B981; border-left: 5px solid #10B981; }
     .banner-title {
         font-size: 1.08rem;
         font-weight: 800;
@@ -724,28 +926,62 @@ CUSTOM_CSS = """
     .strip-chip {
         display: inline-flex;
         align-items: center;
-        gap: 4px;
-        padding: 4px 8px;
+        gap: 6px;
+        padding: 4px 10px;
         border-radius: 999px;
         font-size: 0.74rem;
-        font-weight: 600;
+        font-weight: 700;
         color: var(--text-color);
         background: var(--secondary-background-color);
-        border: 1px solid rgba(148, 163, 184, 0.28);
+        border: 1.5px solid rgba(148, 163, 184, 0.36);
         white-space: nowrap;
-        transition: border-color 0.12s ease;
+        transition: transform 0.12s ease, box-shadow 0.12s ease;
     }
     .strip-chip:hover {
-        border-color: rgba(148, 163, 184, 0.70);
+        transform: translateY(-1px);
     }
-    .strip-chip-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.36); }
-    .strip-chip-yellow { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.42); }
-    .strip-chip-red { background: rgba(239, 68, 68, 0.13); border-color: rgba(239, 68, 68, 0.42); }
-    .strip-chip-blue { background: rgba(59, 130, 246, 0.13); border-color: rgba(59, 130, 246, 0.42); }
-    .strip-chip-orange { background: rgba(249, 115, 22, 0.13); border-color: rgba(249, 115, 22, 0.44); }
-    .strip-chip-redblue { background: linear-gradient(135deg, rgba(239, 68, 68, 0.13), rgba(59, 130, 246, 0.13)); border-color: rgba(139, 92, 246, 0.44); }
-    .strip-name { opacity: 0.88; }
-    .strip-val { font-weight: 800; }
+    .strip-chip-green {
+        background: #D1FAE5;
+        background: light-dark(#D1FAE5, rgba(16, 185, 129, 0.18));
+        border-color: #10B981;
+        color: #065F46;
+        color: light-dark(#065F46, #6EE7B7);
+    }
+    .strip-chip-yellow {
+        background: #FEF3C7;
+        background: light-dark(#FEF3C7, rgba(245, 158, 11, 0.22));
+        border-color: #F59E0B;
+        color: #92400E;
+        color: light-dark(#92400E, #FDE68A);
+    }
+    .strip-chip-red {
+        background: #FEE2E2;
+        background: light-dark(#FEE2E2, rgba(220, 38, 38, 0.22));
+        border-color: #EF4444;
+        color: #991B1B;
+        color: light-dark(#991B1B, #FCA5A5);
+    }
+    .strip-chip-blue {
+        background: #DBEAFE;
+        background: light-dark(#DBEAFE, rgba(59, 130, 246, 0.20));
+        border-color: #3B82F6;
+        color: #1E40AF;
+        color: light-dark(#1E40AF, #93C5FD);
+    }
+    .strip-chip-orange {
+        background: #FFEDD5;
+        background: light-dark(#FFEDD5, rgba(234, 88, 12, 0.22));
+        border-color: #F97316;
+        color: #9A3412;
+        color: light-dark(#9A3412, #FDBA74);
+    }
+    .strip-chip-redblue {
+        background: linear-gradient(135deg, light-dark(#FEE2E2, rgba(220, 38, 38, 0.22)), light-dark(#DBEAFE, rgba(59, 130, 246, 0.22)));
+        border-color: #8B5CF6;
+        color: light-dark(#5B21B6, #C4B5FD);
+    }
+    .strip-name { opacity: 0.94; }
+    .strip-val { font-weight: 850; }
 
     /* Theme-Adaptive Macro & Timing Detail Cards */
     .macro-card {
@@ -758,12 +994,12 @@ CUSTOM_CSS = """
         color: var(--text-color);
         overflow: visible !important;
     }
-    .macro-card-red { border-left: 4px solid #ef4444; background: rgba(239, 68, 68, 0.10); border-color: rgba(239, 68, 68, 0.34); }
-    .macro-card-yellow { border-left: 4px solid #f59e0b; background: rgba(245, 158, 11, 0.10); border-color: rgba(245, 158, 11, 0.36); }
-    .macro-card-green { border-left: 4px solid #10b981; background: rgba(16, 185, 129, 0.09); border-color: rgba(16, 185, 129, 0.32); }
-    .macro-card-blue { border-left: 4px solid #3b82f6; background: rgba(59, 130, 246, 0.10); border-color: rgba(59, 130, 246, 0.34); }
-    .macro-card-orange { border-left: 4px solid #f97316; background: rgba(249, 115, 22, 0.10); border-color: rgba(249, 115, 22, 0.36); }
-    .macro-card-redblue { border-left: 4px solid #ef4444; border-right: 4px solid #3b82f6; background: linear-gradient(135deg, rgba(239, 68, 68, 0.10) 0%, rgba(59, 130, 246, 0.10) 100%); border-color: rgba(139, 92, 246, 0.38); }
+    .macro-card-red { border-left: 4px solid #EF4444; background: light-dark(rgba(254, 226, 226, 0.45), rgba(220, 38, 38, 0.12)); border-color: #EF4444; }
+    .macro-card-yellow { border-left: 4px solid #F59E0B; background: light-dark(rgba(254, 243, 199, 0.52), rgba(245, 158, 11, 0.13)); border-color: #F59E0B; }
+    .macro-card-green { border-left: 4px solid #10B981; background: light-dark(rgba(209, 250, 229, 0.42), rgba(16, 185, 129, 0.11)); border-color: #10B981; }
+    .macro-card-blue { border-left: 4px solid #3B82F6; background: light-dark(rgba(219, 234, 254, 0.48), rgba(59, 130, 246, 0.12)); border-color: #3B82F6; }
+    .macro-card-orange { border-left: 4px solid #F97316; background: light-dark(rgba(255, 237, 213, 0.55), rgba(234, 88, 12, 0.13)); border-color: #F97316; }
+    .macro-card-redblue { border-left: 4px solid #EF4444; border-right: 4px solid #3B82F6; background: linear-gradient(135deg, light-dark(rgba(254, 226, 226, 0.45), rgba(220, 38, 38, 0.12)) 0%, light-dark(rgba(219, 234, 254, 0.45), rgba(59, 130, 246, 0.12)) 100%); border-color: #8B5CF6; }
     .macro-title {
         font-size: 0.86rem;
         font-weight: 750;
@@ -785,15 +1021,15 @@ CUSTOM_CSS = """
         margin-right: 5px;
     }
     .bottom-pill {
-        display: inline-block;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
         font-size: 0.72rem;
-        font-weight: 700;
-        color: var(--text-color);
-        background: rgba(59, 130, 246, 0.18);
-        border: 1px solid rgba(59, 130, 246, 0.45);
+        font-weight: 800;
         border-radius: 999px;
-        padding: 1px 7px;
-        margin-left: 4px;
+        padding: 2px 8px;
+        margin-left: 5px;
+        vertical-align: middle;
     }
     .lock-pill {
         display: inline-block;
@@ -958,22 +1194,18 @@ CUSTOM_CSS = """
 
     /* 5-Stage Verdict Mini Pill inside Cards */
     .stage5-pill {
-        display: inline-block;
-        padding: 2px 8px;
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 9px;
         border-radius: 999px;
-        font-size: 0.72rem;
-        font-weight: 750;
+        font-size: 0.73rem;
+        font-weight: 800;
         margin-left: 6px;
         vertical-align: middle;
-        border: 1px solid rgba(148, 163, 184, 0.34);
-        background: rgba(148, 163, 184, 0.14);
-        color: var(--text-color);
+        white-space: nowrap;
+        box-sizing: border-box;
     }
-    .stage5-green { background: rgba(16, 185, 129, 0.16); border-color: rgba(16, 185, 129, 0.44); }
-    .stage5-blue { background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.42); }
-    .stage5-gray { background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.34); }
-    .stage5-amber { background: rgba(245, 158, 11, 0.17); border-color: rgba(245, 158, 11, 0.46); }
-    .stage5-red { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.46); }
     .weight-adj-pill {
         display: inline-flex;
         align-items: center;
@@ -1303,17 +1535,19 @@ CUSTOM_CSS = """
         font-size: 0.86rem;
         line-height: 1.45;
     }
-    .st-bar-blocked { background: rgba(239, 68, 68, 0.13); border-left: 5px solid #ef4444; border-color: rgba(239, 68, 68, 0.40); }
-    .st-bar-orange { background: rgba(249, 115, 22, 0.13); border-left: 5px solid #f97316; border-color: rgba(249, 115, 22, 0.40); }
-    .st-bar-red { background: rgba(244, 63, 94, 0.13); border-left: 5px solid #f43f5e; border-color: rgba(244, 63, 94, 0.40); }
-    .st-bar-green { background: rgba(16, 185, 129, 0.13); border-left: 5px solid #10b981; border-color: rgba(16, 185, 129, 0.40); }
-    .st-bar-yellow { background: rgba(245, 158, 11, 0.13); border-left: 5px solid #f59e0b; border-color: rgba(245, 158, 11, 0.42); }
-    .st-bar-neutral { background: rgba(148, 163, 184, 0.12); border-left: 5px solid #64748b; border-color: rgba(148, 163, 184, 0.34); }
+    .st-bar-blocked { background: light-dark(rgba(254, 226, 226, 0.55), rgba(220, 38, 38, 0.15)); border-left: 5px solid #EF4444; border-color: #EF4444; }
+    .st-bar-orange { background: light-dark(rgba(255, 237, 213, 0.65), rgba(234, 88, 12, 0.16)); border-left: 5px solid #F97316; border-color: #F97316; }
+    .st-bar-red { background: light-dark(rgba(254, 226, 226, 0.55), rgba(220, 38, 38, 0.15)); border-left: 5px solid #EF4444; border-color: #EF4444; }
+    .st-bar-green { background: light-dark(rgba(209, 250, 229, 0.52), rgba(16, 185, 129, 0.15)); border-left: 5px solid #10B981; border-color: #10B981; }
+    .st-bar-yellow { background: light-dark(rgba(254, 243, 199, 0.62), rgba(245, 158, 11, 0.16)); border-left: 5px solid #F59E0B; border-color: #F59E0B; }
+    .st-bar-neutral { background: light-dark(rgba(241, 245, 249, 0.75), rgba(148, 163, 184, 0.13)); border-left: 5px solid #64748B; border-color: #94A3B8; }
     .st-verdict-badge {
+        display: inline-flex;
+        align-items: center;
         font-weight: 800;
-        font-size: 0.90rem;
-        color: var(--text-color);
-        margin-right: 6px;
+        font-size: 0.88rem;
+        margin-right: 8px;
+        vertical-align: middle;
     }
     .st-dday-warn {
         display: inline-block;
@@ -1861,12 +2095,12 @@ CUSTOM_CSS = """
         margin: 6px 0 10px 0;
         overflow: visible !important;
     }
-    .rev-tone-red { background: rgba(244, 63, 94, 0.10); border-color: rgba(244, 63, 94, 0.34); border-left-color: #f43f5e; }
-    .rev-tone-green { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.36); border-left-color: #10b981; }
-    .rev-tone-orange { background: rgba(245, 158, 11, 0.11); border-color: rgba(245, 158, 11, 0.36); border-left-color: #f59e0b; }
-    .rev-tone-blue { background: rgba(59, 130, 246, 0.11); border-color: rgba(59, 130, 246, 0.36); border-left-color: #3b82f6; }
-    .rev-tone-yellow { background: rgba(234, 179, 8, 0.11); border-color: rgba(234, 179, 8, 0.36); border-left-color: #eab308; }
-    .rev-tone-neutral { background: rgba(148, 163, 184, 0.09); border-color: rgba(148, 163, 184, 0.28); border-left-color: #64748b; }
+    .rev-tone-red { background: light-dark(rgba(254, 226, 226, 0.52), rgba(220, 38, 38, 0.14)); border-color: #EF4444; border-left-color: #EF4444; }
+    .rev-tone-green { background: light-dark(rgba(209, 250, 229, 0.50), rgba(16, 185, 129, 0.14)); border-color: #10B981; border-left-color: #10B981; }
+    .rev-tone-orange { background: light-dark(rgba(255, 237, 213, 0.60), rgba(234, 88, 12, 0.15)); border-color: #F97316; border-left-color: #F97316; }
+    .rev-tone-blue { background: light-dark(rgba(219, 234, 254, 0.55), rgba(59, 130, 246, 0.14)); border-color: #3B82F6; border-left-color: #3B82F6; }
+    .rev-tone-yellow { background: light-dark(rgba(254, 243, 199, 0.60), rgba(245, 158, 11, 0.16)); border-color: #F59E0B; border-left-color: #F59E0B; }
+    .rev-tone-neutral { background: light-dark(rgba(241, 245, 249, 0.70), rgba(148, 163, 184, 0.12)); border-color: #94A3B8; border-left-color: #64748B; }
 
     .rev-verdict-title {
         font-size: 0.90rem;
@@ -2049,4 +2283,81 @@ def _tip_html(
     bottom_cls = "uv-tip-bottom" if (down or bottom) else ""
     cls_str = " ".join(c for c in ("uv-tip", align_cls, block_cls, bottom_cls) if c)
     return f'<span class="{cls_str}" tabindex="0">{inner_html}<span class="uv-tooltip">{tip_html}</span></span>'
+
+
+_TONE_NORMALIZATION_MAP: dict[str, str] = {
+    "GREEN": "green",
+    "GOOD": "green",
+    "YELLOW": "yellow",
+    "WARN": "yellow",
+    "ORANGE": "orange",
+    "AMBER": "orange",
+    "RED": "red",
+    "BAD": "red",
+    "BLOCKED": "red",
+    "RED_BLUE": "red",
+    "BLUE": "blue",
+    "PURPLE": "purple",
+    "TURN": "purple",
+    "NEUTRAL": "neutral",
+    "GRAY": "neutral",
+    "GREY": "neutral",
+}
+
+_LEADING_STATUS_EMOJI_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("🟢", "green"),
+    ("🟡", "yellow"),
+    ("🟠", "orange"),
+    ("🔴", "red"),
+    ("🔵", "blue"),
+    ("🟣", "purple"),
+    ("⚪", "neutral"),
+    ("⛔", "red"),
+    ("⚠️", "red"),
+    ("⚠", "red"),
+    ("✅", "green"),
+    ("⏳", "neutral"),
+)
+
+
+def normalize_dot_tone(tone: Any, default: str = "neutral") -> str:
+    """Normalize arbitrary status/risk tone code to one of `green|yellow|orange|red|blue|purple|neutral`."""
+    key = str(tone or "").strip().upper()
+    return _TONE_NORMALIZATION_MAP.get(key, default)
+
+
+def strip_leading_status_emoji(text: Any) -> tuple[str, str | None]:
+    """Strip a leading 3D status emoji from `text` and return `(clean_text, inferred_dot_tone)`."""
+    s = str(text or "").strip()
+    for emoji_prefix, inferred_tone in _LEADING_STATUS_EMOJI_PREFIXES:
+        if s.startswith(emoji_prefix):
+            return s[len(emoji_prefix) :].lstrip(), inferred_tone
+    return s, None
+
+
+def render_dot_html(tone: Any = "GREEN", size: str = "md") -> str:
+    """Render a high-contrast flat circular CSS dot (`.uv-dot`, `border-radius: 50%`)."""
+    norm_t = normalize_dot_tone(tone, default="neutral")
+    sz_cls = " uv-dot-sm" if size == "sm" else (" uv-dot-lg" if size == "lg" else "")
+    return f'<span class="uv-dot uv-dot-{norm_t}{sz_cls}" aria-hidden="true"></span>'
+
+
+def render_status_badge_html(
+    label: Any,
+    tone: Any = None,
+    pill: bool = True,
+    size: str = "md",
+    extra_cls: str = "",
+) -> str:
+    """Render a flat circular CSS dot + high-contrast status badge (or inline dot+label) with OS emoji stripped."""
+    clean_lbl, inferred_tone = strip_leading_status_emoji(label)
+    norm_t = normalize_dot_tone(tone, default=(inferred_tone or "neutral"))
+    dot_sz = "sm" if size == "sm" else ("lg" if size == "lg" else "md")
+    dot_el = render_dot_html(norm_t, size=dot_sz)
+    esc_lbl = _esc_tip(clean_lbl)
+    ext = f" {extra_cls.strip()}" if extra_cls and extra_cls.strip() else ""
+    if pill:
+        pill_sz = " uv-pill-sm" if size == "sm" else (" uv-pill-lg" if size == "lg" else "")
+        return f'<span class="uv-status-pill uv-pill-{norm_t}{pill_sz}{ext}">{dot_el}<span>{esc_lbl}</span></span>'
+    return f'<span class="uv-dot-inline{ext}">{dot_el}<span>{esc_lbl}</span></span>'
 

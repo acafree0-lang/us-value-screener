@@ -98,6 +98,115 @@ ESTIMATE_HISTORY_BRANCH: str = "data-history"
 ESTIMATE_HISTORY_CSV_RELPATH: str = "data/estimate_snapshots.csv"
 WATCHLIST_JSON_RELPATH: str = "data/watchlist.json"
 
+# Built-in zero-PIN family profiles: (user_id, display_label)
+DEFAULT_FAMILY_PROFILES: list[tuple[str, str]] = [
+    ("default", "본인"),
+    ("bg", "BG"),
+    ("sm", "SM"),
+]
+
+
+def sanitize_profile_id(raw_id: Any, fallback: str = "default") -> str:
+    """Normalize profile `user_id` to lowercase `[a-z0-9_-]` (case-insensitive: `'BG'` -> `'bg'`)."""
+    if raw_id is None:
+        return fallback
+    cleaned = re.sub(r"[^a-z0-9_-]", "", str(raw_id).strip().strip("\"'").lower())
+    return cleaned if cleaned else fallback
+
+
+def _parse_family_profiles_raw(raw_obj: Any) -> list[tuple[str, str]]:
+    """Parse `FAMILY_PROFILES` from string `'default:본인,bg:BG,sm:SM'`, Mapping, or list."""
+    parsed: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    if isinstance(raw_obj, Mapping):
+        items = [(str(k), str(v)) for k, v in raw_obj.items()]
+    elif isinstance(raw_obj, (list, tuple)):
+        items = []
+        for entry in raw_obj:
+            if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                items.append((str(entry[0]), str(entry[1])))
+            elif isinstance(entry, str) and ":" in entry:
+                uid_part, lbl_part = entry.split(":", 1)
+                items.append((uid_part, lbl_part))
+    elif isinstance(raw_obj, str):
+        items = []
+        for token in raw_obj.split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            if ":" in tok:
+                uid_part, lbl_part = tok.split(":", 1)
+                items.append((uid_part, lbl_part))
+            else:
+                items.append((tok, tok))
+    else:
+        items = []
+
+    for raw_uid, raw_lbl in items:
+        uid = sanitize_profile_id(raw_uid, fallback="")
+        lbl = str(raw_lbl or "").strip() or uid.upper()
+        if uid and uid not in seen:
+            seen.add(uid)
+            parsed.append((uid, lbl))
+    return parsed
+
+
+def get_family_profiles() -> list[tuple[str, str]]:
+    """Return configured `(user_id, label)` family profiles, defaulting to `본인 / BG / SM`."""
+    env_raw = _clean_secret_value(os.getenv("FAMILY_PROFILES"))
+    if env_raw:
+        parsed_env = _parse_family_profiles_raw(env_raw)
+        if parsed_env:
+            return parsed_env
+
+    try:
+        import streamlit as st
+
+        secrets = getattr(st, "secrets", None)
+        if secrets is not None and "FAMILY_PROFILES" in secrets:
+            sec_obj = secrets["FAMILY_PROFILES"]
+            if isinstance(sec_obj, Mapping) or isinstance(sec_obj, (list, tuple)):
+                parsed_sec = _parse_family_profiles_raw(sec_obj)
+                if parsed_sec:
+                    return parsed_sec
+            else:
+                sec_str = _clean_secret_value(sec_obj)
+                if sec_str:
+                    parsed_sec = _parse_family_profiles_raw(sec_str)
+                    if parsed_sec:
+                        return parsed_sec
+    except Exception:
+        pass
+
+    return list(DEFAULT_FAMILY_PROFILES)
+
+
+def resolve_profile(
+    raw_user: Any,
+    profiles: list[tuple[str, str]] | None = None,
+) -> tuple[str, str]:
+    """Match `raw_user` case-insensitively to `(user_id, label)`, falling back to `('default', '본인')`."""
+    prof_list = profiles if profiles else get_family_profiles()
+    if not prof_list:
+        prof_list = list(DEFAULT_FAMILY_PROFILES)
+
+    cand_raw = str(raw_user or "").strip()
+    if cand_raw:
+        cand_uid = sanitize_profile_id(cand_raw, fallback="")
+        for pid, plabel in prof_list:
+            if cand_uid and pid == cand_uid:
+                return pid, plabel
+        cand_low = cand_raw.lower()
+        for pid, plabel in prof_list:
+            if plabel.strip().lower() == cand_low:
+                return pid, plabel
+
+    for pid, plabel in prof_list:
+        if pid == "default":
+            return pid, plabel
+    return prof_list[0]
+
 
 def normalize_github_repo(raw_repo: str | None) -> str:
     """Normalize `owner/repo` from full HTTPS/SSH GitHub URLs, `.git` suffixes, or surrounding whitespace."""
