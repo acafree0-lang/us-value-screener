@@ -15,15 +15,19 @@ us-value-screener/
 ├── .env                    # FRED_API_KEY, GEMINI_API_KEY, EDGAR_IDENTITY
 ├── .env.example
 ├── requirements.txt
-├── app.py                  # Streamlit main entry & 3-tier top-down UI
+├── app.py                  # Streamlit main entry & 3-view top-down UI orchestration
+├── ui_styles.py            # Global Fintech CSS tokens & CommonMark-safe HTML / tooltip helpers
+├── charts.py               # Pure Plotly interactive chart builders (6 Light/Dark-adaptive charts)
 ├── config.py               # Thresholds, weights, ticker exceptions (V/MA vs Banks), env loader
-├── db_cache.py             # SQLite local cache manager (TTL-based)
+├── db_cache.py             # SQLite local cache manager (TTL-based + Smart Refresh prefix purge)
 ├── universe.py             # S&P 500 Top 30 + Nasdaq-100 Top 30 fetcher & deduplicator
 ├── macro_engine.py         # Tier-1 Macro Gate (6) + Tier-2 Tactical Timing (4) + Priority Tree
 ├── stock_engine.py         # Batch price, snapshot, 5Y SEC XBRL / yfinance financials, multiples & estimate revisions
 ├── scorer.py               # 100-point 2-track scoring, breakdown & cross-section commentary engine
 ├── ai_analyst.py           # On-demand Gemini API (`gemini-4-neon`) news & revision divergence analyzer (24h cache)
 ├── watchlist_store.py      # PC/Mobile persistent Watchlist sync via GitHub `data-history` branch (`data/watchlist.json`)
+├── tests/
+│   └── test_audit_regression.py # Automated regression test suite (timezone, weight SSOT, bucket priority, cache)
 ├── scripts/
 │   └── collect_estimates.py # Daily post-close consensus EPS/Revenue snapshot collector (`data-history` branch)
 └── .github/workflows/
