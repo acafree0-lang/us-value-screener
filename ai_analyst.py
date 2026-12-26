@@ -305,6 +305,11 @@ def _build_analyst_prompt(
     if ytd_for_prompt is None or pd.isna(ytd_for_prompt):
         ytd_for_prompt = stock_row.get("Perf_YTD_Pct")
 
+    q_max_p = stock_row.get("Quality_Max", 40)
+    v_max_p = stock_row.get("Valuation_Max", 40)
+    t_max_p = stock_row.get("Timing_Max", 20)
+    w_note_p = " [사용자 가중치 환산 적용]" if bool(stock_row.get("Is_Custom_Weights", False)) else ""
+
     return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
 아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치, 30일·90일 미래 실적 추정치 괴리 데이터 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
 단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
@@ -314,7 +319,7 @@ def _build_analyst_prompt(
 
 ### [3단계 종목 가치평가 및 목표 매수가]
 - 섹터 / 산업 / 평가 기준: {sector} / {industry} ({track})
-- 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점 (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/40 | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/40 | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/20)
+- 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점{w_note_p} (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/{_fmt_val(q_max_p, decimals=0)} | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/{_fmt_val(v_max_p, decimals=0)} | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/{_fmt_val(t_max_p, decimals=0)})
 - 3단계 종목 분류: {raw_sig}
 - 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(ytd_for_prompt, '%')})
 - 목표 매수가 기준: 200일 이동평균선(${_fmt_val(stock_row.get('Target_SMA200') or stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('Target_BB40_Lower') or stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})

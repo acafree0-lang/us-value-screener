@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import json
 import logging
 import sys
 import time
@@ -119,8 +120,31 @@ def is_trade_date_already_recorded(csv_path: Path, trade_date: str) -> bool:
         return False
 
 
-def resolve_target_tickers(override_tickers: str | None = None) -> list[str]:
-    """Resolve target universe tickers via `universe.build_universe`, falling back to `config.py` backup list."""
+def _load_sibling_watchlist_tickers(csv_path: Path | None) -> list[str]:
+    """Load and normalize any custom/watched tickers stored in sibling `watchlist.json` on `data-history`."""
+    if csv_path is None:
+        return []
+    wl_path = csv_path.parent / "watchlist.json"
+    if not wl_path.exists() or wl_path.stat().st_size == 0:
+        return []
+    try:
+        raw = json.loads(wl_path.read_text(encoding="utf-8"))
+        items = raw.get("tickers", []) if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+        out: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            norm = normalize_ticker(str(item or ""))
+            if norm and norm not in seen:
+                seen.add(norm)
+                out.append(norm)
+        return out
+    except Exception as exc:
+        logger.warning("Could not parse sibling watchlist.json (%s): %s", wl_path, exc)
+        return []
+
+
+def resolve_target_tickers(override_tickers: str | None = None, csv_path: Path | None = None) -> list[str]:
+    """Resolve target universe tickers via `universe.build_universe`, merging sibling `watchlist.json` tickers."""
     if override_tickers and override_tickers.strip():
         syms: list[str] = []
         seen: set[str] = set()
@@ -132,6 +156,8 @@ def resolve_target_tickers(override_tickers: str | None = None) -> list[str]:
         if syms:
             return syms
 
+    extra_wl = _load_sibling_watchlist_tickers(csv_path)
+    base_list: list[str] = []
     try:
         from universe import build_universe
 
@@ -140,14 +166,24 @@ def resolve_target_tickers(override_tickers: str | None = None) -> list[str]:
         deduped = list(dict.fromkeys(cleaned))
         if len(deduped) >= 25:
             logger.info("Loaded %d live universe tickers via universe.py.", len(deduped))
-            return deduped
-        logger.warning("Live universe returned %d tickers (<25); falling back to config.py backup list.", len(deduped))
+            base_list = deduped
+        else:
+            logger.warning("Live universe returned %d tickers (<25); falling back to config.py backup list.", len(deduped))
     except Exception as exc:
         logger.warning("universe.build_universe failed (%s); falling back to config.py backup list.", exc)
 
-    fallback = get_fallback_universe_tickers()
-    logger.info("Using %d fallback tickers from config.py.", len(fallback))
-    return fallback
+    if not base_list:
+        base_list = get_fallback_universe_tickers()
+        logger.info("Using %d fallback tickers from config.py.", len(base_list))
+
+    merged = list(dict.fromkeys([*base_list, *extra_wl]))
+    if len(merged) > len(base_list):
+        logger.info(
+            "Merged %d outside-universe watchlist tickers from watchlist.json (total=%d).",
+            len(merged) - len(base_list),
+            len(merged),
+        )
+    return merged
 
 
 def _resolve_fiscal_refs(tk: yf.Ticker) -> tuple[str, str]:
@@ -313,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
         logger.info("[SKIP] trade_date %s already exists in %s. Exiting cleanly (0).", trade_date, csv_path)
         return 0
 
-    tickers = resolve_target_tickers(args.tickers)
+    tickers = resolve_target_tickers(args.tickers, csv_path=csv_path)
     total = len(tickers)
     if total == 0:
         logger.error("No target tickers resolved; aborting.")

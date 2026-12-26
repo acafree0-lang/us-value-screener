@@ -44,6 +44,7 @@ if (
     or not hasattr(_stock_mod, "fetch_consensus_estimates")
     or not hasattr(_stock_mod, "build_financial_statement_tables")
     or not hasattr(_stock_mod, "get_estimate_revision_data")
+    or getattr(_stock_mod, "ESTIMATE_REV_CACHE_PREFIX", "") != "estimates:rev_v2:"
 ):
     _stock_mod = importlib.reload(_stock_mod)
 if (
@@ -51,6 +52,7 @@ if (
     or not hasattr(_scorer_mod, "build_score_breakdown")
     or not hasattr(_scorer_mod, "generate_rule_based_commentary")
     or "rev_data" not in _scorer_mod.generate_rule_based_commentary.__code__.co_varnames
+    or "scale_q" not in _scorer_mod.build_score_breakdown.__code__.co_varnames
     or "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
 ):
     _scorer_mod = importlib.reload(_scorer_mod)
@@ -1190,6 +1192,19 @@ CUSTOM_CSS = """
     .stage5-gray { background: rgba(148, 163, 184, 0.14); border-color: rgba(148, 163, 184, 0.34); }
     .stage5-amber { background: rgba(245, 158, 11, 0.17); border-color: rgba(245, 158, 11, 0.46); }
     .stage5-red { background: rgba(244, 63, 94, 0.16); border-color: rgba(244, 63, 94, 0.46); }
+    .weight-adj-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 0.71rem;
+        font-weight: 750;
+        color: var(--text-color);
+        background: rgba(139, 92, 246, 0.16);
+        border: 1px solid rgba(139, 92, 246, 0.46);
+        white-space: nowrap;
+    }
 
     .wl-sync-caption {
         text-align: right;
@@ -2387,6 +2402,14 @@ def _fmt_signed_pct(val: Any, decimals: int = 1) -> str:
         return f"{float(val):+.{decimals}f}%"
     except (TypeError, ValueError):
         return "N/A"
+
+
+def _fmt_max_pts(val: Any, default: float) -> str:
+    try:
+        v = float(val) if (val is not None and not pd.isna(val)) else float(default)
+    except (TypeError, ValueError):
+        v = float(default)
+    return f"{int(round(v))}" if abs(v - round(v)) < 0.05 else f"{v:.1f}"
 
 
 # ---------------------------------------------------------------------------
@@ -4018,12 +4041,21 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                     help="관심종목 해제 (클릭 시 목록에서 제거)" if is_starred else "관심종목 추가 (PC·모바일 영구 동기화)",
                     width="content",
                 )
+            q_max_card = _fmt_max_pts(row.get("Quality_Max"), 40.0)
+            v_max_card = _fmt_max_pts(row.get("Valuation_Max"), 40.0)
+            t_max_card = _fmt_max_pts(row.get("Timing_Max"), 20.0)
+            card_w_badge = (
+                '<div><span class="weight-adj-pill">⚖️ 가중치 환산 적용 중</span></div>'
+                if bool(row.get("Is_Custom_Weights", False))
+                else ""
+            )
             _render_html(
                 f"""
                 <div class="pick-score-box" style="margin-top:4px;">
                     <div class="pick-score">{row['Total_Score']:.1f}점</div>
+                    {card_w_badge}
                     <div class="pick-score-sub uv-num">
-                        우량 {row['Quality_Score']:.1f}/40 · 저평가 {row['Valuation_Score']:.1f}/40 · 매수가 근접 {row['Timing_Score']:.1f}/20
+                        우량 {row['Quality_Score']:.1f}/{q_max_card} · 저평가 {row['Valuation_Score']:.1f}/{v_max_card} · 매수가 근접 {row['Timing_Score']:.1f}/{t_max_card}
                     </div>
                 </div>
                 """
@@ -4410,7 +4442,7 @@ elif active_view == "밸류·마진 비교":
 
     if board_mode == "섹터별 밸류·마진 비교":
         st.caption(
-            "마진·할인율 셀 건전성 색상 (Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 할인율 음수 = 역사적 저평가, 순수 금융주는 ROE·Profit 기준 적용)"
+            "마진·괴리율 셀 건전성 색상 (Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 괴리율 음수 = 역사적 저평가, 순수 금융주는 ROE·Profit 기준 적용)"
         )
         vm_df = filtered_df.copy().reset_index(drop=True)
         vm_display = pd.DataFrame(
@@ -4428,7 +4460,7 @@ elif active_view == "밸류·마진 비교":
                 "YTD(%)": vm_df["Display_YTD_Pct"],
                 "PER": vm_df["Current_PER"],
                 "Forward PER": vm_df["Fwd_PER"],
-                "5Y PER 할인율(%)": vm_df["PER_5Y_Gap_Pct"],
+                "5Y PER 괴리율(%)": vm_df["PER_5Y_Gap_Pct"],
                 "EV/EBITDA": vm_df["Current_EV_EBITDA"],
                 "P/FCF": vm_df["Current_PFCF"],
                 "Gross Margin(%)": vm_df["Gross_Margin_Pct"],
@@ -4449,10 +4481,10 @@ elif active_view == "밸류·마진 비교":
             emerald = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
             coral = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
 
-            # 5Y PER 할인율(%): negative = cheaper than 5Y median (emerald), >= +15% premium (coral)
-            if "5Y PER 할인율(%)" in cols:
-                v = pd.to_numeric(row_vals["5Y PER 할인율(%)"], errors="coerce")
-                i = cols.index("5Y PER 할인율(%)")
+            # 5Y PER 괴리율(%): negative = cheaper than 5Y median (emerald), >= +15% premium (coral)
+            if "5Y PER 괴리율(%)" in cols:
+                v = pd.to_numeric(row_vals["5Y PER 괴리율(%)"], errors="coerce")
+                i = cols.index("5Y PER 괴리율(%)")
                 if pd.notna(v):
                     if float(v) < 0.0:
                         styles[i] = emerald
@@ -4494,7 +4526,7 @@ elif active_view == "밸류·마진 비교":
             "YTD(%)": st.column_config.NumberColumn("YTD(%)", format="%+.1f%%", help="올해 연초 대비 수익률"),
             "PER": st.column_config.NumberColumn("PER", format="%.1fx", help="최근 12개월(TTM) 실적 기준 주가수익비율"),
             "Forward PER": st.column_config.NumberColumn("Forward PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 주가수익비율"),
-            "5Y PER 할인율(%)": st.column_config.NumberColumn("5Y PER 할인율(%)", format="%+.1f%%", help="5년 중앙값 대비 PER 괴리율 — 음수(-)는 역사적 저평가, 양수(+)는 할증 프리미엄"),
+            "5Y PER 괴리율(%)": st.column_config.NumberColumn("5Y PER 괴리율(%)", format="%+.1f%%", help="음수(-) = 5년 중앙값 대비 저평가(할인), 양수(+) = 고평가(할증)"),
             "EV/EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
             "P/FCF": st.column_config.NumberColumn("P/FCF", format="%.1fx", help="시가총액 대비 잉여현금흐름(FCF) 배수"),
             "Gross Margin(%)": st.column_config.NumberColumn("Gross Margin(%)", format="%.1f%%", help="매출총이익률 (일반기업 건전성 기준 ≥ 40%)"),
@@ -4598,6 +4630,9 @@ elif active_view == "밸류·마진 비교":
             .map(_style_discount, subset=[c for c in ["PER_5Y_Discount_Pct", "EV_EBITDA_5Y_Discount_Pct"] if c in view_df.columns])
             .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
         )
+        _sb_q_max = _fmt_max_pts(scored_df["Quality_Max"].iloc[0] if (not scored_df.empty and "Quality_Max" in scored_df.columns) else 40.0, 40.0)
+        _sb_v_max = _fmt_max_pts(scored_df["Valuation_Max"].iloc[0] if (not scored_df.empty and "Valuation_Max" in scored_df.columns) else 40.0, 40.0)
+        _sb_t_max = _fmt_max_pts(scored_df["Timing_Max"].iloc[0] if (not scored_df.empty and "Timing_Max" in scored_df.columns) else 20.0, 20.0)
         sb_col_cfg = {
             "Rank": st.column_config.NumberColumn("순위", format="%d", help="전체 유니버스 내 종합 점수 순위"),
             "Ticker": st.column_config.TextColumn("티커", help="미국 증시 종목 코드 (행 클릭 시 상세 이동)"),
@@ -4606,10 +4641,10 @@ elif active_view == "밸류·마진 비교":
             "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
             "Track": st.column_config.TextColumn("트랙", help="평가 방식 (Standard 일반기업 / Financial 금융주)"),
             "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널"),
-            "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수"),
-            "Quality_Score": st.column_config.NumberColumn("우량(40)", format="%.1f", help="우량도 및 실적 추세 점수 (40점 만점)"),
-            "Valuation_Score": st.column_config.NumberColumn("저평가(40)", format="%.1f", help="역사적 밸류에이션 할인 점수 (40점 만점)"),
-            "Timing_Score": st.column_config.NumberColumn("매수가근접(20)", format="%.1f", help="목표 매수가(200일선·볼린저 하단) 근접도 점수 (20점 만점)"),
+            "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수 (우량도 + 저평가 + 매수가근접 합계)"),
+            "Quality_Score": st.column_config.NumberColumn(f"우량({_sb_q_max})", format="%.1f", help=f"우량도 및 실적 추세 환산 점수 ({_sb_q_max}점 만점)"),
+            "Valuation_Score": st.column_config.NumberColumn(f"저평가({_sb_v_max})", format="%.1f", help=f"역사적 밸류에이션 할인 환산 점수 ({_sb_v_max}점 만점)"),
+            "Timing_Score": st.column_config.NumberColumn(f"매수가근접({_sb_t_max})", format="%.1f", help=f"목표 매수가(200일선·볼린저 하단) 근접도 환산 점수 ({_sb_t_max}점 만점)"),
             "Close": st.column_config.NumberColumn("현재가", format="$%.2f", help="최근 종가 (USD)"),
             "Target_SMA200": st.column_config.NumberColumn("200일선", format="$%.2f", help="200일 이동평균선 목표 매수가"),
             "Target_BB40_Lower": st.column_config.NumberColumn("BB(40,2)하단", format="$%.2f", help="볼린저밴드(40,2) 하단 목표 매수가"),
@@ -4674,7 +4709,7 @@ elif active_view == "밸류·마진 비교":
             [
                 ("Current_PER", "현재 주가수익비율 (최근 12개월 순이익 대비 주가 배수)"),
                 ("PER_5Y_Median", "최근 5년간 PER 중앙값 (해당 기업의 평소 적정 PER 기준선)"),
-                ("PER_5Y_Discount_Pct", "종합 점수 보드의 할인율 (양수 +는 평소보다 저렴, 밸류·마진 비교 표에서는 음수 -가 저평가)"),
+                ("PER_5Y_Discount_Pct", "종합 점수 보드의 할인율 (양수 +는 평소보다 저렴, 밸류·마진 비교 표의 '5Y PER 괴리율(%)'에서는 음수 -가 저평가)"),
                 ("Current_EV_EBITDA", "현재 기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
                 ("EV_EBITDA_5Y_Median", "최근 5년간 EV/EBITDA 중앙값"),
                 ("EV_EBITDA_5Y_Discount_Pct", "5년 중앙값 대비 EV/EBITDA 할인율 (양수 +일수록 저평가)"),
@@ -4766,7 +4801,14 @@ else:
     is_fin_sel = sel_track == "Financial"
     track_kr = "순수 금융 트랙" if is_fin_sel else "일반 기업 트랙"
     active_bucket = str(sel_row.get("Bento_Bucket") or classify_bento_bucket(sel_row))
-    st5_lbl_sel, _, _ = _STAGE5_BADGE_MAP.get(active_bucket, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
+    st5_lbl_sel, st5_cls_sel, _ = _STAGE5_BADGE_MAP.get(active_bucket, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
+    sel_q_max = float(sel_row.get("Quality_Max", 40.0) if pd.notna(sel_row.get("Quality_Max")) else 40.0)
+    sel_v_max = float(sel_row.get("Valuation_Max", 40.0) if pd.notna(sel_row.get("Valuation_Max")) else 40.0)
+    sel_t_max = float(sel_row.get("Timing_Max", 20.0) if pd.notna(sel_row.get("Timing_Max")) else 20.0)
+    sel_q_max_s = _fmt_max_pts(sel_q_max, 40.0)
+    sel_v_max_s = _fmt_max_pts(sel_v_max, 40.0)
+    sel_t_max_s = _fmt_max_pts(sel_t_max, 20.0)
+    sel_is_custom_w = bool(sel_row.get("Is_Custom_Weights", False))
 
     sel_rev_data = get_estimate_revision_data(
         ticker=selected_ticker,
@@ -4813,7 +4855,7 @@ else:
             f"02 가치·퀄리티  ｜  PBR {_fmt_num(sel_row.get('Current_PBR'), suffix='x', decimals=2)} "
             f"(5Y 할인율 {_fmt_signed_pct(sel_row.get('PBR_5Y_Discount_Pct'))}) · "
             f"PER {_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} · "
-            f"우량도 {float(sel_row['Quality_Score']):.1f}/40점{zw_suffix}"
+            f"우량도 {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s}점{zw_suffix}"
         )
         exp4_title = (
             f"04 재무제표  ｜  매출 YoY {_fmt_signed_pct(sel_row.get('Rev_YoY_Pct'))} · "
@@ -4825,7 +4867,7 @@ else:
         exp2_title = (
             f"02 가치·퀄리티  ｜  현재 PER {_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} "
             f"(5Y 할인율 {_fmt_signed_pct(sel_row.get('PER_5Y_Discount_Pct'))}) · "
-            f"우량도 {float(sel_row['Quality_Score']):.1f}/40점{zw_suffix}"
+            f"우량도 {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s}점{zw_suffix}"
         )
         exp4_title = (
             f"04 재무제표  ｜  매출 YoY {_fmt_signed_pct(sel_row.get('Rev_YoY_Pct'))} · "
@@ -4944,6 +4986,17 @@ else:
             sel_is_starred = selected_ticker in persistent_wl_set
             det_star_state = "on" if sel_is_starred else "off"
 
+            sel_top5_tag = (
+                '<span class="det-tag">👀 상시 저평가 우량 Top 5 선정</span>'
+                if sel_row.get("Action_Signal") == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]
+                else ""
+            )
+            det_weight_pill_html = (
+                '<div style="text-align:right;margin-top:3px;"><span class="weight-adj-pill">⚖️ 가중치 환산 적용 중</span></div>'
+                if sel_is_custom_w
+                else ""
+            )
+
             with st.container(key=f"det_summary_card_{selected_ticker}"):
                 dh_info_col, dh_right_col = st.columns([1.32, 1.08], vertical_alignment="top")
                 with dh_info_col:
@@ -4955,7 +5008,8 @@ else:
                             <div class="det-meta-badges">
                                 <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
                                 <span class="det-tag">{track_kr}</span>
-                                <span class="det-tag">{_esc_tip(_display_signal(sel_row.get('Action_Signal')))}</span>
+                                <span class="stage5-pill {st5_cls_sel}" style="margin-left:0;">{_esc_tip(st5_lbl_sel)}</span>
+                                {sel_top5_tag}
                             </div>
                             {det_alloc_pill}
                         </div>
@@ -4979,7 +5033,8 @@ else:
                         f"""
                         <div style="margin-top:5px;">
                             <div class="det-score-big uv-num">{float(sel_row['Total_Score']):.1f} <span style="font-size:0.88rem;opacity:0.70;">/ 100점</span></div>
-                            <div class="det-score-sub uv-num">종합 #{int(sel_row['Rank'])}위 · Q {float(sel_row['Quality_Score']):.1f} · V {float(sel_row['Valuation_Score']):.1f} · T {float(sel_row['Timing_Score']):.1f}</div>
+                            {det_weight_pill_html}
+                            <div class="det-score-sub uv-num">종합 #{int(sel_row['Rank'])}위 · Q {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s} · V {float(sel_row['Valuation_Score']):.1f}/{sel_v_max_s} · T {float(sel_row['Timing_Score']):.1f}/{sel_t_max_s}</div>
                         </div>
                         """
                     )
@@ -5017,15 +5072,16 @@ else:
             bd_rows_html = ""
             for bd_idx, item in enumerate(bd_items):
                 sc = float(item.get("score", 0.0))
-                mx = max(0.01, float(item.get("max_score", 10.0)))
-                pct = max(0.0, min(100.0, sc / mx * 100.0))
+                mx = float(item.get("max_score", 10.0))
+                pct = max(0.0, min(100.0, (sc / mx * 100.0) if mx > 0.0 else 0.0))
                 f_cls = "bd-fill-hi" if pct >= 70.0 else ("bd-fill-mid" if pct >= 40.0 else "bd-fill-low")
+                mx_lbl = _fmt_max_pts(mx, 10.0)
                 row_inner = (
                     f'<span class="bd-row">'
                     f'<span class="bd-name">{_esc_tip(item.get("label", ""))}</span>'
                     f'<span class="bd-raw uv-num">{_esc_tip(item.get("raw_text", ""))}</span>'
                     f'<span class="bd-pts-wrap">'
-                    f'<span class="bd-pts-txt uv-num">{sc:.1f} / {mx:.0f}점</span>'
+                    f'<span class="bd-pts-txt uv-num">{sc:.1f} / {mx_lbl}점</span>'
                     f'<span class="bd-track"><span class="bd-fill {f_cls}" style="display:block;width:{pct:.1f}%;"></span></span>'
                     f'</span>'
                     f'</span>'
@@ -5033,25 +5089,34 @@ else:
                 tip_body = f"<b>[{_esc_tip(item.get('category_label', ''))}] {_esc_tip(item.get('label', ''))}</b><br/>{_esc_tip(item.get('rule_tip', ''))}"
                 bd_rows_html += _tip_html(row_inner, tip_body, align="right", block=True, bottom=(bd_idx == 0))
 
+            why_sub_html = (
+                '<span class="weight-adj-pill">⚖️ 가중치 환산 적용 중</span>'
+                if sel_is_custom_w
+                else '<span class="uv-card-sub">각 줄 호버 시 채점 기준 표시</span>'
+            )
+            q_bar_w = min(100.0, (q_val / sel_q_max * 100.0) if sel_q_max > 0 else 0.0)
+            v_bar_w = min(100.0, (v_val / sel_v_max * 100.0) if sel_v_max > 0 else 0.0)
+            t_bar_w = min(100.0, (t_val / sel_t_max * 100.0) if sel_t_max > 0 else 0.0)
+
             _render_html(
                 f"""
                 <div class="uv-card" style="height:100%;">
                     <div class="uv-card-title">
                         <span>왜 이 점수인가 (세부 기여도 분해)</span>
-                        <span class="uv-card-sub">각 줄 호버 시 채점 기준 표시</span>
+                        {why_sub_html}
                     </div>
                     <div class="cat-bar-grid">
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>우량도</span><span class="uv-num">{q_val:.1f}/40</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{min(100.0, q_val/40*100):.1f}%;"></div></div>
+                            <div class="cat-bar-top"><span>우량도</span><span class="uv-num">{q_val:.1f}/{sel_q_max_s}</span></div>
+                            <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{q_bar_w:.1f}%;"></div></div>
                         </div>
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>저평가도</span><span class="uv-num">{v_val:.1f}/40</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{min(100.0, v_val/40*100):.1f}%;"></div></div>
+                            <div class="cat-bar-top"><span>저평가도</span><span class="uv-num">{v_val:.1f}/{sel_v_max_s}</span></div>
+                            <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{v_bar_w:.1f}%;"></div></div>
                         </div>
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>목표가 근접도</span><span class="uv-num">{t_val:.1f}/20</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{min(100.0, t_val/20*100):.1f}%;"></div></div>
+                            <div class="cat-bar-top"><span>목표가 근접도</span><span class="uv-num">{t_val:.1f}/{sel_t_max_s}</span></div>
+                            <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{t_bar_w:.1f}%;"></div></div>
                         </div>
                     </div>
                     <div class="bd-list">{bd_rows_html}</div>

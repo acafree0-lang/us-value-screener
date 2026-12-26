@@ -71,5 +71,11 @@ jobs:
           else
             SNAP_DATE=$(tail -n 1 data/estimate_snapshots.csv | cut -d',' -f1)
             git commit -m "chore(data): append estimate snapshot for ${SNAP_DATE}"
-            git push origin HEAD:data-history
+            git pull --rebase origin data-history
+            if ! git push origin HEAD:data-history; then
+              echo "Concurrent push detected on data-history; retrying rebase & push after 3s..."
+              sleep 3
+              git pull --rebase origin data-history
+              git push origin HEAD:data-history
+            fi
           fi

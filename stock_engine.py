@@ -42,7 +42,7 @@ FIN_CACHE_PREFIX = "financials:quarterly_5y_v1:"
 FX_CACHE_PREFIX = "fx:daily_5y_v1:"
 EARNINGS_CACHE_PREFIX = "earnings:next_v1:"
 CONSENSUS_CACHE_PREFIX = "consensus:fy_est_v1:"
-ESTIMATE_REV_CACHE_PREFIX = "estimates:rev_v1:"
+ESTIMATE_REV_CACHE_PREFIX = "estimates:rev_v2:"
 ESTIMATE_HISTORY_CACHE_KEY = "estimates:history_csv_v1"
 CONSENSUS_PER_CAP = 45.0
 MIN_REV_HISTORY_TRADING_DAYS = 14
@@ -1858,10 +1858,11 @@ def evaluate_short_term_timing(
         tone = "NEUTRAL"
         verdict_badge = "⚪ 중립 · 대기"
         has_sma5 = pd.notna(pd.to_numeric(ind.get("sma5"), errors="coerce"))
+        bento_bucket = str(row_dict.get("Bento_Bucket", "") or "")
         is_waiting_target = (
-            (not is_strong_buy)
-            or ("목표 매수가 대기" in sig)
+            ("목표 매수가 대기" in sig)
             or (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+            or (bento_bucket == "QUALITY_WATCH")
         )
         if is_waiting_target and has_sma5:
             if above_sma5:
@@ -2072,15 +2073,15 @@ def _extract_recent_upgrades_downgrades(
         return []
 
     work = ud_df.copy()
-    dt_series: pd.Series | None = None
+    dt_series: pd.Series | pd.DatetimeIndex | None = None
     for cand_col in ("GradeDate", "gradeDate", "Date", "date", "Datetime"):
         if cand_col in work.columns:
             dt_series = pd.to_datetime(work[cand_col], utc=True, errors="coerce")
             break
     if dt_series is None:
-        dt_series = pd.to_datetime(work.index, utc=True, errors="coerce").to_series(index=work.index)
+        dt_series = pd.to_datetime(work.index, utc=True, errors="coerce")
 
-    work = work.assign(_dt_utc=dt_series.values).dropna(subset=["_dt_utc"])
+    work = work.assign(_dt_utc=pd.DatetimeIndex(dt_series)).dropna(subset=["_dt_utc"])
     if work.empty:
         return []
 

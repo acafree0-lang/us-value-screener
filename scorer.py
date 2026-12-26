@@ -496,26 +496,31 @@ def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
     if sig == ACTION_SIGNAL_LABELS["STRONG_BUY"] or "강력 분할매수" in sig:
         return "STRONG_BUY"
 
-    fund_score = _safe(row.get("Fundamental_Score"))
-    min_fund = float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])
-    if (pd.notna(fund_score) and fund_score >= min_fund) or sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]:
-        return "QUALITY_WATCH"
+    is_watch_top5 = (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]) or ("Top 5" in sig)
 
     track = str(row.get("Track", "Standard"))
     per_disc = _safe(row.get("PER_5Y_Discount_Pct"))
     sec_disc = _safe(row.get("PBR_5Y_Discount_Pct")) if track == "Financial" else _safe(row.get("EV_EBITDA_5Y_Discount_Pct"))
-    val_score = _safe(row.get("Valuation_Score"))
+    val_raw = _safe(row.get("Valuation_Raw"))
+    if pd.isna(val_raw):
+        val_raw = _safe(row.get("Valuation_Score"))
     bb40_pct_b = _safe(row.get("BB40_pct_b"))
     sma_diff = _safe(row.get("SMA_200_diff_pct"))
 
     is_overvalued_5y = (
         (pd.notna(per_disc) and per_disc <= -15.0)
         or (pd.notna(sec_disc) and sec_disc <= -15.0)
-        or (pd.notna(val_score) and val_score < 14.0)
+        or (pd.notna(val_raw) and val_raw < 14.0)
     )
     is_tech_hot = (pd.notna(bb40_pct_b) and bb40_pct_b >= 0.85) or (pd.notna(sma_diff) and sma_diff >= 15.0)
-    if is_overvalued_5y or is_tech_hot:
+
+    if (not is_watch_top5) and (is_overvalued_5y or is_tech_hot):
         return "OVERVALUED_HOT"
+
+    fund_score = _safe(row.get("Fundamental_Score"))
+    min_fund = float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])
+    if is_watch_top5 or (pd.notna(fund_score) and fund_score >= min_fund):
+        return "QUALITY_WATCH"
 
     return "NEUTRAL_HOLD"
 
@@ -536,8 +541,14 @@ def build_score_breakdown(
     t_parts: dict[str, float],
     sector_gm_med: float = np.nan,
     sector_om_med: float = np.nan,
+    scale_q: float = 1.0,
+    scale_v: float = 1.0,
+    scale_t: float = 1.0,
+    target_q: float | None = None,
+    target_v: float | None = None,
+    target_t: float | None = None,
 ) -> list[dict[str, Any]]:
-    """Build 9 transparent score contribution items summing to 100 base points (40 / 40 / 20)."""
+    """Build 9 transparent score contribution items summing to 100 effective points."""
     def _qp(k: str) -> float:
         return float(q_parts.get(k, 0.0) or 0.0)
 
@@ -800,6 +811,44 @@ def build_score_breakdown(
         "rule_tip": f"현재 볼린저(40,2) 하단 {bb_low_txt} · %B ≤0.00 10점 · 0~0.25 6~9.5점 · 0.25~0.50 2~5점 · 0.50 초과 0점",
     })
 
+    scale_map = {"QUALITY": float(scale_q), "VALUATION": float(scale_v), "TIMING": float(scale_t)}
+    target_map = {"QUALITY": target_q, "VALUATION": target_v, "TIMING": target_t}
+
+    for it in items:
+        raw_sc = float(it["score"])
+        raw_mx = float(it["max_score"])
+        sc_mult = scale_map.get(str(it.get("category", "")), 1.0)
+        it["raw_score"] = raw_sc
+        it["raw_max_score"] = raw_mx
+        it["score"] = round(raw_sc * sc_mult, 2)
+        it["max_score"] = round(raw_mx * sc_mult, 2)
+
+    # Absorb any ±0.01 rounding residual into an item with headroom so breakdown sum == category & total score
+    for cat_key, tgt_val in target_map.items():
+        if tgt_val is None:
+            continue
+        cat_items = [it for it in items if it.get("category") == cat_key]
+        if not cat_items:
+            continue
+        curr_cat_sum = round(sum(float(it["score"]) for it in cat_items), 2)
+        diff = round(float(tgt_val) - curr_cat_sum, 2)
+        if abs(diff) > 0.0 and abs(diff) <= 0.05:
+            step = 0.01 if diff > 0 else -0.01
+            rem = diff
+            for cand_it in reversed(cat_items):
+                if abs(rem) < 1e-6:
+                    break
+                cur_s = float(cand_it["score"])
+                max_s = float(cand_it["max_score"])
+                while abs(rem) >= 0.005:
+                    nxt_s = round(cur_s + step, 2)
+                    if 0.0 <= nxt_s <= max_s:
+                        cur_s = nxt_s
+                        cand_it["score"] = cur_s
+                        rem = round(rem - step, 2)
+                    else:
+                        break
+
     return items
 
 
@@ -961,10 +1010,21 @@ def score_universe(
     if w_sum <= 0:
         w_cfg = {"quality": 40.0, "valuation": 40.0, "timing": 20.0}
         w_sum = 100.0
-    scale_q = (w_cfg["quality"] / w_sum * 100.0) / 40.0
-    scale_v = (w_cfg["valuation"] / w_sum * 100.0) / 40.0
-    scale_t = (w_cfg["timing"] / w_sum * 100.0) / 20.0
+    eff_q_max = round(w_cfg["quality"] / w_sum * 100.0, 2)
+    eff_v_max = round(w_cfg["valuation"] / w_sum * 100.0, 2)
+    eff_t_max = round(100.0 - eff_q_max - eff_v_max, 2)
+    is_custom_weights = bool(
+        abs(eff_q_max - 40.0) >= 0.05
+        or abs(eff_v_max - 40.0) >= 0.05
+        or abs(eff_t_max - 20.0) >= 0.05
+    )
+    scale_q = eff_q_max / 40.0
+    scale_v = eff_v_max / 40.0
+    scale_t = eff_t_max / 20.0
 
+    quality_raw_scores: list[float] = []
+    valuation_raw_scores: list[float] = []
+    timing_raw_scores: list[float] = []
     quality_scores: list[float] = []
     valuation_scores: list[float] = []
     timing_scores: list[float] = []
@@ -1003,12 +1063,18 @@ def score_universe(
         t_raw, t_parts = _score_technical_timing(row)
         is_warn, warn_msg = _check_earnings_downtrend_warning(row, fin_track=fin_track)
 
-        fund_raw = round(q_raw + v_raw, 2)  # Base 80-point scale used for >=55/80 signal threshold
-        weighted_total = round(q_raw * scale_q + v_raw * scale_v + t_raw * scale_t, 2)
+        fund_raw = round(q_raw + v_raw, 2)  # Invariant base 80-point scale used for >=55/80 signal threshold
+        q_scaled = round(q_raw * scale_q, 2)
+        v_scaled = round(v_raw * scale_v, 2)
+        t_scaled = round(t_raw * scale_t, 2)
+        weighted_total = round(q_scaled + v_scaled + t_scaled, 2)
 
-        quality_scores.append(q_raw)
-        valuation_scores.append(v_raw)
-        timing_scores.append(t_raw)
+        quality_raw_scores.append(q_raw)
+        valuation_raw_scores.append(v_raw)
+        timing_raw_scores.append(t_raw)
+        quality_scores.append(q_scaled)
+        valuation_scores.append(v_scaled)
+        timing_scores.append(t_scaled)
         fundamental_scores.append(fund_raw)
         total_scores.append(weighted_total)
         warnings.append(is_warn)
@@ -1023,13 +1089,26 @@ def score_universe(
                 t_parts=t_parts,
                 sector_gm_med=sec_gm_med,
                 sector_om_med=sec_om_med,
+                scale_q=scale_q,
+                scale_v=scale_v,
+                scale_t=scale_t,
+                target_q=q_scaled,
+                target_v=v_scaled,
+                target_t=t_scaled,
             )
         )
 
     df["Track"] = tracks
+    df["Quality_Raw"] = quality_raw_scores
+    df["Valuation_Raw"] = valuation_raw_scores
+    df["Timing_Raw"] = timing_raw_scores
     df["Quality_Score"] = quality_scores
     df["Valuation_Score"] = valuation_scores
     df["Timing_Score"] = timing_scores
+    df["Quality_Max"] = eff_q_max
+    df["Valuation_Max"] = eff_v_max
+    df["Timing_Max"] = eff_t_max
+    df["Is_Custom_Weights"] = is_custom_weights
     df["Fundamental_Score"] = fundamental_scores
     df["Total_Score"] = total_scores
     df["Is_Earnings_Warning"] = warnings
