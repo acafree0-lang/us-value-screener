@@ -41,7 +41,6 @@ PRICE_CACHE_PREFIX = "prices:daily_5y_v1:"
 FIN_CACHE_PREFIX = "financials:quarterly_5y_v1:"
 FX_CACHE_PREFIX = "fx:daily_5y_v1:"
 EARNINGS_CACHE_PREFIX = "earnings:next_v1:"
-CONSENSUS_CACHE_PREFIX = "consensus:fy_est_v1:"
 ESTIMATE_REV_CACHE_PREFIX = "estimates:rev_v2:"
 ESTIMATE_HISTORY_CACHE_KEY = "estimates:history_csv_v1"
 CONSENSUS_PER_CAP = 45.0
@@ -1314,6 +1313,14 @@ def build_ticker_analytics(
     finviz_peg = float(snap_row.get("PEG", np.nan))
     fwd_peg = (fwd_pe / eps_next_5y) if (pd.notna(fwd_pe) and fwd_pe > 0 and pd.notna(eps_next_5y) and eps_next_5y > 0) else finviz_peg
 
+    per_5y_disc = _discount_pct(curr_per, per_5y_med)
+    if pd.notna(curr_per) and pd.notna(per_5y_med) and curr_per > 0 and per_5y_med > 0:
+        per_5y_gap = round((curr_per / per_5y_med - 1.0) * 100.0, 1)
+    elif pd.notna(per_5y_disc):
+        per_5y_gap = round(-float(per_5y_disc), 1)
+    else:
+        per_5y_gap = np.nan
+
     metrics = {
         "Ticker": sym,
         "Company": snap_row.get("Company", sym),
@@ -1327,8 +1334,10 @@ def build_ticker_analytics(
         "Close": round(close_price, 2) if pd.notna(close_price) else np.nan,
         "Perf_YTD_Pct": round(eff_perf_ytd, 2) if pd.notna(eff_perf_ytd) else np.nan,
         "YTD_Return_Pct": round(eff_ytd, 2) if pd.notna(eff_ytd) else np.nan,
+        "Display_YTD_Pct": round(eff_ytd, 2) if pd.notna(eff_ytd) else np.nan,
         "High_52W": round(p_stats["high_52w"], 2) if pd.notna(p_stats["high_52w"]) else np.nan,
         "High_52W_Drawdown_Pct": round(p_stats["high_52w_dd_pct"], 2) if pd.notna(p_stats["high_52w_dd_pct"]) else np.nan,
+        "High_52W_DD_Pct": round(p_stats["high_52w_dd_pct"], 2) if pd.notna(p_stats["high_52w_dd_pct"]) else np.nan,
         "Return_1Y_Pct": round(ret_1y, 2) if pd.notna(ret_1y) else np.nan,
         "SP500_Return_1Y_Pct": round(sp_ret_1y, 2) if pd.notna(sp_ret_1y) else np.nan,
         "VS_SP500_1Y_Pct": round(vs_sp500_1y, 2) if pd.notna(vs_sp500_1y) else np.nan,
@@ -1374,7 +1383,8 @@ def build_ticker_analytics(
         "Fwd_PEG": round(fwd_peg, 2) if pd.notna(fwd_peg) else np.nan,
         "PER_5Y_Median": round(per_5y_med, 2) if pd.notna(per_5y_med) else np.nan,
         "PER_1Y_Median": round(per_1y_med, 2) if pd.notna(per_1y_med) else np.nan,
-        "PER_5Y_Discount_Pct": round(_discount_pct(curr_per, per_5y_med), 2) if pd.notna(_discount_pct(curr_per, per_5y_med)) else np.nan,
+        "PER_5Y_Discount_Pct": round(per_5y_disc, 2) if pd.notna(per_5y_disc) else np.nan,
+        "PER_5Y_Gap_Pct": per_5y_gap,
         "PER_1Y_Discount_Pct": round(_discount_pct(curr_per, per_1y_med), 2) if pd.notna(_discount_pct(curr_per, per_1y_med)) else np.nan,
         "Current_EV_EBITDA": round(curr_ev_ebitda, 2) if pd.notna(curr_ev_ebitda) else np.nan,
         "EV_EBITDA_5Y_Median": round(ev_ebitda_5y_med, 2) if pd.notna(ev_ebitda_5y_med) else np.nan,
@@ -2990,129 +3000,6 @@ def get_estimate_revision_data(
         cache_mgr=cache_mgr,
         history_df=history_df,
     )
-
-
-def _compute_consensus_payload(
-    ticker: str,
-    raw_est: dict[str, Any],
-    stock_row: dict[str, Any] | pd.Series | None,
-    cache_mgr: SQLiteCacheManager,
-) -> dict[str, Any]:
-    """Backward-compatible helper building FY1/FY2 consensus target payload (with dual-class contamination guard)."""
-    row_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row or {})
-    curr_close = pd.to_numeric(row_dict.get("Close"), errors="coerce")
-    curr_close_f = float(curr_close) if (pd.notna(curr_close) and float(curr_close) > 0) else None
-    raw_per_5y = pd.to_numeric(row_dict.get("PER_5Y_Median"), errors="coerce")
-    raw_per_5y_f = float(raw_per_5y) if (pd.notna(raw_per_5y) and float(raw_per_5y) > 0) else None
-    fwd_pe = pd.to_numeric(row_dict.get("Fwd_PER"), errors="coerce")
-    fwd_pe_f = float(fwd_pe) if (pd.notna(fwd_pe) and float(fwd_pe) > 0) else None
-    ttm_eps = pd.to_numeric(row_dict.get("TTM_EPS"), errors="coerce")
-    ttm_eps_f = float(ttm_eps) if pd.notna(ttm_eps) else None
-
-    is_capped = bool(raw_per_5y_f is not None and raw_per_5y_f > CONSENSUS_PER_CAP)
-    base_multiple = min(raw_per_5y_f, CONSENSUS_PER_CAP) if raw_per_5y_f is not None else None
-
-    src_ccy = str(raw_est.get("currency") or "USD").upper().strip() or "USD"
-    fx_rate = 1.0
-    fx_converted = False
-    if src_ccy != "USD":
-        fx_obj = _get_fx_series(src_ccy, "USD", cache_mgr)
-        if isinstance(fx_obj, pd.Series) and not fx_obj.empty:
-            last_fx = pd.to_numeric(fx_obj.iloc[-1], errors="coerce")
-            if pd.notna(last_fx) and float(last_fx) > 0:
-                fx_rate = float(last_fx)
-                fx_converted = True
-        elif isinstance(fx_obj, (int, float)) and float(fx_obj) > 0 and float(fx_obj) != 1.0:
-            fx_rate = float(fx_obj)
-            fx_converted = True
-
-    fy1_raw = raw_est.get("fy1") or {}
-    fy2_raw = raw_est.get("fy2") or {}
-
-    fy1_eps_usd_pre = (fy1_raw.get("eps_avg") * fx_rate) if fy1_raw.get("eps_avg") is not None else None
-    implied_fwd_eps = (curr_close_f / fwd_pe_f) if (curr_close_f is not None and fwd_pe_f is not None) else None
-    adr_scale = _snap_adr_eps_scale(fy1_eps_usd_pre, implied_fwd_eps)
-
-    check_eps = ((fy2_raw.get("eps_avg") or fy1_raw.get("eps_avg")) * fx_rate * adr_scale) if (fy2_raw.get("eps_avg") or fy1_raw.get("eps_avg")) is not None else None
-    if is_dual_class_unit_contaminated(curr_close_f, check_eps, snapshot_fwd_pe=fwd_pe_f, ttm_eps=ttm_eps_f):
-        return {
-            "ticker": ticker,
-            "available": False,
-            "unit_mismatch": True,
-            "source_currency": src_ccy,
-            "fx_converted": fx_converted,
-            "fx_rate_to_usd": round(fx_rate, 4),
-            "adr_scale_applied": float(adr_scale),
-            "current_price": round(curr_close_f, 2) if curr_close_f is not None else None,
-            "raw_per_5y_median": round(raw_per_5y_f, 2) if raw_per_5y_f is not None else None,
-            "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
-            "is_capped_at_45": is_capped,
-            "can_estimate_price": False,
-            "skip_reason": "컨센서스 단위 불일치/미제공으로 괴리율 및 예상 주가 산출을 생략합니다.",
-            "periods": [],
-        }
-
-    periods_out: list[dict[str, Any]] = []
-    any_target_ok = False
-    has_any_eps = False
-    has_neg_eps = False
-
-    for code, label, src in (("FY1", "FY1 (올해)", fy1_raw), ("FY2", "FY2 (내년)", fy2_raw)):
-        rev_raw = src.get("rev_avg")
-        eps_raw = src.get("eps_avg")
-        rev_usd_b = ((rev_raw * fx_rate) / 1e9) if rev_raw is not None else None
-        eps_usd = (eps_raw * fx_rate * adr_scale) if eps_raw is not None else None
-
-        if eps_usd is not None:
-            has_any_eps = True
-            if eps_usd <= 0:
-                has_neg_eps = True
-
-        implied_price = None
-        upside_pct = None
-        if base_multiple is not None and eps_usd is not None and eps_usd > 0:
-            implied_price = round(base_multiple * round(eps_usd, 2), 2)
-            any_target_ok = True
-            if curr_close_f is not None and curr_close_f > 0:
-                upside_pct = round((implied_price / curr_close_f - 1.0) * 100.0, 2)
-
-        periods_out.append({
-            "period": code,
-            "label": label,
-            "revenue_b": round(rev_usd_b, 2) if rev_usd_b is not None else None,
-            "rev_growth_pct": round(src["rev_growth_pct"], 2) if src.get("rev_growth_pct") is not None else None,
-            "eps_usd": round(eps_usd, 2) if eps_usd is not None else None,
-            "eps_growth_pct": round(src["eps_growth_pct"], 2) if src.get("eps_growth_pct") is not None else None,
-            "analysts": src.get("eps_analysts") or src.get("rev_analysts"),
-            "implied_price": implied_price,
-            "upside_pct": upside_pct,
-        })
-
-    skip_reason = ""
-    if not any_target_ok:
-        if not has_any_eps or has_neg_eps:
-            skip_reason = "컨센서스 EPS 추정치 미제공(또는 적자 전망)으로 예상 주가 산출 생략"
-        elif base_multiple is None:
-            skip_reason = "과거 5년 중앙값 PER 미확인으로 예상 주가 산출 생략"
-        else:
-            skip_reason = "유효한 컨센서스 EPS 추정치 부족으로 예상 주가 산출 생략"
-
-    return {
-        "ticker": ticker,
-        "available": bool(raw_est.get("available", False)),
-        "unit_mismatch": False,
-        "source_currency": src_ccy,
-        "fx_converted": fx_converted,
-        "fx_rate_to_usd": round(fx_rate, 4),
-        "adr_scale_applied": float(adr_scale),
-        "current_price": round(curr_close_f, 2) if curr_close_f is not None else None,
-        "raw_per_5y_median": round(raw_per_5y_f, 2) if raw_per_5y_f is not None else None,
-        "base_multiple": round(base_multiple, 2) if base_multiple is not None else None,
-        "is_capped_at_45": is_capped,
-        "can_estimate_price": any_target_ok,
-        "skip_reason": skip_reason,
-        "periods": periods_out,
-    }
 
 
 def fetch_consensus_estimates(

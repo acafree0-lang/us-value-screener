@@ -23,11 +23,40 @@ if ENV_PATH.exists():
     load_dotenv(dotenv_path=ENV_PATH, override=False)
 
 
+_PLACEHOLDER_EXACT: set[str] = {
+    "your_fred_api_key_here",
+    "your_gemini_api_key_here",
+    "your_email@example.com",
+    "your name your_email@example.com",
+    "ghp_your_github_personal_access_token_here",
+}
+
+
+def _clean_secret_value(raw_val: Any) -> str | None:
+    """Strip quotes/whitespace and reject `.env.example` placeholder strings."""
+    if raw_val is None or isinstance(raw_val, Mapping):
+        return None
+    cleaned = str(raw_val).strip().strip("\"'").strip()
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if (
+        low in _PLACEHOLDER_EXACT
+        or low.startswith("your_")
+        or low.startswith("ghp_your_")
+        or "your_email@example.com" in low
+        or (low.startswith("your ") and "example.com" in low)
+        or (low.endswith("_here") and "your_" in low)
+    ):
+        return None
+    return cleaned
+
+
 def get_secret(key: str, default: str | None = None) -> str | None:
     """Retrieve secret from environment variables (.env) first, then Streamlit st.secrets (top-level or nested)."""
-    env_val = os.getenv(key)
-    if env_val is not None and env_val.strip():
-        return env_val.strip()
+    env_clean = _clean_secret_value(os.getenv(key))
+    if env_clean is not None:
+        return env_clean
 
     try:
         import streamlit as st
@@ -36,15 +65,15 @@ def get_secret(key: str, default: str | None = None) -> str | None:
         if secrets is not None:
             # 1) Top-level key in Streamlit Cloud Secrets (recommended)
             if key in secrets:
-                secret_val = secrets[key]
-                if secret_val is not None and not isinstance(secret_val, Mapping) and str(secret_val).strip():
-                    return str(secret_val).strip()
+                top_clean = _clean_secret_value(secrets[key])
+                if top_clean is not None:
+                    return top_clean
             # 2) Nested TOML section fallback (e.g., [api_keys] / [secrets])
             for section_val in secrets.values():
                 if isinstance(section_val, Mapping) and key in section_val:
-                    nested_val = section_val[key]
-                    if nested_val is not None and str(nested_val).strip():
-                        return str(nested_val).strip()
+                    nested_clean = _clean_secret_value(section_val[key])
+                    if nested_clean is not None:
+                        return nested_clean
     except Exception:
         # Outside `streamlit run` or when secrets.toml does not exist
         pass
@@ -262,6 +291,9 @@ DEFAULT_CATEGORY_WEIGHTS: dict[str, int] = {
     "timing": 20,
 }
 
+# NOTE: The sub-weight dictionaries below serve as the canonical specification reference
+# matching the continuous piecewise interpolation caps implemented in `scorer.py` (SPEC.md Section 4).
+# Update `scorer.py` interpolation functions in tandem if sub-item point allocations ever change.
 # 1. Quality & Earnings Trend (40 pts total)
 STANDARD_QUALITY_WEIGHTS: dict[str, int] = {
     "sector_margin_advantage": 6,   # Sector-relative Gross & Operating Margin advantage
@@ -305,6 +337,13 @@ TIMING_WEIGHTS: dict[str, int] = {
     "sma_200_proximity": 10,
     "bb40_pct_b": 10,
 }
+
+assert sum(DEFAULT_CATEGORY_WEIGHTS.values()) == 100
+assert sum(STANDARD_QUALITY_WEIGHTS.values()) == DEFAULT_CATEGORY_WEIGHTS["quality"]
+assert sum(FINANCIAL_QUALITY_WEIGHTS.values()) == DEFAULT_CATEGORY_WEIGHTS["quality"]
+assert sum(STANDARD_VALUATION_WEIGHTS.values()) == DEFAULT_CATEGORY_WEIGHTS["valuation"]
+assert sum(FINANCIAL_VALUATION_WEIGHTS.values()) == DEFAULT_CATEGORY_WEIGHTS["valuation"]
+assert sum(TIMING_WEIGHTS.values()) == DEFAULT_CATEGORY_WEIGHTS["timing"]
 
 # Technical Indicator Parameters
 SMA_WINDOW: int = 200

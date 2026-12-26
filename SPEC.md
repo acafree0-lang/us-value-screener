@@ -6,7 +6,7 @@
   - Deduplicate overlapping tickers.
   - Consolidate dual-class shares of the same company (`GOOGL` and `GOOG` -> keep `GOOGL` only).
   - Normalize ticker formats across sources (`BRK.B` -> `BRK-B`).
-  - Expected unique universe size: ~42 to 46 stocks, plus user-defined custom watchlist tickers from the sidebar.
+  - Expected unique universe size: ~42 to 46 stocks, plus temporary outside-universe analysis tickers entered in the sidebar (`+ 분석 티커 수동 추가 (유니버스 외)`) and persistent cloud-synced `⭐ 관심종목` tickers (`watchlist_store.py`).
 
 ## 2. Directory Structure
 ```text
@@ -40,7 +40,7 @@ us-value-screener/
    - Use `finvizfinance.screener.overview.Overview()`, `Valuation()`, `Financial()`, and `Performance()` with `filters_dict={'Index': 'S&P 500'}` and `{'Index': 'NASDAQ 100'}`, ordered by Market Cap descending, to dynamically extract Top 30 unique companies per index AND retrieve snapshot metrics in minimal HTTP calls.
    - Maintain a hardcoded fallback list of S&P 500 Top 30 + Nasdaq-100 Top 30 tickers in `config.py` in case Finviz rate-limits.
 3. **Price & Technical Batching (`yfinance`)**:
-   - Fetch 5-year daily OHLCV for all ~45 tickers using batch `yf.download(..., period="5y", group_by="ticker", threads=True)`.
+   - Fetch 5-year daily OHLCV for all ~45 universe tickers + `^GSPC` using batch `yf.download(..., period="5y", group_by="ticker", threads=True)` in `stock_engine.py` (while 2-year daily series for `^MOVE`, `^VIX`, `^GSPC`, and `^SKEW` are batch-downloaded in `macro_engine.py`).
    - Compute `SMA_200`, `SMA_200_diff_pct`, and **Bollinger Bands (window=40, num_std=2)**: `BB40_mid`, `BB40_upper`, `BB40_lower`, and `%B = (Close - BB40_lower) / (BB40_upper - BB40_lower)`.
 4. **5-Year & 1-Year Historical Valuation Medians (No Web Scraping)**:
    - Combine quarterly TTM EPS, TTM EBITDA, TTM FCF, Book Value, Net Debt, and Shares Outstanding with 5-year daily Close prices using `pandas.merge_asof` (backward match by quarter end + 45-day filing lag to prevent look-ahead bias).
@@ -75,12 +75,13 @@ us-value-screener/
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
    - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v6:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
    - Injects **both 30-day and 90-day** price vs forward EPS changes, 7-way divergence verdicts, 30d up/down analyst counts, 30d upgrades/downgrades, and 5-day price spike `lag_warning` so cached AI reports stay consistent regardless of the UI `[30일 기준 | 90일 기준]` toggle.
-7. **2-Tier SQLite Caching (`db_cache.py`)**:
-   - Store serialized DataFrames/JSON in local `screener_cache.db`.
-   - TTL: SEC/Quarterly Financials = **7 days**; Daily Prices, Finviz Snapshots, Macro Indicators, On-Demand Estimate Revisions & `data-history` CSV = **12 hours** (with `[🔄 실시간 데이터 강제 새로고침]` button in Streamlit sidebar).
+7. **2-Tier SQLite Caching & Smart Refresh (`db_cache.py`)**:
+   - Store serialized DataFrames/JSON in local `screener_cache.db` (expired entries are automatically purged once per new Streamlit session via `clear_expired()`).
+   - TTL: SEC/Quarterly Financials = **7 days**; Gemini AI Reports = **24 hours**; Daily Prices, Finviz Snapshots, Macro Indicators, On-Demand Estimate Revisions, News & `data-history` CSV = **12 hours**.
+   - **Smart Refresh**: Clicking `[🔄 실시간 데이터 강제 새로고침]` refreshes all 12-hour daily caches (`macro:`, `universe:`, `prices:`, `fx:`, `earnings:`, `estimates:`, `news:`) and re-syncs remote `watchlist.json` while preserving 7-day SEC financials and 24-hour AI reports by default; checking `"재무제표(7일)·AI 진단(24시간) 캐시까지 전체 초기화"` executes a full `clear_all_cache()` reset.
 8. **2-Stage Hybrid Price-vs-Forward-Estimate Divergence Engine (`stock_engine.py` + `data-history` Branch)**:
    - **Stage 1 (Immediate On-Demand `yfinance` Engine)**:
-     - Triggered on-demand only for the selected ticker in `종목 상세` (cached 12h under `estimates:rev_v1:<TICKER>`), keeping initial 45-stock dashboard load fast and keeping `scorer.py` 100-pt scores/grades immutable.
+     - Triggered on-demand only for the selected ticker in `종목 상세` (cached 12h under `estimates:rev_v2:<TICKER>`), keeping initial 45-stock dashboard load fast and keeping `scorer.py` 100-pt scores/grades immutable.
      - Extracts `eps_trend` (`0q`, `+1q`, `0y`, `+1y`: `current`, `7/30/60/90daysAgo`), `eps_revisions` (7d/30d up & down counts, `tot30`, `down_ratio`), `earnings_estimate` & `revenue_estimate` (growth normalized against implied YoY % so neither hyper-growth ratios `>1.0` nor percent feeds distort by 100×), and UTC-normalized 30-day `upgrades_downgrades` (up to 5 items).
      - **Dual-Class & FX/ADR Guards**: Converts non-USD estimates (e.g., `EUR` for `ASML`) to `USD`, calibrates multi-share ADR ratios, and detects Class A/B unit contamination (`implied_pe < 1.0` or extreme mismatch vs snapshot `Fwd_PER`) to safely skip target price & divergence with `"컨센서스 단위 불일치/미제공"`.
      - **Calendar-Day Backward `asof` Matching & Zero/Sign-Flip Defense**: Matches `t0 - N days` (`N in [90, 60, 30, 7]`) to the exact or preceding trading close; handles `|E_-W| < 0.05` or sign flips as `흑자전환` / `적자전환 (+$X.XX)`.
@@ -124,10 +125,10 @@ us-value-screener/
 
 ## 5. Streamlit Fintech 3-View UI Layout (`app.py`)
 - **Global UI System**:
-  - `US Mega-Cap Screener` header with data timestamp and 1-click **`st.segmented_control`** (folder-tab styled) navigation bar: **`시그널 보드` | `종목 상세` | `밸류·마진 비교`** (`st.session_state["active_view"]` & `["selected_ticker"]` synced).
-  - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF export polish, and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`).
+  - `US Mega-Cap Screener` header with data timestamp and 1-click **physical paper folder-tab navigation rail** (`st.container(key="folder_tabs_rail")` with 3 `st.button` tabs): **`01 시그널 보드` | `02 종목 상세` | `03 밸류·마진 비교`** (`st.session_state["active_view"]` & `["selected_ticker"]` synced).
+  - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF print polish (page-break protection across `.uv-card`, `.macro-card`, stock cards, detail summary cards, and standalone AI cards), and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`).
   - **State-Split `st.expander` Collapse & Tooltip Protection**: Expander collapse/expand height transitions are disabled (`transition: none !important; animation: none !important; height: auto !important;`), closed/mid-collapse `[data-testid="stExpanderDetails"][inert]` and `details:not([open])` enforce `display: none !important; overflow: hidden !important;` so collapsing cards/Plotly charts never overlap lower sections, while fully open `details[open]` allows `overflow: visible !important;` with downward tooltips (`.uv-tip-bottom`) on first-row elements so tooltips never collide with `<summary>`.
-- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, `+ 분석 티커 수동 추가 (유니버스 외)` input, scoring category weight sliders (dynamically recomputing all scores and `Score_Breakdown`), and `[📄 전체 리포트 PDF 생성]` export panel.
+- **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]` button with optional `"재무제표(7일)·AI 진단(24시간) 캐시까지 전체 초기화"` checkbox, `+ 분석 티커 수동 추가 (유니버스 외)` input, and scoring category weight sliders (dynamically scaling `Total_Score`, `Quality/Valuation/Timing_Score`, effective `/max` denominators, and `Score_Breakdown` with a `"⚖️ 가중치 환산 적용 중"` badge while keeping the `55/80` `Fundamental_Score` safety-margin gate invariant).
 - **View-Scoped Macro UI & Shared Backend State**:
   - **UI Restricted to `01 시그널 보드` Only**: The **오늘의 투자 전략** top banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `50%` / `30~50%` / `0%`, 1-line guidance, hover trigger explanation), 10-chip **mini traffic-light strip**, and `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`) are grouped inside a dedicated Market Environment Zone container (`.st-key-market_env_zone`) and rendered **exclusively on `01 시그널 보드`** (hidden on `02 종목 상세` and `03 밸류·마진 비교`).
   - **Unified Tier-1 & Tier-2 Right-Side Header Pills (`resolve_tier_header_badges`)**:
@@ -158,5 +159,5 @@ us-value-screener/
   - **Standalone Bottom `🤖 Gemini AI 심층 진단` Card**: Placed **outside** `06 최신 뉴스` at the very bottom as an independent accent-bordered card (`standalone_ai_card_*`). Preserves on-demand `gemini-4-neon` execution (`max_output_tokens=8192`) and 24-hour SQLite cache (`ai_report:v6:`): immediately renders cached 5-part markdown report + `[🔄 AI 진단 재생성]` button when cached, or displays `[🤖 Gemini AI 심층 진단 실행]` when uncached.
 - **View 3 — `밸류·마진 비교` (Scoreboard & Sector Health Heatmap)**:
   - No top macro banner; opens directly into **`[종합 점수 보드 | 섹터별 밸류·마진 비교]`** mode switch, **`⭐ 관심종목만 보기` toggle**, Sector/Index/Track filters, `★` watchlist prefix in table ticker columns, and CSV download.
-  - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 할인율(%) < 0` (undervalued) with theme-safe emerald/coral RGBA fills.
+  - Heatmap mode highlights `Gross ≥ 40%`, `Op ≥ 20%`, `Profit ≥ 10%` (Pure Financials: `ROE·Profit`), and `5Y PER 괴리율(%) < 0` (negative = historically undervalued vs 5Y median PER; positive = premium) with theme-safe emerald/coral RGBA fills.
   - Every column includes `st.column_config` `help` tooltips, row-click navigation opens `종목 상세`, and full column interpretation guide sits in a collapsible expander.

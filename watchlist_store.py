@@ -25,6 +25,7 @@ import requests
 from config import (
     BASE_DIR,
     ESTIMATE_HISTORY_BRANCH,
+    WATCHLIST_JSON_RELPATH,
     get_github_repo,
     get_github_token,
     normalize_ticker,
@@ -33,7 +34,7 @@ from config import (
 logger = logging.getLogger(__name__)
 
 WATCHLIST_BRANCH: str = ESTIMATE_HISTORY_BRANCH  # "data-history"
-WATCHLIST_REMOTE_PATH: str = "data/watchlist.json"
+WATCHLIST_REMOTE_PATH: str = WATCHLIST_JSON_RELPATH
 LOCAL_WATCHLIST_PATH: Path = BASE_DIR / "data" / "local_watchlist.json"
 WATCHLIST_COMMIT_MESSAGE: str = "chore(watchlist): sync watchlist [skip ci]"
 GITHUB_API_BASE: str = "https://api.github.com"

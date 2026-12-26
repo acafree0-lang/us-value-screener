@@ -204,6 +204,27 @@ class SQLiteCacheManager:
             conn.commit()
             return cursor.rowcount
 
+    def clear_prefixes(self, prefixes: tuple[str, ...] | list[str]) -> int:
+        """Delete all cached entries whose key starts with any of `prefixes` (used for Smart Refresh)."""
+        clean_prefixes = [str(p) for p in prefixes if p]
+        if not clean_prefixes:
+            return 0
+        deleted_total = 0
+        with self._lock, self._connect() as conn:
+            for pref in clean_prefixes:
+                escaped = pref.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                cursor = conn.execute(
+                    "DELETE FROM kv_cache WHERE cache_key LIKE ? ESCAPE '\\'",
+                    (f"{escaped}%",),
+                )
+                deleted_total += max(0, int(cursor.rowcount or 0))
+            conn.commit()
+        return deleted_total
+
+    def clear_daily(self) -> int:
+        """Purge 12-hour daily cache prefixes while preserving 7-day financials and 24-hour AI reports."""
+        return self.clear_prefixes(DAILY_CACHE_PREFIXES)
+
     def clear_all(self) -> int:
         """Force-reset the entire cache database (for sidebar '[🔄 데이터 강제 새로고침]')."""
         with self._lock, self._connect() as conn:
@@ -237,7 +258,16 @@ class SQLiteCacheManager:
         }
 
 
-# Default module-level singleton instance & helper wrappers
+DAILY_CACHE_PREFIXES: tuple[str, ...] = (
+    "macro:",
+    "universe:",
+    "prices:",
+    "fx:",
+    "earnings:",
+    "estimates:",
+    "news:",
+)
+
 default_cache = SQLiteCacheManager()
 
 
@@ -259,6 +289,10 @@ def delete_cache(key: str) -> bool:
 
 def clear_all_cache() -> int:
     return default_cache.clear_all()
+
+
+def clear_daily_caches() -> int:
+    return default_cache.clear_daily()
 
 
 def clear_expired_cache() -> int:

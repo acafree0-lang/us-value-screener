@@ -23,8 +23,6 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MODEL_DISCOVERY_VERSION: int = 3
-PROMPT_SCHEMA_VERSION: int = 6
 AI_CACHE_PREFIX = "ai_report:v6:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
 
@@ -140,11 +138,6 @@ def _build_genai_client(api_key: str, timeout_ms: int = 60_000) -> genai.Client:
     except Exception:
         pass
     return genai.Client(api_key=api_key)
-
-
-def reset_unavailable_models() -> None:
-    """Backward-compatible no-op (model selection is fixed to `GEMINI_MODEL_NAME`)."""
-    return None
 
 
 def get_gemini_status_summary(cache: SQLiteCacheManager | None = None) -> dict[str, Any]:

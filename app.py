@@ -62,14 +62,13 @@ from ai_analyst import (
     fetch_ticker_news,
     get_cached_ai_report,
     get_gemini_status_summary,
-    reset_unavailable_models,
 )
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
 )
-from db_cache import clear_all_cache, default_cache
-from macro_engine import get_macro_dashboard, resolve_tier_header_badges
+from db_cache import clear_all_cache, clear_daily_caches, default_cache
+from macro_engine import resolve_tier_header_badges
 from scorer import (
     build_score_breakdown,
     classify_bento_bucket,
@@ -127,8 +126,6 @@ CUSTOM_CSS = """
     /* Tabular Numerals for Crisp Vertical Alignment */
     .uv-num,
     .macro-val,
-    .bento-count,
-    .m-kv-val,
     .pick-score,
     .pick-grid,
     .target-box,
@@ -478,20 +475,17 @@ CUSTOM_CSS = """
         font-variant-numeric: tabular-nums;
         box-sizing: border-box;
     }
-    .tier-pill-green,
-    .gate-badge-green {
+    .tier-pill-green {
         background: rgba(16, 185, 129, 0.16);
         border: 1.5px solid #10b981;
         color: var(--text-color) !important;
     }
-    .tier-pill-yellow,
-    .gate-badge-yellow {
+    .tier-pill-yellow {
         background: rgba(245, 158, 11, 0.17);
         border: 1.5px solid #f59e0b;
         color: var(--text-color) !important;
     }
-    .tier-pill-red,
-    .gate-badge-red {
+    .tier-pill-red {
         background: rgba(239, 68, 68, 0.16);
         border: 1.5px solid #ef4444;
         color: var(--text-color) !important;
@@ -507,8 +501,7 @@ CUSTOM_CSS = """
         color: var(--text-color) !important;
     }
     .tier-pill-purple,
-    .tier-pill-turn,
-    .gate-badge-turn {
+    .tier-pill-turn {
         background: rgba(139, 92, 246, 0.17);
         border: 1.5px solid #8b5cf6;
         color: var(--text-color) !important;
@@ -769,14 +762,6 @@ CUSTOM_CSS = """
         }
     }
 
-    /* Top Header Meta (legacy fallback) */
-    .app-meta-line {
-        font-size: 0.82rem;
-        color: var(--text-color);
-        opacity: 0.78;
-        margin-top: 2px;
-    }
-
     /* Theme-Adaptive Top Strategy Wide Banner */
     .action-banner {
         border-radius: 14px;
@@ -857,88 +842,6 @@ CUSTOM_CSS = """
     .strip-name { opacity: 0.88; }
     .strip-val { font-weight: 800; }
 
-    /* Bento Summary Grid (5-Stage Distribution Tiles + Market Mini Panel) */
-    .bento-tiles {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
-        gap: 8px;
-        overflow: visible !important;
-    }
-    .bento-tile {
-        border-radius: 12px;
-        padding: 12px 10px;
-        border: 1px solid rgba(148, 163, 184, 0.28);
-        background: rgba(148, 163, 184, 0.08);
-        color: var(--text-color);
-        display: flex;
-        flex-direction: column;
-        justify-content: space-between;
-        min-height: 112px;
-        width: 100%;
-        min-width: 0;
-        box-sizing: border-box;
-        transition: transform 0.12s ease, border-color 0.12s ease;
-    }
-    .bento-tile:hover { transform: translateY(-2px); }
-    .bento-green { background: rgba(16, 185, 129, 0.13); border-color: rgba(16, 185, 129, 0.42); }
-    .bento-mint { background: rgba(14, 165, 233, 0.12); border-color: rgba(14, 165, 233, 0.40); }
-    .bento-gray { background: rgba(148, 163, 184, 0.11); border-color: rgba(148, 163, 184, 0.34); }
-    .bento-amber { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.44); }
-    .bento-coral { background: rgba(244, 63, 94, 0.13); border-color: rgba(244, 63, 94, 0.42); }
-    .bento-top {
-        font-size: 0.72rem;
-        font-weight: 600;
-        color: var(--text-color);
-        opacity: 0.78;
-        line-height: 1.3;
-        word-break: keep-all;
-        overflow-wrap: break-word;
-    }
-    .bento-name {
-        font-size: 0.85rem;
-        font-weight: 800;
-        color: var(--text-color);
-        margin: 6px 0;
-        line-height: 1.28;
-        word-break: keep-all;
-        overflow-wrap: break-word;
-    }
-    .bento-count {
-        font-size: 1.15rem;
-        font-weight: 800;
-        color: var(--text-color);
-        line-height: 1.2;
-    }
-    .bento-unit {
-        font-size: 0.76rem;
-        font-weight: 600;
-        opacity: 0.78;
-        margin-left: 2px;
-    }
-    .m-kv-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        gap: 10px;
-        padding: 6px 0;
-        border-bottom: 1px dashed rgba(148, 163, 184, 0.24);
-        font-size: 0.83rem;
-        color: var(--text-color);
-    }
-    .m-kv-row:last-child { border-bottom: none; padding-bottom: 0; }
-    .m-kv-label {
-        opacity: 0.82;
-        font-weight: 600;
-        word-break: keep-all;
-        min-width: 0;
-    }
-    .m-kv-val {
-        font-weight: 800;
-        white-space: nowrap;
-        flex-shrink: 0;
-        text-align: right;
-    }
-
     /* Theme-Adaptive Macro & Timing Detail Cards */
     .macro-card {
         background: var(--secondary-background-color);
@@ -1018,28 +921,6 @@ CUSTOM_CSS = """
     }
 
     /* Badges & Chips */
-    .chip-warn {
-        display: inline-block;
-        padding: 2px 9px;
-        border-radius: 999px;
-        font-size: 0.76rem;
-        font-weight: 650;
-        margin: 3px 5px 0 0;
-        background: rgba(244, 63, 94, 0.14);
-        color: var(--text-color);
-        border: 1px solid rgba(244, 63, 94, 0.40);
-    }
-    .chip-btm {
-        display: inline-block;
-        padding: 2px 9px;
-        border-radius: 999px;
-        font-size: 0.76rem;
-        font-weight: 650;
-        margin: 3px 5px 0 0;
-        background: rgba(59, 130, 246, 0.14);
-        color: var(--text-color);
-        border: 1px solid rgba(59, 130, 246, 0.40);
-    }
     .chip-tag {
         display: inline-block;
         padding: 2px 9px;
@@ -1064,7 +945,6 @@ CUSTOM_CSS = """
     }
 
     /* Theme-Adaptive Stock Pick Cards & Unified Container Cards */
-    .pick-card,
     [class*="st-key-pcard_"] {
         box-sizing: border-box;
         overflow: visible !important;
@@ -1075,12 +955,10 @@ CUSTOM_CSS = """
         background: var(--secondary-background-color);
         color: var(--text-color);
     }
-    .pick-card-buy,
     [class*="st-key-pcard_buy_"] {
         border-top: 4px solid #10b981 !important;
         background: rgba(16, 185, 129, 0.06) !important;
     }
-    .pick-card-watch,
     [class*="st-key-pcard_watch_"] {
         border-top: 4px solid #3b82f6 !important;
         background: rgba(59, 130, 246, 0.06) !important;
@@ -1089,7 +967,6 @@ CUSTOM_CSS = """
         border-top: 4px solid #f59e0b !important;
         background: rgba(245, 158, 11, 0.055) !important;
     }
-    .pick-card-custom,
     [class*="st-key-pcard_custom_"] {
         border-top: 4px solid #8b5cf6 !important;
         background: rgba(139, 92, 246, 0.06) !important;
@@ -1288,21 +1165,6 @@ CUSTOM_CSS = """
         border: 1px solid rgba(59, 130, 246, 0.38);
         font-variant-numeric: tabular-nums;
     }
-    .step3-wl-bar {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 6px;
-        padding: 7px 12px;
-        margin: 0 0 12px 0;
-        border-radius: 11px;
-        background: rgba(245, 158, 11, 0.07);
-        border: 1px solid rgba(245, 158, 11, 0.28);
-        font-size: 0.78rem;
-        font-weight: 750;
-        color: var(--text-color);
-    }
-
     /* View 2: Detail Control Header Card & Bottom Standalone Gemini AI Card */
     .st-key-detail_top_ctrl_card {
         box-sizing: border-box;
@@ -1318,8 +1180,6 @@ CUSTOM_CSS = """
         padding-left: 10px !important;
         padding-right: 10px !important;
     }
-    .sb-row:hover,
-    .sb-row:focus-within,
     .bd-row:hover,
     .bd-row:focus-within,
     .snap-tile:hover,
@@ -1606,88 +1466,7 @@ CUSTOM_CSS = """
         line-height: 1.35;
     }
 
-    /* Step B: Stock Detail View (01 -> 02 -> 03 -> 05) Fintech Components */
-    .sec-anchor {
-        display: block;
-        position: relative;
-        top: -12px;
-        scroll-margin-top: 76px;
-        visibility: hidden;
-        height: 0;
-    }
-    .sec-jump-bar {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 6px;
-        align-items: center;
-        margin: 2px 0 12px 0;
-    }
-    .sec-jump-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        padding: 4px 11px;
-        border-radius: 999px;
-        font-size: 0.77rem;
-        font-weight: 700;
-        text-decoration: none !important;
-        color: var(--text-color) !important;
-        background: var(--secondary-background-color);
-        border: 1px solid rgba(148, 163, 184, 0.30);
-        transition: border-color 0.12s ease, background 0.12s ease;
-    }
-    .sec-jump-pill:hover {
-        border-color: rgba(59, 130, 246, 0.65);
-        background: rgba(59, 130, 246, 0.12);
-    }
-    .sec-jump-num {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 0.71rem;
-        font-weight: 800;
-        opacity: 0.75;
-    }
-    .step-sec-head {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 8px;
-        margin: 18px 0 10px 0;
-        padding-bottom: 6px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.24);
-    }
-    .step-sec-title {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        font-size: 1.06rem;
-        font-weight: 800;
-        color: var(--text-color);
-        letter-spacing: -0.015em;
-    }
-    .step-num-badge {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        min-width: 28px;
-        height: 22px;
-        padding: 0 7px;
-        border-radius: 7px;
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-        font-size: 0.74rem;
-        font-weight: 800;
-        color: var(--text-color);
-        background: rgba(59, 130, 246, 0.16);
-        border: 1px solid rgba(59, 130, 246, 0.36);
-    }
-    .det-head-row {
-        display: flex;
-        flex-wrap: wrap;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 10px;
-        margin-bottom: 12px;
-    }
+    /* Stock Detail View (01 ~ 06) Fintech Components */
     .det-ticker {
         font-size: 1.48rem;
         font-weight: 850;
@@ -1785,7 +1564,6 @@ CUSTOM_CSS = """
     }
     .txt-pos { color: #10b981 !important; opacity: 1 !important; }
     .txt-neg { color: #f43f5e !important; opacity: 1 !important; }
-    .txt-warn { color: #f59e0b !important; opacity: 1 !important; }
 
     /* 5-Stage Horizontal Position Gauge */
     .pos-gauge-wrap {
@@ -2254,9 +2032,6 @@ CUSTOM_CSS = """
     }
 
     @media (max-width: 980px) {
-        .bento-tiles {
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-        }
         .snap-grid-4,
         .mq-grid-4,
         .rev-kpi-grid {
@@ -2281,13 +2056,6 @@ CUSTOM_CSS = """
         .masthead-eyebrow {
             white-space: normal !important;
         }
-        .sec-jump-bar {
-            gap: 5px;
-        }
-        .sec-jump-pill {
-            font-size: 0.72rem;
-            padding: 3px 9px;
-        }
         .snap-grid-4,
         .mq-grid-4,
         .mq-grid-3,
@@ -2302,10 +2070,6 @@ CUSTOM_CSS = """
         .bd-raw {
             display: none;
         }
-        .fin-ctrl-bar [data-testid="stButtonGroup"] {
-            justify-content: flex-start !important;
-            flex-wrap: wrap !important;
-        }
     }
 
     /* Clean Browser PDF / Print Compatibility */
@@ -2313,7 +2077,6 @@ CUSTOM_CSS = """
         [data-testid="stSidebar"],
         [data-testid="stToolbar"],
         [data-testid="stDecoration"],
-        .sec-jump-bar,
         button {
             display: none !important;
         }
@@ -2330,6 +2093,10 @@ CUSTOM_CSS = """
             display: none !important;
         }
         .uv-card,
+        .macro-card,
+        [class*="st-key-pcard_"],
+        [class*="st-key-det_summary_card_"],
+        [class*="st-key-standalone_ai_card_"],
         .action-banner,
         .st-timing-wrap,
         .rev-verdict-bar,
@@ -2356,19 +2123,20 @@ st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 def load_core_screener_data(
     custom_tickers_str: str,
     force_flag: int,
-    schema_ver: str = "step_c_v1",
+    full_force: bool = False,
+    schema_ver: str = "step_c_v2",
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
     """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
-    _ = schema_ver
-    do_force = force_flag > 0 and st.session_state.get("_trigger_hard_refresh", False)
+    _ = (force_flag, schema_ver)
+    do_full = bool(full_force)
     _, universe_df = build_universe(
         custom_tickers=custom_tickers_str,
         top_n=30,
-        force_refresh=do_force,
+        force_refresh=do_full,
     )
     metrics_df, histories = build_universe_dataset(
         universe_df=universe_df,
-        force_refresh=do_force,
+        force_refresh=do_full,
     )
     return metrics_df, histories
 
@@ -2611,10 +2379,11 @@ def build_earnings_trend_chart(
     fig.update_layout(
         autosize=True,
         height=800,
-        template="plotly_white",
         barmode="group",
         hovermode="x unified",
         margin=dict(l=55, r=55, t=112, b=45),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -2655,7 +2424,7 @@ def build_valuation_band_chart(
 
     if val_ts_df is None or val_ts_df.empty:
         fig.add_annotation(text="밸류에이션 시계열 데이터가 부족합니다.", showarrow=False, font=dict(size=14))
-        fig.update_layout(height=580, template="plotly_white")
+        fig.update_layout(height=580, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
         return fig
 
     ts = val_ts_df.copy().sort_values("Date")
@@ -2723,11 +2492,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(per_1y),
             line_dash="dot",
-            line_color="#eab308",
+            line_color="#d97706",
             line_width=2.1,
             annotation_text=f"<b>1Y 중앙 PER {float(per_1y):.1f}x</b>",
             annotation_position="bottom left",
-            annotation_font=dict(color="#eab308", size=12),
+            annotation_font=dict(color="#d97706", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=1,
@@ -2782,11 +2551,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(second_1y_med),
             line_dash="dot",
-            line_color="#eab308",
+            line_color="#d97706",
             line_width=2.1,
             annotation_text=f"<b>1Y 중앙 {float(second_1y_med):.1f}x</b>",
             annotation_position="bottom left",
-            annotation_font=dict(color="#eab308", size=12),
+            annotation_font=dict(color="#d97706", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=2,
@@ -2811,9 +2580,9 @@ def build_valuation_band_chart(
         go.Scatter(
             x=[None],
             y=[None],
-            name="1년 중앙값 기준선 (노란 점선)",
+            name="1년 중앙값 기준선 (앰버 점선)",
             mode="lines",
-            line=dict(color="#eab308", width=2.1, dash="dot"),
+            line=dict(color="#d97706", width=2.1, dash="dot"),
         ),
         row=1,
         col=1,
@@ -2828,9 +2597,10 @@ def build_valuation_band_chart(
     fig.update_layout(
         autosize=True,
         height=700,
-        template="plotly_white",
         hovermode="x unified",
         margin=dict(l=55, r=55, t=108, b=45),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         legend=dict(
             orientation="h",
             yanchor="bottom",
@@ -2854,7 +2624,7 @@ def build_technical_entry_chart(
     fig = go.Figure()
     if price_df is None or price_df.empty:
         fig.add_annotation(text="주가 데이터가 없습니다.", showarrow=False)
-        fig.update_layout(height=560, template="plotly_white")
+        fig.update_layout(height=560, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
         return fig
 
     df = price_df.copy().sort_index()
@@ -2962,10 +2732,11 @@ def build_technical_entry_chart(
             y=0.96,
         ),
         height=640,
-        template="plotly_white",
         xaxis_rangeslider_visible=False,
         hovermode="x unified",
         margin=dict(l=55, r=45, t=90, b=82),
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
         legend=dict(
             orientation="h",
             yanchor="top",
@@ -3017,7 +2788,7 @@ def build_consensus_target_chart(consensus_data: dict[str, Any]) -> go.Figure:
 
     if len(values) <= 1:
         fig.add_annotation(text="산출 가능한 컨센서스 예상 주가가 없습니다.", showarrow=False)
-        fig.update_layout(height=280, template="plotly_white")
+        fig.update_layout(height=280, paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
         return fig
 
     y_max = max(values) * 1.28 if values else 100.0
@@ -3325,6 +3096,13 @@ def _fmt_mcap_smart(mcap_b: Any) -> str:
 # ---------------------------------------------------------------------------
 # Sidebar UI
 # ---------------------------------------------------------------------------
+if not st.session_state.get("_expired_cache_purged"):
+    try:
+        default_cache.clear_expired()
+    except Exception:
+        pass
+    st.session_state["_expired_cache_purged"] = True
+
 if "ai_reports" not in st.session_state:
     st.session_state["ai_reports"] = {}
 if "_force_counter" not in st.session_state:
@@ -3333,8 +3111,6 @@ if "_force_counter" not in st.session_state:
 VIEW_OPTIONS: list[str] = ["시그널 보드", "종목 상세", "밸류·마진 비교"]
 if "active_view" not in st.session_state or st.session_state["active_view"] not in VIEW_OPTIONS:
     st.session_state["active_view"] = "시그널 보드"
-if "nav_view_ctrl" not in st.session_state or st.session_state["nav_view_ctrl"] not in VIEW_OPTIONS:
-    st.session_state["nav_view_ctrl"] = st.session_state["active_view"]
 
 
 def _navigate_to_ticker(sym: str) -> None:
@@ -3342,7 +3118,6 @@ def _navigate_to_ticker(sym: str) -> None:
     st.session_state["selected_ticker"] = sym
     st.session_state["deep_dive_ticker_select"] = sym
     st.session_state["active_view"] = "종목 상세"
-    st.session_state["nav_view_ctrl"] = "종목 상세"
     if not st.session_state.get("detail_expand_all", False):
         st.session_state["_detail_exp_nonce"] = int(st.session_state.get("_detail_exp_nonce", 0)) + 1
 
@@ -3350,13 +3125,6 @@ def _navigate_to_ticker(sym: str) -> None:
 def _navigate_to_view(view_name: str) -> None:
     if view_name in VIEW_OPTIONS:
         st.session_state["active_view"] = view_name
-        st.session_state["nav_view_ctrl"] = view_name
-
-
-def _on_nav_view_change() -> None:
-    picked = st.session_state.get("nav_view_ctrl")
-    if picked in VIEW_OPTIONS:
-        st.session_state["active_view"] = picked
 
 
 def _on_detail_ticker_change() -> None:
@@ -3379,12 +3147,21 @@ def _clear_custom_tickers() -> None:
 
 with st.sidebar:
     st.markdown("## ⚙️ 스크리너 제어판")
+    full_cache_reset = st.checkbox(
+        "재무제표(7일)·AI 진단(24시간) 캐시까지 전체 초기화",
+        value=False,
+        key="full_cache_reset_chk",
+        help="기본값(해제)일 때는 주가·거시지표·컨센서스·뉴스(12시간 캐시)와 원격 관심종목만 빠르게 갱신합니다. 체크 시 7일 SEC 재무제표와 24시간 Gemini AI 진단 캐시까지 모두 초기화합니다.",
+    )
     if st.button("🔄 실시간 데이터 강제 새로고침", type="primary", width="stretch"):
-        clear_all_cache()
-        reset_unavailable_models()
+        if full_cache_reset:
+            clear_all_cache()
+            st.session_state["ai_reports"] = {}
+            st.session_state["_trigger_full_force"] = True
+        else:
+            clear_daily_caches()
+            st.session_state["_trigger_full_force"] = False
         st.cache_data.clear()
-        init_watchlist_session(force_refresh=True)
-        st.session_state["ai_reports"] = {}
         st.session_state["_force_counter"] += 1
         st.session_state["_trigger_hard_refresh"] = True
         st.rerun()
@@ -3419,8 +3196,9 @@ with st.sidebar:
 # ---------------------------------------------------------------------------
 # Load Persistent Watchlist + Macro + Stock Universe Data
 # ---------------------------------------------------------------------------
-hard_refresh_now = st.session_state.get("_trigger_hard_refresh", False)
-persistent_watchlist: list[str] = init_watchlist_session(force_refresh=bool(hard_refresh_now))
+hard_refresh_now = bool(st.session_state.get("_trigger_hard_refresh", False))
+full_force_now = bool(st.session_state.get("_trigger_full_force", False))
+persistent_watchlist: list[str] = init_watchlist_session(force_refresh=hard_refresh_now)
 persistent_wl_set: set[str] = set(persistent_watchlist)
 watchlist_sync_meta: dict[str, Any] = get_watchlist_meta()
 
@@ -3442,6 +3220,7 @@ with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터�
     metrics_df, histories_map = load_core_screener_data(
         custom_tickers_str=merged_extra_str,
         force_flag=st.session_state["_force_counter"],
+        full_force=full_force_now,
     )
     if not metrics_df.empty and "Index_Tag" in metrics_df.columns:
         st.session_state["_known_base_tickers"] = set(
@@ -3454,6 +3233,7 @@ with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터�
 
 if hard_refresh_now:
     st.session_state["_trigger_hard_refresh"] = False
+    st.session_state["_trigger_full_force"] = False
 
 user_watchlist = manual_custom_tickers
 user_watchlist_set = manual_custom_set
@@ -3484,7 +3264,6 @@ if _pending_tkr and _pending_tkr in valid_ticker_set:
     st.session_state["deep_dive_ticker_select"] = _pending_tkr
 if _pending_vw in VIEW_OPTIONS:
     st.session_state["active_view"] = _pending_vw
-    st.session_state["nav_view_ctrl"] = _pending_vw
 
 if user_watchlist:
     with sidebar_watchlist_box:
@@ -3551,69 +3330,32 @@ def _tip_html(
 
 
 def _compute_extra_price_stats(df: pd.DataFrame, histories: dict[str, dict[str, pd.DataFrame]]) -> pd.DataFrame:
-    """Attach 52W drawdown %, unified daily-bar YTD %, and PER 5Y premium % (negative = undervalued) from cached price_df."""
+    """Fast vectorized fallback ensuring `Display_YTD_Pct`, `High_52W_DD_Pct`, and `PER_5Y_Gap_Pct` exist without per-rerun 5Y loops."""
+    _ = histories
+    if df.empty:
+        return df
+    required = {"High_52W_DD_Pct", "Display_YTD_Pct", "PER_5Y_Gap_Pct", "Bento_Bucket"}
+    if required.issubset(df.columns):
+        return df
+
     out = df.copy()
-    dd_list: list[float] = []
-    ytd_list: list[float] = []
-    per_prem_list: list[float] = []
-
-    for _, row in out.iterrows():
-        sym = str(row.get("Ticker", ""))
-        p_df = (histories.get(sym) or {}).get("price_df", pd.DataFrame())
-        dd_52w = np.nan
-        daily_ytd = np.nan
-
-        if p_df is not None and not p_df.empty and "Close" in p_df.columns:
-            p_tail = p_df.tail(252)
-            close_s = pd.to_numeric(p_df["Close"], errors="coerce").dropna()
-            curr_c = float(close_s.iloc[-1]) if not close_s.empty else np.nan
-            high_col = p_tail["High"] if "High" in p_tail.columns else p_tail["Close"]
-            high_52w = pd.to_numeric(high_col, errors="coerce").max()
-            if pd.notna(curr_c) and pd.notna(high_52w) and float(high_52w) > 0:
-                dd_52w = round((float(curr_c) / float(high_52w) - 1.0) * 100.0, 2)
-
-            if not close_s.empty:
-                dt_idx = (
-                    pd.to_datetime(p_df.loc[close_s.index, "Date"], errors="coerce")
-                    if "Date" in p_df.columns
-                    else pd.to_datetime(close_s.index, errors="coerce")
-                )
-                valid_dt = ~pd.isna(dt_idx)
-                if valid_dt.any():
-                    c_dated = pd.Series(close_s.to_numpy()[valid_dt], index=pd.DatetimeIndex(dt_idx[valid_dt])).sort_index()
-                    last_yr = int(c_dated.index[-1].year)
-                    prev_yr = c_dated[c_dated.index.year < last_yr]
-                    if not prev_yr.empty:
-                        base_c = float(prev_yr.iloc[-1])
-                        if pd.notna(base_c) and base_c > 0 and pd.notna(curr_c):
-                            daily_ytd = round((float(curr_c) / base_c - 1.0) * 100.0, 2)
-
-        if pd.isna(daily_ytd):
-            fallback_ytd = pd.to_numeric(row.get("YTD_Return_Pct"), errors="coerce")
-            if pd.isna(fallback_ytd):
-                fallback_ytd = pd.to_numeric(row.get("Perf_YTD_Pct"), errors="coerce")
-            if pd.notna(fallback_ytd):
-                daily_ytd = round(float(fallback_ytd), 2)
-
-        dd_list.append(dd_52w)
-        ytd_list.append(daily_ytd)
-
-        # Convention for Value/Margin Comparison table: negative = historically cheaper than 5Y median
-        curr_pe = pd.to_numeric(row.get("Current_PER"), errors="coerce")
-        med_pe = pd.to_numeric(row.get("PER_5Y_Median"), errors="coerce")
-        if pd.notna(curr_pe) and pd.notna(med_pe) and float(curr_pe) > 0 and float(med_pe) > 0:
-            per_prem_list.append(round((float(curr_pe) / float(med_pe) - 1.0) * 100.0, 1))
-        else:
-            disc = pd.to_numeric(row.get("PER_5Y_Discount_Pct"), errors="coerce")
-            per_prem_list.append(round(-float(disc), 1) if pd.notna(disc) else np.nan)
-
-    out["High_52W_DD_Pct"] = dd_list
-    out["Display_YTD_Pct"] = ytd_list
-    out["YTD_Return_Pct"] = ytd_list
-    out["Perf_YTD_Pct"] = ytd_list
-    out["PER_5Y_Gap_Pct"] = per_prem_list
-    if "High_52W_Drawdown_Pct" not in out.columns:
-        out["High_52W_Drawdown_Pct"] = dd_list
+    if "High_52W_DD_Pct" not in out.columns:
+        out["High_52W_DD_Pct"] = pd.to_numeric(out.get("High_52W_Drawdown_Pct", np.nan), errors="coerce")
+    if "Display_YTD_Pct" not in out.columns:
+        ytd_s = pd.to_numeric(out.get("YTD_Return_Pct", np.nan), errors="coerce")
+        if ytd_s.isna().all():
+            ytd_s = pd.to_numeric(out.get("Perf_YTD_Pct", np.nan), errors="coerce")
+        out["Display_YTD_Pct"] = ytd_s
+    if "PER_5Y_Gap_Pct" not in out.columns:
+        curr_pe = pd.to_numeric(out.get("Current_PER", np.nan), errors="coerce")
+        med_pe = pd.to_numeric(out.get("PER_5Y_Median", np.nan), errors="coerce")
+        valid_pe = (curr_pe > 0) & (med_pe > 0)
+        disc_s = pd.to_numeric(out.get("PER_5Y_Discount_Pct", np.nan), errors="coerce")
+        out["PER_5Y_Gap_Pct"] = np.where(
+            valid_pe,
+            ((curr_pe / med_pe - 1.0) * 100.0).round(1),
+            (-disc_s).round(1),
+        )
     if "Bento_Bucket" not in out.columns:
         out["Bento_Bucket"] = [classify_bento_bucket(r) for _, r in out.iterrows()]
     return out
