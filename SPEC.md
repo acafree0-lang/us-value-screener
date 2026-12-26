@@ -125,10 +125,20 @@ us-value-screener/
 ## 5. Streamlit Fintech 3-View UI Layout (`app.py`)
 - **Global UI System**:
   - `US Mega-Cap Screener` header with data timestamp and 1-click **`st.segmented_control`** (folder-tab styled) navigation bar: **`시그널 보드` | `종목 상세` | `밸류·마진 비교`** (`st.session_state["active_view"]` & `["selected_ticker"]` synced).
-  - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF export polish, and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`, protected from clipping inside open expanders via `overflow: visible !important` and hover `z-index` elevation).
+  - Light/Dark theme-adaptive RGBA cards (`border-radius: 14px`), `tabular-nums` alignment, single-line HTML assembly (CommonMark-safe), mobile (`<= 640px`) responsive grid stacking, `@media print` browser PDF export polish, and global black hover tooltip (`.uv-tooltip`: `#111827` / `#F9FAFB`).
+  - **State-Split `st.expander` Collapse & Tooltip Protection**: Expander collapse/expand height transitions are disabled (`transition: none !important; animation: none !important; height: auto !important;`), closed/mid-collapse `[data-testid="stExpanderDetails"][inert]` and `details:not([open])` enforce `display: none !important; overflow: hidden !important;` so collapsing cards/Plotly charts never overlap lower sections, while fully open `details[open]` allows `overflow: visible !important;` with downward tooltips (`.uv-tip-bottom`) on first-row elements so tooltips never collide with `<summary>`.
 - **Sidebar**: `[🔄 실시간 데이터 강제 새로고침]`, `+ 분석 티커 수동 추가 (유니버스 외)` input, scoring category weight sliders (dynamically recomputing all scores and `Score_Breakdown`), and `[📄 전체 리포트 PDF 생성]` export panel.
 - **View-Scoped Macro UI & Shared Backend State**:
   - **UI Restricted to `01 시그널 보드` Only**: The **오늘의 투자 전략** top banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `50%` / `30~50%` / `0%`, 1-line guidance, hover trigger explanation), 10-chip **mini traffic-light strip**, and `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`) are grouped inside a dedicated Market Environment Zone container (`.st-key-market_env_zone`) and rendered **exclusively on `01 시그널 보드`** (hidden on `02 종목 상세` and `03 밸류·마진 비교`).
+  - **Unified Tier-1 & Tier-2 Right-Side Header Pills (`resolve_tier_header_badges`)**:
+    - Both **`🛡️ 1단계: 거시경제 점검`** and **`🎯 2단계: 시장 타이밍`** share identical left-title / right-pill header geometry (`.tier-header` + `.tier-pill`) with high Light/Dark contrast:
+      - *Tier-1 (`macro_status`)*: `🟢 Macro 안정 · 비중 100%` (`GREEN`) | `🟡 Macro 주의 · 비중 50%` (`YELLOW`) | `🔴 Macro 위험 · 신규 매수 중단` (`RED`), plus auxiliary `🌟 매크로 바닥 전환` pill alongside when `macro_bottom_turn == True`.
+      - *Tier-2 (`tactical_action` 5-priority 1:1 sync)*:
+        1. `BOTTOM_SCOUT` → `🟣 과매도 반등 · 소액 분할 (30~50%)`
+        2. `LOCK_DEFENSE` → `🔴 Macro 위험 구간 · 관망` (wins whenever Tier-1 is `RED` without #1, even if `VIX >= 20`)
+        3. `BUY_STEP_1~4` → `🔵 조정 진입 · 분할매수 {N}단계` (`N = 1~4`)
+        4. `OVERHEATED_CAUTION` → `🟠 단기 과열 · SKEW 경보 (매수 보류)`
+        5. `NORMAL_HOLD` → `🟢 타이밍 중립 · 목표 매수가 대기` (including `YELLOW` + `20 <= VIX < 25` Step-1 hold)
   - **Shared Backend Calculation**: `macro_engine` (`macro_dash`) runs globally across all 3 views so `02 종목 상세` recommended budget ratio guidance, `03 차트·단기시점` top-level alert override (`⛔ 상위 경보 우선`), and bottom `Gemini AI 심층 진단` prompt context remain 100% synchronized.
 - **View 1 — `시그널 보드` (Market Environment Zone + `STEP 03` Stock Recommendations & Persistent Watchlist)**:
   - **Top Zone (Tier 1·2 Market Environment)**: Contained inside `.st-key-market_env_zone` (`오늘의 투자 전략` banner + 10-chip mini traffic-light strip + collapsible 10-indicator detail grid), cleanly eliminating redundant top Bento summary cards for minimal first-screen scroll.

@@ -28,7 +28,7 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MACRO_CACHE_KEY = "macro:official_3tier_v4"
+MACRO_CACHE_KEY = "macro:official_3tier_v5"
 
 RISK_BADGE_MAP: dict[str, str] = {
     "GREEN": "🟢 안정",
@@ -746,8 +746,8 @@ def _eval_skew(s: pd.Series | None, vix_curr: float | None) -> dict[str, Any]:
     if vix_low and curr >= 150.0:
         risk = "ORANGE"
         tone = "ORANGE"
-        badge = "🟠 고점 급락 대비 경보"
-        note = f"VIX {vix_curr:.1f} 저변동성 속 SKEW 급등 — 기관의 급락 헤지 수요 급증"
+        badge = "🟠 SKEW 경보 (고점 주의)"
+        note = f"VIX {vix_curr:.1f} 저변동성 속 SKEW 경보 — 기관의 하방 헤지 수요 급증"
     elif vix_low and curr >= 140.0:
         risk = "YELLOW"
         tone = "YELLOW"
@@ -835,7 +835,7 @@ def evaluate_priority_tree(
     sub_tags: list[str] = []
 
     # ② Strict 5-Priority Action Tree (`if / elif` order strictly enforced)
-    # 1순위: BOTTOM_SCOUT (🟣 대바닥 분할매수 검토 — 평소 예산의 30~50%)
+    # 1순위: BOTTOM_SCOUT (🟣 과매도 반등 분할매수 검토 — 평소 예산의 30~50%)
     if (
         macro_status == "RED"
         and macro_bottom_turn
@@ -844,13 +844,15 @@ def evaluate_priority_tree(
         tactical_action = "BOTTOM_SCOUT"
         position_scale = 0.35
         scale_label = "평소 예산의 30~50%"
-        action_badge = "🟣 대바닥 분할매수 검토 — 평소 예산의 30~50%"
+        action_badge = "🟣 과매도 반등 분할매수 검토 — 평소 예산의 30~50%"
         action_color = "PURPLE"
+        tier2_header_badge = "🟣 과매도 반등 · 소액 분할 (30~50%)"
+        tier2_badge_tone = "PURPLE"
         one_line_guide = (
-            "거시경제 위험 구간이지만 핵심 지표의 고점 통과·완화 신호와 극심한 투매(VIX 35 이상 고점 통과 후 하락 전환 또는 S&P 500 -20% 하락)가 "
-            "동시에 확인되었습니다. 평소 예산의 30~50% 수준으로만 신중하게 분할 진입을 검토하세요."
+            "거시경제 위험 구간이지만 핵심 지표의 바닥 전환 신호와 극심한 과매도(VIX 35 이상 고점 통과 후 하락 전환 또는 S&P 500 -20% 하락)가 "
+            "동시에 확인되었습니다. 평소 예산의 30~50% 수준으로만 신중하게 소액 분할 진입을 검토하세요."
         )
-        sub_tags.append("🌟 거시경제 고점 통과·완화 + 투매 극점 확인")
+        sub_tags.append("🌟 매크로 바닥 전환 + 과매도 반등 확인")
         if rsi_num <= 30.0:
             sub_tags.append("RSI 과매도 동반 (매수 신뢰도 상승)")
         if vix_peaked_out:
@@ -863,12 +865,14 @@ def evaluate_priority_tree(
         scale_label = "신규 매수 보류 (0%)"
         action_badge = "🔴 신규 매수 중단 — 현금 비중 방어 우선"
         action_color = "RED"
+        tier2_header_badge = "🔴 Macro 위험 구간 · 관망"
+        tier2_badge_tone = "RED"
         if macro_bottom_turn:
             one_line_guide = (
                 "거시경제 위험 경보가 켜져 있어 신규 분할매수를 중단하고 현금 비중을 방어하는 구간입니다. "
-                "(중기 지표 완화 신호가 감지되었으나, S&P 500 -20% 하락 또는 VIX 35 이상 고점 통과 후 하락 전환 전까지 매수 보류를 유지합니다.)"
+                "(매크로 바닥 전환 신호가 감지되었으나, S&P 500 -20% 하락 또는 VIX 35 이상 고점 통과 후 하락 전환 전까지 매수 보류를 유지합니다.)"
             )
-            sub_tags.append("중기 지표 고점 통과 감지 — S&P 500 -20% 또는 VIX 35 고점 통과 후 하락 전환 대기")
+            sub_tags.append("매크로 바닥 전환 감지 — S&P 500 -20% 또는 VIX 35 고점 통과 후 하락 전환 대기")
         else:
             one_line_guide = (
                 "채권·신용 시장 불안 또는 경기침체 위험 신호가 커진 상태입니다. "
@@ -881,9 +885,11 @@ def evaluate_priority_tree(
         (macro_status == "GREEN" and (vix_num >= 20.0 or dd_num <= -10.0))
         or (macro_status == "YELLOW" and (vix_num >= 25.0 or dd_num <= -10.0))
     ):
-        eff_stage = max(1, vix_buy_stage)
+        eff_stage = max(1, min(4, vix_buy_stage))
         vix_buy_stage = eff_stage
         tactical_action = f"BUY_STEP_{eff_stage}"
+        tier2_header_badge = f"🔵 조정 진입 · 분할매수 {eff_stage}단계"
+        tier2_badge_tone = "BLUE"
         if macro_status == "GREEN":
             position_scale = 1.0
             scale_label = "평소 예산의 100%"
@@ -893,8 +899,8 @@ def evaluate_priority_tree(
             position_scale = 0.5
             scale_label = "평소 예산의 50%"
             action_badge = f"🔵 분할매수 {eff_stage}단계 구간 — 매수 금액 50% 축소"
-            macro_ctx = "경제 지표 주의 구간이므로 매수 금액을 50%로 줄여"
-            sub_tags.append("경제 지표 주의 — 매수 금액 50% 축소")
+            macro_ctx = "경제 지표 주의 구간이므로 매수 비중을 50%로 줄여"
+            sub_tags.append("Macro 주의 — 비중 50% 축소")
 
         action_color = "BLUE"
         if rsi_num <= 30.0:
@@ -914,18 +920,22 @@ def evaluate_priority_tree(
         scale_label = "신규 매수 보류 (0%)"
         action_badge = "🟠 단기 과열 주의 — 추격 매수 자제"
         action_color = "ORANGE"
+        tier2_header_badge = "🟠 단기 과열 · SKEW 경보 (매수 보류)"
+        tier2_badge_tone = "ORANGE"
         if rsi_num >= 75.0:
             sub_tags.append(f"S&P 500 RSI 단기 과열 ({rsi_num:.1f})")
         if vix_num < 15.0 and skew_num >= 150.0:
-            sub_tags.append(f"VIX {vix_num:.1f} 저변동성 속 SKEW 급등 ({skew_num:.1f})")
+            sub_tags.append(f"VIX {vix_num:.1f} 저변동성 · SKEW 경보 ({skew_num:.1f})")
         one_line_guide = (
-            "S&P 500 RSI 단기 과열 또는 저변동성 속 SKEW 급등 신호가 켜진 구간입니다. "
+            "S&P 500 RSI 단기 과열 또는 저변동성 속 SKEW 경보가 켜진 구간입니다. "
             "성급한 추격 매수를 자제하고 관심 종목이 목표 매수가(200일선 및 볼린저밴드 하단)로 내려올 때까지 기다리세요."
         )
 
     # 5순위: NORMAL_HOLD (🟢 정상 구간 / 🟡 신중 모드)
     else:
         tactical_action = "NORMAL_HOLD"
+        tier2_header_badge = "🟢 타이밍 중립 · 목표 매수가 대기"
+        tier2_badge_tone = "GREEN"
         if macro_status == "GREEN":
             position_scale = 1.0
             scale_label = "평소 예산의 100%"
@@ -936,7 +946,7 @@ def evaluate_priority_tree(
             scale_label = "평소 예산의 50%"
             action_badge = "🟡 신중 모드 — 관망 및 매수 금액 50% 축소"
             action_color = "YELLOW"
-            sub_tags.append("경제 지표 주의 — 매수 금액 50% 축소")
+            sub_tags.append("Macro 주의 — 비중 50% 축소")
 
         if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
             sub_tags.append("VIX 1차 분할매수 보류 (VIX 25 이상 대기)")
@@ -947,7 +957,7 @@ def evaluate_priority_tree(
 
         if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
             one_line_guide = (
-                "경제 지표 주의 신호가 있어 VIX 1차 분할매수를 보류하고 더 확실한 조정(VIX 25 이상 또는 S&P 500 -10% 하락)을 기다리는 구간입니다. "
+                "Macro 주의(비중 50%) 신호가 있어 VIX 1차 분할매수를 보류하고 더 확실한 조정(VIX 25 이상 또는 S&P 500 -10% 하락)을 기다리는 구간입니다. "
                 "개별 종목 접근 시에도 평소 예산의 50% 이내로 신중하게 대응하세요."
             )
         else:
@@ -955,6 +965,14 @@ def evaluate_priority_tree(
                 "시장 전체의 큰 폭 조정은 아직 없는 평시 흐름입니다. "
                 "기존 보유 비중을 유지하면서 개별 종목이 목표 매수가(200일선 및 볼린저밴드 하단)에 도달했을 때만 선별적으로 검토하세요."
             )
+
+    tier1_header_badge = {
+        "GREEN": "🟢 Macro 안정 · 비중 100%",
+        "YELLOW": "🟡 Macro 주의 · 비중 50%",
+        "RED": "🔴 Macro 위험 · 신규 매수 중단",
+    }.get(macro_status, "🟢 Macro 안정 · 비중 100%")
+    tier1_badge_tone = macro_status if macro_status in ("GREEN", "YELLOW", "RED") else "GREEN"
+    tier1_turn_badge = "🌟 매크로 바닥 전환" if macro_bottom_turn else ""
 
     # Collect active warning chips & bottom-signal chips across all 10 indicators
     active_warnings: list[str] = []
@@ -984,6 +1002,11 @@ def evaluate_priority_tree(
         "cards": tactical_cards,
         "action_badge": action_badge,
         "action_color": action_color,
+        "tier1_header_badge": tier1_header_badge,
+        "tier1_badge_tone": tier1_badge_tone,
+        "tier1_turn_badge": tier1_turn_badge,
+        "tier2_header_badge": tier2_header_badge,
+        "tier2_badge_tone": tier2_badge_tone,
         "one_line_guide": one_line_guide,
         "position_scale_label": scale_label,
         "sub_tags": sub_tags,
@@ -997,11 +1020,78 @@ def evaluate_priority_tree(
         "macro_details": macro_details,
         "tactical_action": tactical_action,
         "tactical_details": tactical_details,
+        "tier1_header_badge": tier1_header_badge,
+        "tier1_badge_tone": tier1_badge_tone,
+        "tier1_turn_badge": tier1_turn_badge,
+        "tier2_header_badge": tier2_header_badge,
+        "tier2_badge_tone": tier2_badge_tone,
         "position_scale": position_scale,
         "vix_buy_stage": vix_buy_stage,
         "vix_peaked_out": vix_peaked_out,
         "active_warnings": active_warnings,
         "active_bottom_signals": active_bottom_signals,
+    }
+
+
+def resolve_tier_header_badges(macro_dash: dict[str, Any]) -> dict[str, str]:
+    """Return 1:1 synchronized Tier-1 and Tier-2 right-side header badges & tones from a macro_dash payload."""
+    td = macro_dash.get("tactical_details") or {}
+    m_status = str(macro_dash.get("macro_status", "GREEN")).upper()
+    m_turn = bool(macro_dash.get("macro_bottom_turn", False))
+    t_action = str(macro_dash.get("tactical_action", "NORMAL_HOLD")).upper()
+
+    t1_badge = str(
+        macro_dash.get("tier1_header_badge")
+        or td.get("tier1_header_badge")
+        or {
+            "GREEN": "🟢 Macro 안정 · 비중 100%",
+            "YELLOW": "🟡 Macro 주의 · 비중 50%",
+            "RED": "🔴 Macro 위험 · 신규 매수 중단",
+        }.get(m_status, "🟢 Macro 안정 · 비중 100%")
+    )
+    t1_tone = str(
+        macro_dash.get("tier1_badge_tone")
+        or td.get("tier1_badge_tone")
+        or (m_status if m_status in ("GREEN", "YELLOW", "RED") else "GREEN")
+    )
+    t1_turn = str(
+        macro_dash.get("tier1_turn_badge")
+        or td.get("tier1_turn_badge")
+        or ("🌟 매크로 바닥 전환" if m_turn else "")
+    )
+
+    t2_badge = macro_dash.get("tier2_header_badge") or td.get("tier2_header_badge")
+    t2_tone = macro_dash.get("tier2_badge_tone") or td.get("tier2_badge_tone")
+
+    if not t2_badge or not t2_tone:
+        # Strict 1:1 fallback following the exact 5-priority `if / elif` order
+        if t_action == "BOTTOM_SCOUT":
+            t2_badge = "🟣 과매도 반등 · 소액 분할 (30~50%)"
+            t2_tone = "PURPLE"
+        elif t_action == "LOCK_DEFENSE" or m_status == "RED":
+            t2_badge = "🔴 Macro 위험 구간 · 관망"
+            t2_tone = "RED"
+        elif t_action.startswith("BUY_STEP_"):
+            try:
+                stage_num = int(t_action.split("_")[-1])
+            except (TypeError, ValueError):
+                stage_num = int(macro_dash.get("vix_buy_stage") or 1)
+            stage_num = max(1, min(4, stage_num))
+            t2_badge = f"🔵 조정 진입 · 분할매수 {stage_num}단계"
+            t2_tone = "BLUE"
+        elif t_action == "OVERHEATED_CAUTION":
+            t2_badge = "🟠 단기 과열 · SKEW 경보 (매수 보류)"
+            t2_tone = "ORANGE"
+        else:
+            t2_badge = "🟢 타이밍 중립 · 목표 매수가 대기"
+            t2_tone = "GREEN"
+
+    return {
+        "tier1_header_badge": str(t1_badge),
+        "tier1_badge_tone": str(t1_tone),
+        "tier1_turn_badge": str(t1_turn),
+        "tier2_header_badge": str(t2_badge),
+        "tier2_badge_tone": str(t2_tone),
     }
 
 

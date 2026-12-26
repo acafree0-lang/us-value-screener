@@ -29,7 +29,10 @@ if (
     _config_mod = importlib.reload(_config_mod)
 if not hasattr(_wl_mod, "toggle_watchlist_cb") or not hasattr(_wl_mod, "init_watchlist_session"):
     _wl_mod = importlib.reload(_wl_mod)
-if getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v4":
+if (
+    getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v5"
+    or not hasattr(_macro_mod, "resolve_tier_header_badges")
+):
     _macro_mod = importlib.reload(_macro_mod)
 if (
     getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v6:"
@@ -64,6 +67,7 @@ from config import (
     DEFAULT_CATEGORY_WEIGHTS,
 )
 from db_cache import clear_all_cache, default_cache
+from macro_engine import get_macro_dashboard, resolve_tier_header_badges
 from scorer import (
     build_score_breakdown,
     classify_bento_bucket,
@@ -242,37 +246,7 @@ CUSTOM_CSS = """
         pointer-events: none;
         opacity: 0;
         visibility: hidden;
-        transition: opacity 0.12s ease, transform 0.12s ease;
-    }
-    [data-testid="stExpander"] {
-        position: relative;
-        z-index: 1;
-        overflow: visible !important;
-    }
-    [data-testid="stExpander"]:hover,
-    [data-testid="stExpander"]:focus-within {
-        z-index: 60 !important;
-    }
-    [data-testid="stExpander"] details {
-        overflow: visible !important;
-        border-radius: 13px !important;
-        border: 1px solid rgba(148, 163, 184, 0.28) !important;
-        background: var(--secondary-background-color);
-    }
-    [data-testid="stExpander"] summary {
-        color: var(--text-color) !important;
-        padding: 11px 15px !important;
-    }
-    [data-testid="stExpander"] summary p {
-        color: var(--text-color) !important;
-        font-size: 0.92rem !important;
-        font-weight: 750 !important;
-        line-height: 1.42 !important;
-        font-variant-numeric: tabular-nums;
-    }
-    [data-testid="stExpanderDetails"] {
-        overflow: visible !important;
-        padding-top: 14px !important;
+        transition: opacity 0.12s ease, visibility 0.12s ease, transform 0.12s ease !important;
     }
     .uv-tooltip b,
     .uv-tooltip strong {
@@ -324,16 +298,103 @@ CUSTOM_CSS = """
     .uv-tip-right:focus-within > .uv-tooltip {
         transform: translateY(0);
     }
-    /* Downward Tooltip Modifier for Top-Edge Elements */
+    /* Downward Tooltip Modifier (.uv-tip-bottom / .uv-tip-down) for First-Row & Top-Edge Elements */
+    .uv-tip-bottom > .uv-tooltip,
     .uv-tip-down > .uv-tooltip {
         bottom: auto;
         top: calc(100% + 9px);
     }
+    .uv-tip-bottom > .uv-tooltip::after,
     .uv-tip-down > .uv-tooltip::after {
         top: auto;
         bottom: 100%;
         border-top-color: transparent;
         border-bottom-color: #111827;
+    }
+
+    /* st.expander Collapse Overlap Fix & State-Split Overflow (Open = Tooltip Visible, Closed/Collapsing = Clipped) */
+    [data-testid="stExpander"],
+    [data-testid="stExpander"] details,
+    [data-testid="stExpander"] details::details-content,
+    [data-testid="stExpander"] summary,
+    [data-testid="stExpanderDetails"],
+    [data-testid="stExpander"] details > div,
+    [data-testid="stExpanderDetails"] > div {
+        transition: none !important;
+        animation: none !important;
+    }
+    [data-testid="stExpander"] {
+        position: relative;
+        z-index: 1;
+    }
+    [data-testid="stExpander"] details {
+        height: auto !important;
+        border-radius: 13px !important;
+        border: 1px solid rgba(148, 163, 184, 0.28) !important;
+        background: var(--secondary-background-color);
+    }
+    [data-testid="stExpander"] summary {
+        color: var(--text-color) !important;
+        padding: 11px 15px !important;
+    }
+    [data-testid="stExpander"] summary p {
+        color: var(--text-color) !important;
+        font-size: 0.92rem !important;
+        font-weight: 750 !important;
+        line-height: 1.42 !important;
+        font-variant-numeric: tabular-nums;
+    }
+    /* 1) Closed or Mid-Collapse State: strictly hide & clip so inner cards/charts never spill over lower sections */
+    [data-testid="stExpander"]:not(:has(details[open])),
+    [data-testid="stExpander"]:has([data-testid="stExpanderDetails"][inert]) {
+        overflow: hidden !important;
+        z-index: 1 !important;
+    }
+    [data-testid="stExpander"] details:not([open]),
+    [data-testid="stExpander"] details:has([data-testid="stExpanderDetails"][inert]) {
+        overflow: hidden !important;
+    }
+    [data-testid="stExpander"] details:not([open])::details-content,
+    [data-testid="stExpander"] details:not([open]) [data-testid="stExpanderDetails"],
+    [data-testid="stExpander"] details:not([open]) > div,
+    [data-testid="stExpander"] [data-testid="stExpanderDetails"][inert] {
+        display: none !important;
+        overflow: hidden !important;
+        height: 0 !important;
+        max-height: 0 !important;
+        padding-top: 0 !important;
+        padding-bottom: 0 !important;
+        margin: 0 !important;
+        pointer-events: none !important;
+    }
+    /* Clip any inline pixel-height collapse wrapper applied transiently by Streamlit / BaseWeb */
+    [data-testid="stExpander"] details[style*="height"],
+    [data-testid="stExpander"] details > div[style*="height"],
+    [data-testid="stExpander"] [data-testid="stExpanderDetails"][style*="height"],
+    [data-testid="stExpander"] [data-testid="stExpanderDetails"] > div[style*="height"] {
+        overflow: hidden !important;
+    }
+    /* 2) Fully Open State: allow .uv-tooltip bubbles to escape top/bottom/left/right boundaries cleanly */
+    [data-testid="stExpander"]:has(details[open]:not(:has([data-testid="stExpanderDetails"][inert]))) {
+        overflow: visible !important;
+    }
+    [data-testid="stExpander"]:has(details[open] .uv-tip:hover),
+    [data-testid="stExpander"]:has(details[open] .uv-tip:focus-within) {
+        z-index: 80 !important;
+    }
+    [data-testid="stExpander"] details[open]:not([style*="height"]):not(:has([data-testid="stExpanderDetails"][inert])),
+    [data-testid="stExpander"] details[open]:not(:has([data-testid="stExpanderDetails"][inert]))::details-content,
+    [data-testid="stExpander"] details[open] [data-testid="stExpanderDetails"]:not([inert]):not([style*="height"]) {
+        overflow: visible !important;
+    }
+    [data-testid="stExpander"] details[open] [data-testid="stExpanderDetails"]:not([inert]) {
+        padding-top: 16px !important;
+    }
+    /* Keep Plotly charts grounded in normal stacking order so they never float above sibling headers or tooltips */
+    [data-testid="stPlotlyChart"],
+    .js-plotly-plot {
+        position: relative;
+        z-index: 1;
     }
 
     /* Fintech Surface Card Token (Light & Dark Adaptive) */
@@ -373,23 +434,82 @@ CUSTOM_CSS = """
         line-height: 1.42;
     }
 
-    /* Unified Stage Headers */
+    /* Unified Stage Headers & Light/Dark High-Contrast Status Pills (Tier 1 & Tier 2) */
     .tier-header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin: 12px 0 8px 0;
-        padding-bottom: 6px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.24);
+        margin: 8px 0 8px 0;
+        padding: 4px 0 8px 0;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.26);
+    }
+    .tier-header-spaced {
+        margin-top: 16px;
     }
     .tier-title {
-        font-size: 1.16rem;
+        font-size: 1.12rem;
         font-weight: 800;
         line-height: 1.3;
         color: var(--text-color);
         letter-spacing: -0.015em;
+    }
+    .tier-badge-group {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: flex-end;
+        gap: 6px;
+    }
+    .tier-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 4px 12px;
+        border-radius: 999px;
+        font-size: 0.81rem;
+        font-weight: 800;
+        line-height: 1.32;
+        color: var(--text-color) !important;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+        box-sizing: border-box;
+    }
+    .tier-pill-green,
+    .gate-badge-green {
+        background: rgba(16, 185, 129, 0.16);
+        border: 1.5px solid #10b981;
+        color: var(--text-color) !important;
+    }
+    .tier-pill-yellow,
+    .gate-badge-yellow {
+        background: rgba(245, 158, 11, 0.17);
+        border: 1.5px solid #f59e0b;
+        color: var(--text-color) !important;
+    }
+    .tier-pill-red,
+    .gate-badge-red {
+        background: rgba(239, 68, 68, 0.16);
+        border: 1.5px solid #ef4444;
+        color: var(--text-color) !important;
+    }
+    .tier-pill-blue {
+        background: rgba(59, 130, 246, 0.16);
+        border: 1.5px solid #3b82f6;
+        color: var(--text-color) !important;
+    }
+    .tier-pill-orange {
+        background: rgba(249, 115, 22, 0.17);
+        border: 1.5px solid #f97316;
+        color: var(--text-color) !important;
+    }
+    .tier-pill-purple,
+    .tier-pill-turn,
+    .gate-badge-turn {
+        background: rgba(139, 92, 246, 0.17);
+        border: 1.5px solid #8b5cf6;
+        color: var(--text-color) !important;
     }
     .group-header {
         font-size: 0.89rem;
@@ -929,10 +1049,6 @@ CUSTOM_CSS = """
         color: var(--text-color);
         border: 1px solid rgba(148, 163, 184, 0.36);
     }
-    .gate-badge-green { background: rgba(16, 185, 129, 0.16); color: var(--text-color); border: 1px solid rgba(16, 185, 129, 0.44); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-yellow { background: rgba(245, 158, 11, 0.16); color: var(--text-color); border: 1px solid rgba(245, 158, 11, 0.46); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-red { background: rgba(239, 68, 68, 0.16); color: var(--text-color); border: 1px solid rgba(239, 68, 68, 0.46); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; }
-    .gate-badge-turn { background: rgba(139, 92, 246, 0.16); color: var(--text-color); border: 1px solid rgba(139, 92, 246, 0.44); padding: 3px 11px; border-radius: 999px; font-weight: 700; font-size: 0.82rem; margin-left: 6px; }
     .scale-pill {
         display: inline-block;
         padding: 3px 9px;
@@ -1189,10 +1305,15 @@ CUSTOM_CSS = """
     }
     .sb-row:hover,
     .sb-row:focus-within,
+    .bd-row:hover,
+    .bd-row:focus-within,
     .snap-tile:hover,
     .snap-tile:focus-within,
-    .qv-tile:hover,
-    .qv-tile:focus-within {
+    .mq-tile:hover,
+    .mq-tile:focus-within,
+    .rev-kpi-tile:hover,
+    .rev-kpi-tile:focus-within,
+    .strip-chip:hover {
         position: relative;
         z-index: 200 !important;
     }
@@ -2184,6 +2305,14 @@ CUSTOM_CSS = """
         .block-container {
             max-width: 100% !important;
             padding: 0.3cm !important;
+        }
+        [data-testid="stExpander"] details[open],
+        [data-testid="stExpander"] details[open] [data-testid="stExpanderDetails"] {
+            overflow: visible !important;
+            height: auto !important;
+        }
+        [data-testid="stExpander"] details:not([open]) [data-testid="stExpanderDetails"] {
+            display: none !important;
         }
         .uv-card,
         .action-banner,
@@ -3383,11 +3512,18 @@ def _esc_tip(text: Any) -> str:
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _tip_html(inner_html: str, tip_html: str, align: str = "center", block: bool = False, down: bool = False) -> str:
+def _tip_html(
+    inner_html: str,
+    tip_html: str,
+    align: str = "center",
+    block: bool = False,
+    down: bool = False,
+    bottom: bool = False,
+) -> str:
     align_cls = "uv-tip-left" if align == "left" else ("uv-tip-right" if align == "right" else "")
     block_cls = "uv-tip-block" if block else ""
-    down_cls = "uv-tip-down" if down else ""
-    cls_str = " ".join(c for c in ("uv-tip", align_cls, block_cls, down_cls) if c)
+    bottom_cls = "uv-tip-bottom" if (down or bottom) else ""
+    cls_str = " ".join(c for c in ("uv-tip", align_cls, block_cls, bottom_cls) if c)
     return f'<span class="{cls_str}" tabindex="0">{inner_html}<span class="uv-tooltip">{tip_html}</span></span>'
 
 
@@ -3536,13 +3672,13 @@ banner_color_map = {
 banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREEN")), "banner-green")
 
 TRIGGER_RULE_TIPS: dict[str, str] = {
-    "BOTTOM_SCOUT": "<b>발동 조건</b><br/>거시경제 위험(RED) + 중기 지표 고점 통과 전환 + (VIX 35 이상 하락 전환 또는 S&amp;P 500 -20% 하락)",
-    "LOCK_DEFENSE": "<b>발동 조건</b><br/>1단계 그룹 A(채권·신용) 위험 1개 이상 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 잠금",
-    "OVERHEATED_CAUTION": "<b>발동 조건</b><br/>거시경제 비위험 상태에서 S&amp;P 500 RSI(14) 75 이상 또는 (VIX 15 미만 &amp; SKEW 150 이상)",
-    "NORMAL_HOLD": "<b>발동 조건</b><br/>주의/정상 구간에서 VIX·낙폭 분할매수 및 과열 경보 기준에 아직 도달하지 않은 상태",
+    "BOTTOM_SCOUT": "<b>발동 조건</b><br/>1단계 Macro 위험(RED) + 매크로 바닥 전환 + (VIX 35 이상 하락 전환 또는 S&amp;P 500 -20% 하락) → 과매도 반등 소액 분할(비중 30~50%)",
+    "LOCK_DEFENSE": "<b>발동 조건</b><br/>1단계 그룹 A(채권·신용) 위험 1개 이상 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 중단",
+    "OVERHEATED_CAUTION": "<b>발동 조건</b><br/>1단계 비위험 상태에서 S&amp;P 500 RSI(14) 75 이상 또는 (VIX 15 미만 &amp; SKEW 150 이상 경보) 시 매수 보류",
+    "NORMAL_HOLD": "<b>발동 조건</b><br/>안정(비중 100%) / 주의(비중 50%) 구간에서 VIX·낙폭 분할매수 및 과열·SKEW 경보 기준 미도달 상태",
 }
 if tactical_action.startswith("BUY_STEP_"):
-    _stage_tip = "<b>발동 조건</b><br/>거시경제 안정(VIX 20+ 또는 S&amp;P -10%) / 주의(VIX 25+ 또는 S&amp;P -10%) 진입 시 분할매수 단계 가동"
+    _stage_tip = "<b>발동 조건</b><br/>Macro 안정(VIX 20+ 또는 S&amp;P -10%, 비중 100%) / 주의(VIX 25+ 또는 S&amp;P -10%, 비중 50%) 진입 시 분할매수 단계 가동"
 else:
     _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
 
@@ -3707,24 +3843,53 @@ def _render_macro_environment_zone() -> None:
         _render_html(f'<div class="signal-strip">{"".join(strip_items)}</div>')
 
         auto_expand_macro = bool((macro_status in ("RED", "YELLOW")) or is_overheated)
-        gate_badge_cls = {
-            "GREEN": "gate-badge-green",
-            "YELLOW": "gate-badge-yellow",
-            "RED": "gate-badge-red",
-        }.get(macro_status, "gate-badge-green")
-        gate_status_kr = {
-            "GREEN": "🟢 경제 여건 양호",
-            "YELLOW": "🟡 경제 지표 주의 — 매수 금액 50% 축소",
-            "RED": "🔴 거시경제 위험 — 신규 매수 중단",
-        }.get(macro_status, "🟢 경제 여건 양호")
-        turn_badge_html = '<span class="gate-badge-turn">🌟 거시경제 고점 통과 · 완화 전환</span>' if macro_bottom_turn else ""
+        header_badges = resolve_tier_header_badges(macro_dash)
+        tier_pill_cls_map = {
+            "GREEN": "tier-pill-green",
+            "YELLOW": "tier-pill-yellow",
+            "RED": "tier-pill-red",
+            "BLUE": "tier-pill-blue",
+            "ORANGE": "tier-pill-orange",
+            "PURPLE": "tier-pill-purple",
+        }
+        t1_pill_cls = tier_pill_cls_map.get(header_badges["tier1_badge_tone"], "tier-pill-green")
+        t2_pill_cls = tier_pill_cls_map.get(header_badges["tier2_badge_tone"], "tier-pill-green")
+        t1_badge_txt = header_badges["tier1_header_badge"]
+        t2_badge_txt = header_badges["tier2_header_badge"]
+        t1_tip_txt = {
+            "GREEN": "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 경보 없음 — 권장 매수 비중 100%",
+            "YELLOW": "<b>1단계 거시경제 주의</b><br/>그룹 A 주의 1개+ 또는 그룹 B 위험 1개 / 주의 2개+ — 권장 매수 비중 50% 축소",
+            "RED": "<b>1단계 거시경제 위험</b><br/>그룹 A 위험 1개+ 또는 그룹 B 위험 2개+ — 신규 매수 중단(현금 방어 우선)",
+        }.get(header_badges["tier1_badge_tone"], "1단계 거시경제 종합 상태")
+        t1_pill_html = _tip_html(
+            f'<span class="tier-pill {t1_pill_cls}">{_esc_tip(t1_badge_txt)}</span>',
+            t1_tip_txt,
+            align="right",
+            bottom=True,
+        )
+        turn_badge_html = (
+            _tip_html(
+                f'<span class="tier-pill tier-pill-turn">{_esc_tip(header_badges["tier1_turn_badge"])}</span>',
+                "<b>매크로 바닥 전환 신호</b><br/>그룹 B 중 2개 이상(또는 그룹 B 1개+ &amp; 그룹 A 2개+) 고점 통과·완화 반전 감지",
+                align="right",
+                bottom=True,
+            )
+            if header_badges.get("tier1_turn_badge")
+            else ""
+        )
+        t2_pill_html = _tip_html(
+            f'<span class="tier-pill {t2_pill_cls}">{_esc_tip(t2_badge_txt)}</span>',
+            f"<b>2단계 시장 타이밍 종합</b><br/>최상단 '오늘의 투자 전략' 5순위 의사결정 트리와 1:1 동기화된 현재 타이밍 상태입니다.<br/>현재 권장 매수 금액: <b>{_esc_tip(scale_label)}</b>",
+            align="right",
+            bottom=True,
+        )
 
         with st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기", expanded=auto_expand_macro):
             _render_html(
                 f"""
                 <div class="tier-header">
                     <div class="tier-title">🛡️ 1단계: 거시경제 점검</div>
-                    <div><span class="{gate_badge_cls}">{gate_status_kr}</span>{turn_badge_html}</div>
+                    <div class="tier-badge-group">{t1_pill_html}{turn_badge_html}</div>
                 </div>
                 """
             )
@@ -3742,7 +3907,14 @@ def _render_macro_environment_zone() -> None:
                     with gb_cols[idx]:
                         _render_indicator_card(macro_details[key])
 
-            _render_html('<div class="tier-header" style="margin-top:14px;"><div class="tier-title">🎯 2단계: 시장 타이밍</div></div>')
+            _render_html(
+                f"""
+                <div class="tier-header tier-header-spaced">
+                    <div class="tier-title">🎯 2단계: 시장 타이밍</div>
+                    <div class="tier-badge-group">{t2_pill_html}</div>
+                </div>
+                """
+            )
             t_cols = st.columns(4)
             for idx, key in enumerate(("vix", "sp500_drawdown", "sp500_rsi14", "skew")):
                 if key in t_cards:
@@ -4718,6 +4890,7 @@ else:
                 "최근 일봉 종가와 연초 대비 수익률(YTD)입니다.",
                 align="left",
                 block=True,
+                bottom=True,
             )
             tile_mcap = _tip_html(
                 f'<span class="snap-tile"><span class="snap-lbl">시가총액</span>'
@@ -4726,6 +4899,7 @@ else:
                 "현재 시가총액과 소속 지수(S&amp;P 500/Nasdaq-100) 및 스크리너 내 종합 순위입니다.",
                 align="center",
                 block=True,
+                bottom=True,
             )
             tile_52w = _tip_html(
                 f'<span class="snap-tile"><span class="snap-lbl">52주 고점</span>'
@@ -4841,7 +5015,7 @@ else:
                 )
 
             bd_rows_html = ""
-            for item in bd_items:
+            for bd_idx, item in enumerate(bd_items):
                 sc = float(item.get("score", 0.0))
                 mx = max(0.01, float(item.get("max_score", 10.0)))
                 pct = max(0.0, min(100.0, sc / mx * 100.0))
@@ -4857,7 +5031,7 @@ else:
                     f'</span>'
                 )
                 tip_body = f"<b>[{_esc_tip(item.get('category_label', ''))}] {_esc_tip(item.get('label', ''))}</b><br/>{_esc_tip(item.get('rule_tip', ''))}"
-                bd_rows_html += _tip_html(row_inner, tip_body, align="right", block=True)
+                bd_rows_html += _tip_html(row_inner, tip_body, align="right", block=True, bottom=(bd_idx == 0))
 
             _render_html(
                 f"""
@@ -4889,7 +5063,14 @@ else:
     # [02 가치 · 퀄리티] (Default: Collapsed)
     # -----------------------------------------------------------------------
     with st.expander(exp2_title, expanded=is_expand_all):
-        def _mq_tile(label: str, val_str: str, tip_txt: str, tone: str = "", align: str = "center") -> str:
+        def _mq_tile(
+            label: str,
+            val_str: str,
+            tip_txt: str,
+            tone: str = "",
+            align: str = "center",
+            bottom: bool = False,
+        ) -> str:
             t_cls = f"mq-tile-{tone}" if tone in ("good", "warn", "bad") else ""
             inner = (
                 f'<span class="mq-tile {t_cls}">'
@@ -4897,7 +5078,7 @@ else:
                 f'<span class="mq-val uv-num">{_esc_tip(val_str)}</span>'
                 f'</span>'
             )
-            return _tip_html(inner, tip_txt, align=align, block=True)
+            return _tip_html(inner, tip_txt, align=align, block=True, bottom=bottom)
 
         vq_left, vq_right = st.columns(2, gap="medium")
 
@@ -4921,10 +5102,10 @@ else:
                 hero_pair = f"{_fmt_num(pbr_curr_v, suffix='x')} vs {_fmt_num(pbr_5y_v, suffix='x')}"
                 hero_badge_txt = f"5Y PBR 할인율 {_fmt_signed_pct(pbr_disc_v)}"
                 val_tiles = [
-                    _mq_tile("현재 PBR", _fmt_num(pbr_curr_v, suffix="x"), "현재 주가순자산비율(금융주 핵심 멀티플)", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) > 0) else "", "left"),
-                    _mq_tile("5Y 중앙값 PBR", _fmt_num(pbr_5y_v, suffix="x"), "최근 5년 PBR 중앙값 기준선", "", "center"),
-                    _mq_tile("1Y 중앙값 PBR", _fmt_num(sel_row.get("PBR_1Y_Median"), suffix="x"), "최근 1년 PBR 중앙값 기준선", "", "center"),
-                    _mq_tile("5Y PBR 할인율", _fmt_signed_pct(pbr_disc_v), "양수(+)는 5년 평균보다 저렴한 할인 구간", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5) else ("bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10) else ""), "right"),
+                    _mq_tile("현재 PBR", _fmt_num(pbr_curr_v, suffix="x"), "현재 주가순자산비율(금융주 핵심 멀티플)", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) > 0) else "", "left", bottom=True),
+                    _mq_tile("5Y 중앙값 PBR", _fmt_num(pbr_5y_v, suffix="x"), "최근 5년 PBR 중앙값 기준선", "", "center", bottom=True),
+                    _mq_tile("1Y 중앙값 PBR", _fmt_num(sel_row.get("PBR_1Y_Median"), suffix="x"), "최근 1년 PBR 중앙값 기준선", "", "center", bottom=True),
+                    _mq_tile("5Y PBR 할인율", _fmt_signed_pct(pbr_disc_v), "양수(+)는 5년 평균보다 저렴한 할인 구간", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5) else ("bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10) else ""), "right", bottom=True),
                     _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 실적 기준 PER", "", "left"),
                     _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 실적 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_curr_v) and float(fwd_pe_v) < float(per_curr_v)) else "", "center"),
                     _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 PER 중앙값 (예상 주가 기준 멀티플)", "", "center"),
@@ -4936,10 +5117,10 @@ else:
                 hero_pair = f"{_fmt_num(fwd_pe_v, suffix='x', decimals=1)} vs {_fmt_num(per_5y_v, suffix='x', decimals=1)}"
                 hero_badge_txt = f"5Y PER 할인율 {_fmt_signed_pct(per_disc_v)}"
                 val_tiles = [
-                    _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 순이익 기준 PER", "", "left"),
-                    _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 이익 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_5y_v) and float(fwd_pe_v) < float(per_5y_v)) else "", "center"),
-                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 TTM PER 중앙값 (장기 적정 배수 기준)", "", "center"),
-                    _mq_tile("1Y 중앙값 PER", _fmt_num(sel_row.get("PER_1Y_Median"), suffix="x", decimals=1), "최근 1년 TTM PER 중앙값", "", "right"),
+                    _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 순이익 기준 PER", "", "left", bottom=True),
+                    _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 이익 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_5y_v) and float(fwd_pe_v) < float(per_5y_v)) else "", "center", bottom=True),
+                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 TTM PER 중앙값 (장기 적정 배수 기준)", "", "center", bottom=True),
+                    _mq_tile("1Y 중앙값 PER", _fmt_num(sel_row.get("PER_1Y_Median"), suffix="x", decimals=1), "최근 1년 TTM PER 중앙값", "", "right", bottom=True),
                     _mq_tile("EV/EBITDA", _fmt_num(ev_curr_v, suffix="x", decimals=1), "기업가치(EV) 대비 현금영업이익(EBITDA) 배수", "good" if (pd.notna(ev_disc_v) and float(ev_disc_v) >= 5) else ("bad" if (pd.notna(ev_disc_v) and float(ev_disc_v) <= -15) else ""), "left"),
                     _mq_tile("5Y EV/EBITDA 중앙", _fmt_num(ev_5y_v, suffix="x", decimals=1), "최근 5년 EV/EBITDA 중앙값", "", "center"),
                     _mq_tile("P/FCF", _fmt_num(pfcf_v, suffix="x", decimals=1), "시가총액 대비 잉여현금흐름(FCF) 배수", "good" if (pd.notna(pfcf_v) and 0 < float(pfcf_v) <= 22.0) else "", "center"),
@@ -4977,9 +5158,9 @@ else:
             sh3_v = sel_row.get("Shares_3Y_Change_Pct")
 
             prof_tiles = [
-                _mq_tile("ROE", _fmt_num(roe_v, suffix="%", decimals=1), "자기자본이익률 (일반 ≥15%, 금융 ≥12% 우수)", "good" if (pd.notna(roe_v) and float(roe_v) >= (12.0 if is_fin_sel else 15.0)) else ("bad" if (pd.notna(roe_v) and float(roe_v) < 8.0) else ""), "left"),
-                _mq_tile("ROIC", _fmt_num(roic_v, suffix="%", decimals=1), "투하자본이익률 (≥12% 우수 해자 기업)", "good" if (pd.notna(roic_v) and float(roic_v) >= 12.0) else "", "center"),
-                _mq_tile("ROA", _fmt_num(roa_v, suffix="%", decimals=2), "총자산이익률 (금융주 ≥1.0% 우량)", "good" if (pd.notna(roa_v) and float(roa_v) >= (1.0 if is_fin_sel else 8.0)) else "", "right"),
+                _mq_tile("ROE", _fmt_num(roe_v, suffix="%", decimals=1), "자기자본이익률 (일반 ≥15%, 금융 ≥12% 우수)", "good" if (pd.notna(roe_v) and float(roe_v) >= (12.0 if is_fin_sel else 15.0)) else ("bad" if (pd.notna(roe_v) and float(roe_v) < 8.0) else ""), "left", bottom=True),
+                _mq_tile("ROIC", _fmt_num(roic_v, suffix="%", decimals=1), "투하자본이익률 (≥12% 우수 해자 기업)", "good" if (pd.notna(roic_v) and float(roic_v) >= 12.0) else "", "center", bottom=True),
+                _mq_tile("ROA", _fmt_num(roa_v, suffix="%", decimals=2), "총자산이익률 (금융주 ≥1.0% 우량)", "good" if (pd.notna(roa_v) and float(roa_v) >= (1.0 if is_fin_sel else 8.0)) else "", "right", bottom=True),
                 _mq_tile("Gross Margin", _fmt_num(gm_v, suffix="%", decimals=1), "매출총이익률 (일반기업 ≥40% 고마진)", "good" if (not is_fin_sel and pd.notna(gm_v) and float(gm_v) >= 40.0) else "", "left"),
                 _mq_tile("Operating Margin", _fmt_num(om_v, suffix="%", decimals=1), "영업이익률 (일반기업 ≥20% 우수)", "good" if (not is_fin_sel and pd.notna(om_v) and float(om_v) >= 20.0) else ("bad" if (not is_fin_sel and pd.notna(om_v) and float(om_v) < 10.0) else ""), "center"),
                 _mq_tile("Profit Margin", _fmt_num(pm_v, suffix="%", decimals=1), "순이익률 (일반 ≥10%, 금융 ≥15% 우수)", "good" if (pd.notna(pm_v) and float(pm_v) >= (15.0 if is_fin_sel else 10.0)) else ("bad" if (pd.notna(pm_v) and float(pm_v) < 5.0) else ""), "right"),
@@ -5601,6 +5782,7 @@ else:
                 f'<span class="rev-verdict-title">{_esc_tip(active_v.get("label", ""))} ⓘ</span>',
                 f"<b>[{win_days_num}일 괴리 판정 기준]</b><br/>{active_v.get('rule_tip', '')}",
                 align="left",
+                bottom=True,
             )
 
             dp5_val = sel_rev_data.get("delta_p_5d_pct")
@@ -5609,6 +5791,7 @@ else:
                     f'<span class="rev-lag-pill">⚡ 최근 5거래일 주가 {float(dp5_val):+.1f}% 급변동 · 반영 시차 주의</span>',
                     "최근 5거래일 주가 등락폭이 ±8% 이상일 때는 증권사 애널리스트의 실적 추정치 수정이 수일~2주 뒤늦게 반영될 수 있으므로 시차를 감안해 해석하세요.",
                     align="right",
+                    bottom=True,
                 )
             else:
                 lag_pill_html = ""
