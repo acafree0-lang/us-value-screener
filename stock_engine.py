@@ -1792,14 +1792,21 @@ def evaluate_short_term_timing(
     sig = str(row_dict.get("Action_Signal", "") or "")
     is_earnings_warn = bool(row_dict.get("Is_Earnings_Warning", False)) or ("실적 하향 주의" in sig)
 
+    pos_scale = 1.0
     macro_locked = False
-    if isinstance(macro_dash, dict):
-        try:
-            pos_scale = float(macro_dash.get("position_scale", 1.0))
-        except (TypeError, ValueError):
-            pos_scale = 1.0
+    if isinstance(macro_dash, dict) and macro_dash:
+        raw_ps = macro_dash.get("position_scale")
         tac_act = str(macro_dash.get("tactical_action", ""))
-        macro_locked = (pos_scale <= 0.0) or (tac_act == "LOCK_DEFENSE")
+        if raw_ps is not None and not pd.isna(raw_ps):
+            try:
+                pos_scale = float(raw_ps)
+            except (TypeError, ValueError):
+                pos_scale = 0.0 if tac_act == "LOCK_DEFENSE" else 1.0
+        elif tac_act == "LOCK_DEFENSE":
+            pos_scale = 0.0
+        # Block ONLY when effective deployment budget is 0% (LOCK_DEFENSE or RSI>=75 lock),
+        # allowing partial-budget modes (e.g. BOTTOM_SCOUT 30%/50% or SKEW_PARTIAL 30%) to display chart verdicts.
+        macro_locked = bool(pos_scale <= 0.0)
 
     close_val = pd.to_numeric(row_dict.get("Close"), errors="coerce")
     if pd.isna(close_val):
@@ -1836,7 +1843,7 @@ def evaluate_short_term_timing(
         code = "TOP_ALERT_HOLD"
         tone = "BLOCKED"
         verdict_badge = "⛔ 상위 경보 우선 (진입 보류)"
-        verdict_message = "단기 차트 반등 여부와 무관하게 거시·실적 경보가 우선 — 신규 진입 보류 (보유 시 추세·실적 점검)"
+        verdict_message = "단기 차트 반등 여부와 무관하게 거시·과열·실적 경보가 우선 — 신규 진입 보류 (보유 시 추세·실적 점검)"
     elif pd.notna(bb20_pct_b) and float(bb20_pct_b) >= 0.95 and pd.notna(rsi14) and float(rsi14) >= 70.0:
         code = "SHORT_OVERHEATED"
         tone = "ORANGE"
@@ -1882,11 +1889,17 @@ def evaluate_short_term_timing(
         else:
             verdict_message = "특이 변곡 없음 — 기존 보유·관망 유지"
 
+    budget_cap_note = ""
+    if code != "TOP_ALERT_HOLD" and 0.0 < pos_scale < 1.0:
+        budget_cap_note = f"현재 시장 제한 예산({int(round(pos_scale * 100))}%) 한도 내 대응"
+        verdict_message = f"{verdict_message} · {budget_cap_note}"
+
     return {
         "code": code,
         "tone": tone,
         "verdict_badge": verdict_badge,
         "verdict_message": verdict_message,
+        "budget_cap_note": budget_cap_note,
         "in_target_or_near_zone": in_target_or_near_zone,
         "is_overvalued_vs_5y": is_overvalued,
         "indicators": ind,

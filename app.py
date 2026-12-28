@@ -36,7 +36,7 @@ if (
 ):
     _wl_mod = importlib.reload(_wl_mod)
 if (
-    getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v5"
+    getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v6"
     or not hasattr(_macro_mod, "resolve_tier_header_badges")
 ):
     _macro_mod = importlib.reload(_macro_mod)
@@ -623,14 +623,26 @@ macro_bottom_turn = bool(macro_dash.get("macro_bottom_turn", False))
 macro_details = macro_dash.get("macro_details", {})
 tactical_action = str(macro_dash.get("tactical_action", "NORMAL_HOLD"))
 tactical_details = macro_dash.get("tactical_details", {})
+macro_caution_tier = str(
+    macro_dash.get("macro_caution_tier") or tactical_details.get("macro_caution_tier") or "NONE"
+).upper()
+bottom_scout_mode = str(
+    macro_dash.get("bottom_scout_mode") or tactical_details.get("bottom_scout_mode") or "NONE"
+).upper()
+overheated_submode = str(
+    macro_dash.get("overheated_submode") or tactical_details.get("overheated_submode") or "NONE"
+).upper()
 position_scale = float(macro_dash.get("position_scale", 1.0))
-default_scale_map = {1.0: "평소 예산의 100%", 0.5: "평소 예산의 50%", 0.35: "평소 예산의 30~50%", 0.0: "신규 매수 보류 (0%)"}
-scale_label = str(tactical_details.get("position_scale_label", default_scale_map.get(position_scale, "평소 예산의 100%")))
+scale_pct_int = int(round(position_scale * 100))
+_fallback_scale_lbl = "신규 매수 보류 (0%)" if scale_pct_int <= 0 else f"평소 예산의 {scale_pct_int}%"
+scale_label = str(tactical_details.get("position_scale_label") or _fallback_scale_lbl)
 active_warnings = macro_dash.get("active_warnings", [])
 active_bottom_signals = macro_dash.get("active_bottom_signals", [])
 sub_tags = tactical_details.get("sub_tags", [])
 is_buy_locked = tactical_action == "LOCK_DEFENSE"
 is_overheated = tactical_action == "OVERHEATED_CAUTION"
+is_overheated_lock = is_overheated and (position_scale <= 0.0 or overheated_submode == "RSI_LOCK")
+is_skew_partial = is_overheated and (not is_overheated_lock)
 is_active_buy_mode = tactical_action == "BOTTOM_SCOUT" or tactical_action.startswith("BUY_STEP_")
 t_cards = tactical_details.get("cards", tactical_details)
 
@@ -645,18 +657,32 @@ banner_color_map = {
 banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREEN")), "banner-green")
 
 TRIGGER_RULE_TIPS: dict[str, str] = {
-    "BOTTOM_SCOUT": "<b>발동 조건</b><br/>1단계 Macro 위험(RED) + 매크로 바닥 전환 + (VIX 35 이상 하락 전환 또는 S&amp;P 500 -20% 하락) → 과매도 반등 소액 분할(비중 30~50%)",
-    "LOCK_DEFENSE": "<b>발동 조건</b><br/>1단계 그룹 A(채권·신용) 위험 1개 이상 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 중단",
-    "OVERHEATED_CAUTION": "<b>발동 조건</b><br/>1단계 비위험 상태에서 S&amp;P 500 RSI(14) 75 이상 또는 (VIX 15 미만 &amp; SKEW 150 이상 경보) 시 매수 보류",
-    "NORMAL_HOLD": "<b>발동 조건</b><br/>안정(비중 100%) / 주의(비중 50%) 구간에서 VIX·낙폭 분할매수 및 과열·SKEW 경보 기준 미도달 상태",
+    "BOTTOM_SCOUT": (
+        "<b>발동 조건</b><br/>1단계 Macro 위험(RED) 상태에서 ① 선행 정찰(30%): S&amp;P 500 -18.5% 이하 &amp; "
+        "(VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) / ② 확인 진입(50%): 매크로 바닥 전환 + (S&amp;P 500 -18.5% 이하 또는 VIX 35+ 피크아웃)"
+    ),
+    "LOCK_DEFENSE": (
+        "<b>발동 조건</b><br/>High Yield Spread·MOVE 위험(RED) 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 중단(0%) "
+        "(단, Term Premium ≥1.0% 단독 발생 시에는 복합 주의 50%로 완화)"
+    ),
+    "OVERHEATED_CAUTION": (
+        "<b>발동 조건</b><br/>1단계 비위험 상태에서 ① S&amp;P 500 RSI(14) 75 이상 시 전면 매수 보류(0%) / "
+        "② RSI 75 미만 &amp; (VIX 15 미만 &amp; SKEW 150 이상 단독) 시 목표 매수가 도달 종목에 한해 30% 선별 허용"
+    ),
+    "NORMAL_HOLD": (
+        "<b>발동 조건</b><br/>안정(100%) · 경미 주의(75%) · 복합 주의(50%) 구간에서 VIX·낙폭 분할매수 및 과열·SKEW 경보 미도달 평시 상태"
+    ),
 }
 if tactical_action.startswith("BUY_STEP_"):
-    _stage_tip = "<b>발동 조건</b><br/>Macro 안정(VIX 20+ 또는 S&amp;P -10%, 비중 100%) / 주의(VIX 25+ 또는 S&amp;P -10%, 비중 50%) 진입 시 분할매수 단계 가동"
+    _stage_tip = (
+        "<b>발동 조건</b><br/>Macro 안정(100%)·경미 주의(75%)는 VIX 20+ 또는 S&amp;P -10% 도달 시, "
+        "복합 주의(50%)는 VIX 25+ 또는 S&amp;P -10% 도달 시 분할매수 1~4단계 가동"
+    )
 else:
     _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
 
 _action_tone = str(tactical_details.get("action_color", "GREEN"))
-_badge_text = tactical_details.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지")
+_badge_text = tactical_details.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지 (100%)")
 _strategy_pill_html = render_status_badge_html(_badge_text, tone=_action_tone, pill=True, size="lg")
 _strategy_badge_html = (
     '<span style="white-space:nowrap;">🧭 오늘의 투자 전략:</span> '
@@ -668,8 +694,8 @@ _strategy_badge_html = (
     )
 )
 _budget_tip = (
-    f"<b>권장 매수 예산</b><br/>평시 대비 <b>{int(round(position_scale * 100))}%</b> 규모로 분할 접근을 권장합니다. "
-    "주의 구간은 50% 축소, 위험·과열 구간은 0% 보류됩니다."
+    f"<b>권장 매수 예산</b><br/>평시 대비 <b>{scale_pct_int}%</b> 규모로 분할 접근을 권장합니다. "
+    "주의 구간은 경미 75%·복합 50%로 조절되며, SKEW 단독 경계·선행 바닥 정찰은 30%, 위험·RSI 과열 구간은 0% 보류됩니다."
 )
 _budget_pill_html = _tip_html(
     f'💰 권장 매수 금액: <span class="uv-num" style="margin-left:4px;">{_esc_tip(scale_label)}</span>',
@@ -680,16 +706,16 @@ _budget_pill_html = _tip_html(
 sub_tags_html = "".join(f'<span class="chip-tag">🏷️ {_esc_tip(t)}</span>' for t in sub_tags)
 
 INDICATOR_THRESHOLDS_TIP: dict[str, str] = {
-    "hy_spread": "안정 &lt;4.0% · 주의 4.0~5.0% · 위험 ≥5.0%",
+    "hy_spread": "안정 &lt;4.50% · 주의 4.50~5.50%(또는 5.50~7.50% &amp; 20일선 하회 진정) · 위험 ≥5.50%&amp;20일선 상회 또는 ≥7.50% · 바닥전환 60일고점≥6.0% 후 -0.5%p &amp; &lt;20일선",
     "move": "안정 &lt;100 · 주의 100~130 · 위험 ≥130",
-    "term_premium_10y": "안정 &lt;0.5% · 주의 0.5~1.0%(또는 21일 +0.30%p) · 위험 ≥1.0%",
-    "nfci": "안정 &lt;0.0 · 주의 0.0~+0.5 · 위험 ≥+0.5",
+    "term_premium_10y": "안정 &lt;0.50% · 주의 0.50~1.00%(또는 21일 +0.30%p, +0.40%p 급등주의) · 위험 ≥1.00% (단독 시 복합 주의 50%)",
+    "nfci": "안정 &lt;-0.10 · 주의 -0.10~+0.20 · 위험 ≥+0.20 · 바닥전환 26주고점≥+0.15 후 -0.05p &amp; &lt;4주선",
     "sahm": "안정 &lt;0.30%p · 주의 0.30~0.50%p · 위험 ≥0.50%p",
     "inflation_cross": "안정 CPI&lt;3% &amp; PPI≤CPI · 위험 CPI≥3.5% &amp; PPI 상승",
     "vix": "정상 &lt;20 · 분할매수 1단(20+) / 2단(25+) / 3단(30+) / 4단(40+)",
-    "sp500_drawdown": "정상 &gt;-5% · 초입 -5~-10% · 조정 -10~-20% · 약세 ≤-20%",
-    "sp500_rsi14": "과매도 ≤30 · 중립 30~70 · 주의 70~75 · 과열 ≥75",
-    "skew": "VIX&lt;15일 때만 작동: 주의 140~150 · 경보 ≥150",
+    "sp500_drawdown": "정상 &gt;-5% · 초입 -5~-10% · 조정 -10~-20% · 약세 ≤-20% (대바닥 정찰 ≤-18.5%)",
+    "sp500_rsi14": "과매도 ≤30 · 중립 30~70 · 주의 70~75 · 과열 ≥75 (0% 보류)",
+    "skew": "VIX&lt;15일 때만 작동: 주의 140~150 · 경보 ≥150 (단독 시 목표가 종목만 30%)",
 }
 _STRIP_SHORT_NAMES: dict[str, str] = {
     "hy_spread": "HY Spread",
@@ -838,25 +864,35 @@ def _render_macro_environment_zone() -> None:
         t2_pill_cls = tier_pill_cls_map.get(header_badges["tier2_badge_tone"], "tier-pill-green")
         t1_clean_txt, _ = strip_leading_status_emoji(header_badges["tier1_header_badge"])
         t2_clean_txt, _ = strip_leading_status_emoji(header_badges["tier2_header_badge"])
-        t1_tip_txt = {
-            "GREEN": "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 경보 없음 — 권장 매수 비중 100%",
-            "YELLOW": "<b>1단계 거시경제 주의</b><br/>그룹 A 주의 1개+ 또는 그룹 B 위험 1개 / 주의 2개+ — 권장 매수 비중 50% 축소",
-            "RED": "<b>1단계 거시경제 위험</b><br/>그룹 A 위험 1개+ 또는 그룹 B 위험 2개+ — 신규 매수 중단(현금 방어 우선)",
-        }.get(header_badges["tier1_badge_tone"], "1단계 거시경제 종합 상태")
+        if header_badges["tier1_badge_tone"] == "GREEN":
+            t1_tip_txt = "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 6개 지표 모두 안정 — 권장 매수 비중 100%"
+        elif header_badges["tier1_badge_tone"] == "YELLOW":
+            if macro_caution_tier == "MILD":
+                t1_tip_txt = "<b>1단계 거시경제 경미 주의</b><br/>단일 지표 주의 또는 그룹 B 완만한 주의(그룹 A 안정) — 권장 매수 비중 75%"
+            else:
+                t1_tip_txt = "<b>1단계 거시경제 복합 주의</b><br/>Term Premium ≥1.0% 단독 위험, 그룹 B 위험 1개, 그룹 A 주의 2개+, 또는 그룹 A·B 동시 주의 — 권장 매수 비중 50% 축소"
+        else:
+            t1_tip_txt = "<b>1단계 거시경제 위험</b><br/>High Yield Spread·MOVE 위험 또는 그룹 B 위험 2개+ — 신규 매수 중단(대바닥 신호 시 30~50% 선별 개방)"
         t1_pill_html = _tip_html(
             f'<span class="tier-pill {t1_pill_cls}">{render_dot_html(header_badges["tier1_badge_tone"])}<span>{_esc_tip(t1_clean_txt)}</span></span>',
             t1_tip_txt,
             align="right",
             bottom=True,
         )
+        _raw_turn_lbl = str(header_badges.get("tier1_turn_badge") or "")
+        _clean_turn_lbl = strip_leading_status_emoji(_raw_turn_lbl)[0].replace("🌟", "").strip()
+        if "선행 바닥 정찰" in _clean_turn_lbl:
+            _turn_tip_txt = "<b>선행 바닥 정찰</b><br/>S&amp;P 500 -18.5% 이하 투매 + (VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) — 평소 예산의 30% 선행 개방"
+        else:
+            _turn_tip_txt = "<b>매크로 바닥 전환 신호</b><br/>그룹 B 중 2개 이상(또는 그룹 B 1개+ &amp; 그룹 A 2개+) 고점 통과·완화 반전 감지"
         turn_badge_html = (
             _tip_html(
-                f'<span class="tier-pill tier-pill-turn">{render_dot_html("PURPLE", size="sm")}<span>{_esc_tip(header_badges["tier1_turn_badge"].replace("🌟", "").strip())}</span></span>',
-                "<b>매크로 바닥 전환 신호</b><br/>그룹 B 중 2개 이상(또는 그룹 B 1개+ &amp; 그룹 A 2개+) 고점 통과·완화 반전 감지",
+                f'<span class="tier-pill tier-pill-turn">{render_dot_html("PURPLE", size="sm")}<span>{_esc_tip(_clean_turn_lbl)}</span></span>',
+                _turn_tip_txt,
                 align="right",
                 bottom=True,
             )
-            if header_badges.get("tier1_turn_badge")
+            if _clean_turn_lbl
             else ""
         )
         t2_pill_html = _tip_html(
@@ -960,15 +996,21 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     if is_buy_locked:
         macro_alloc_html = '<div class="lock-pill">🔒 신규 매수 중단 구간 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
     elif is_active_buy_mode:
-        macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {_esc_tip(scale_label)}</div>'
-    elif is_overheated:
+        macro_alloc_html = f'<div class="scale-pill">💰 권장 매수 금액: {_esc_tip(scale_label)} ({scale_pct_int}%)</div>'
+    elif is_overheated_lock:
         macro_alloc_html = (
             f'<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:#F97316;">'
-            f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열 주의 — 추격 매수 자제 (목표 매수가 도달 시에만 검토)</span></span>'
+            f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열(RSI 75+) — 권장 매수 금액: 신규 매수 보류 (0%)</span></span>'
+            f'</div>'
+        )
+    elif is_skew_partial:
+        macro_alloc_html = (
+            f'<div class="lock-pill" style="background:rgba(249,115,22,0.14);border-color:#F97316;">'
+            f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>옵션 SKEW 경계 — 목표 매수가 도달 시 권장 예산: 평소 예산의 {scale_pct_int}%</span></span>'
             f'</div>'
         )
     else:
-        macro_alloc_html = f'<div class="scale-pill" style="background:rgba(148,163,184,0.16);border-color:rgba(148,163,184,0.36);">💰 목표 매수가 도달 시 권장 매수 금액: {_esc_tip(scale_label)}</div>'
+        macro_alloc_html = f'<div class="scale-pill" style="background:rgba(148,163,184,0.16);border-color:rgba(148,163,184,0.36);">💰 목표 매수가 도달 시 권장 매수 금액: 평소 예산의 {scale_pct_int}%</div>'
 
     per_label_tip = _tip_html(
         "<b>5년 평균 PER 비교</b>",
@@ -1107,10 +1149,12 @@ if active_view == "시그널 보드":
 
     if is_buy_locked:
         step3_budget_badge = "🔒 신규 매수 중단 · 권장 예산 0%"
-    elif is_overheated:
-        step3_budget_badge = f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열 경계 · 추격 매수 자제</span></span>'
+    elif is_overheated_lock:
+        step3_budget_badge = f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>단기 과열(RSI) · 권장 예산 0%</span></span>'
+    elif is_skew_partial:
+        step3_budget_badge = f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>옵션 SKEW 경계 · 목표가 종목만 {scale_pct_int}%</span></span>'
     else:
-        step3_budget_badge = f"💰 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)}"
+        step3_budget_badge = f"💰 목표 매수가 도달 시 권장 예산: 평소 예산의 {scale_pct_int}%"
 
     _render_html(
         f"""
@@ -1153,11 +1197,18 @@ if active_view == "시그널 보드":
             f'<span style="margin-left:6px;">거시경제 위험 경보가 켜져 있어 관심종목 관찰만 권장합니다 (권장 매수 금액: 신규 매수 보류 0%).</span></div>'
             f'</div>'
         )
-    elif is_overheated:
+    elif is_overheated_lock:
         _render_html(
             f'<div class="st-timing-bar st-bar-orange" style="margin:6px 0 12px 0;">'
-            f'<div>{render_status_badge_html("단기 과열 주의", tone="ORANGE", pill=True)} '
-            f'<span style="margin-left:6px;">성급한 추격 매수를 자제하고 목표 매수가까지 기다리세요.</span></div>'
+            f'<div>{render_status_badge_html("단기 과열 보류 (0%)", tone="ORANGE", pill=True)} '
+            f'<span style="margin-left:6px;">S&amp;P 500 RSI(14) 75 이상 과열 구간입니다. 추격 매수를 전면 보류하고 목표 매수가까지 기다리세요.</span></div>'
+            f'</div>'
+        )
+    elif is_skew_partial:
+        _render_html(
+            f'<div class="st-timing-bar st-bar-orange" style="margin:6px 0 12px 0;">'
+            f'<div>{render_status_badge_html(f"옵션 SKEW 경계 ({scale_pct_int}%)", tone="ORANGE", pill=True)} '
+            f'<span style="margin-left:6px;">지수·과열주 추격 매수는 자제하되, <b>3단계 목표 매수가에 도달한 소외 우량주에 한해 평소 예산의 {scale_pct_int}% 이내</b> 선별 분할매수를 허용합니다.</span></div>'
             f'</div>'
         )
     elif is_active_buy_mode:
@@ -1994,14 +2045,20 @@ else:
 
             if is_buy_locked:
                 det_alloc_pill = '<div class="lock-pill">🔒 1·2단계 거시 경보 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
-            elif is_overheated:
+            elif is_overheated_lock:
                 det_alloc_pill = (
                     f'<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:#F97316;">'
-                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>시장 단기 과열 주의 — 목표 매수가 도달 전 추격 매수 자제</span></span>'
+                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>1·2단계 단기 과열(RSI 75+) — 권장 매수 금액: 신규 매수 보류 (0%)</span></span>'
+                    f'</div>'
+                )
+            elif is_skew_partial:
+                det_alloc_pill = (
+                    f'<div class="lock-pill" style="background:rgba(249,115,22,0.14);border-color:#F97316;">'
+                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>1·2단계 옵션 SKEW 경계 — 목표 매수가 도달 시 권장 예산: 평소 예산의 {scale_pct_int}%</span></span>'
                     f'</div>'
                 )
             else:
-                det_alloc_pill = f'<div class="scale-pill" style="background:rgba(148,163,184,0.14);border-color:rgba(148,163,184,0.34);">💰 1·2단계 기준 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)}</div>'
+                det_alloc_pill = f'<div class="scale-pill" style="background:rgba(148,163,184,0.14);border-color:rgba(148,163,184,0.34);">💰 1·2단계 기준 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)} ({scale_pct_int}%)</div>'
 
             auto_comment = generate_rule_based_commentary(sel_row, rev_data=sel_rev_data)
             comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"

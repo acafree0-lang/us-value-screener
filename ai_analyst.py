@@ -209,20 +209,56 @@ def _build_analyst_prompt(
     # Top-down Stages 1~2 macro & market timing context
     if isinstance(macro_context, dict) and macro_context:
         td = macro_context.get("tactical_details") or {}
-        macro_status_raw = str(macro_context.get("macro_status", "GREEN"))
-        macro_kr_map = {"GREEN": "안정(양호)", "YELLOW": "주의(50% 축소)", "RED": "위험(신규 매수 중단)"}
-        macro_kr = macro_kr_map.get(macro_status_raw, macro_status_raw)
-        action_badge = str(td.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지"))
-        scale_label = str(td.get("position_scale_label", "평소 예산의 100%"))
+        macro_status_raw = str(macro_context.get("macro_status", "GREEN")).upper()
+        caution_tier = str(macro_context.get("macro_caution_tier") or td.get("macro_caution_tier") or "NONE").upper()
+        scout_mode = str(macro_context.get("bottom_scout_mode") or td.get("bottom_scout_mode") or "NONE").upper()
+        overheat_mode = str(macro_context.get("overheated_submode") or td.get("overheated_submode") or "NONE").upper()
+        t_act = str(macro_context.get("tactical_action", "NORMAL_HOLD")).upper()
+
         pos_scale = macro_context.get("position_scale", 1.0)
         try:
-            scale_pct = f"{float(pos_scale) * 100:.0f}%"
+            pos_scale_f = float(pos_scale)
+            scale_pct = f"{pos_scale_f * 100:.0f}%"
         except (TypeError, ValueError):
+            pos_scale_f = 1.0
             scale_pct = "N/A"
+
+        if macro_status_raw == "GREEN":
+            macro_kr = "안정(양호 · 기본 비중 100%)"
+        elif macro_status_raw == "YELLOW":
+            if caution_tier == "MILD":
+                macro_kr = "경미 주의(단일·완만 경보 · 기본 비중 75%)"
+            else:
+                macro_kr = "복합 주의(다중·강한 경보 · 기본 비중 50% 축소)"
+        elif macro_status_raw == "RED":
+            if t_act == "BOTTOM_SCOUT" and scout_mode == "CONFIRMED_50":
+                macro_kr = "위험 구간 내 매크로 바닥 전환 확인(대바닥 분할매수 50% 개방)"
+            elif t_act == "BOTTOM_SCOUT":
+                macro_kr = "위험 구간 내 선행 바닥 정찰(일간 투매·피크아웃 기반 30% 선행 개방)"
+            else:
+                macro_kr = "위험(신규 매수 전면 중단 0%)"
+        else:
+            macro_kr = macro_status_raw
+
+        tactical_extra = ""
+        if t_act == "OVERHEATED_CAUTION":
+            if overheat_mode == "SKEW_PARTIAL" or pos_scale_f > 0.0:
+                tactical_extra = f"\n- 2단계 세부 조건: 옵션 SKEW 단독 경계(지수·과열주 추격 자제, 3단계 목표 매수가 도달 소외 우량주만 {scale_pct} 선별 허용)"
+            else:
+                tactical_extra = "\n- 2단계 세부 조건: S&P 500 RSI(14) 75 이상 단기 과열(신규 매수 전면 보류 0%)"
+        elif t_act == "BOTTOM_SCOUT":
+            if scout_mode == "CONFIRMED_50":
+                tactical_extra = "\n- 2단계 세부 조건: 매크로 바닥 전환 확인 동반 대바닥 분할매수(평소 예산의 50%)"
+            else:
+                tactical_extra = "\n- 2단계 세부 조건: 후행 월간 지표 전환 전 선행 바닥 정찰(평소 예산의 30% 한도)"
+
+        action_badge = str(td.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지 (100%)"))
+        scale_label = str(td.get("position_scale_label", f"평소 예산의 {scale_pct}"))
         macro_block = (
             f"- 오늘의 투자 전략(1·2단계): {action_badge}\n"
             f"- 권장 매수 규모: {scale_label} (비율 {scale_pct})\n"
             f"- 1단계 거시경제 상태: {macro_kr} | 한 줄 안내: {td.get('one_line_guide', '')}"
+            f"{tactical_extra}"
         )
     else:
         macro_block = "- 1·2단계 거시·시장 전략: 별도 상위 제약 없음 (기본 매수 기준 적용)"

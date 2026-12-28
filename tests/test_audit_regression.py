@@ -30,6 +30,7 @@ import ai_analyst
 import charts
 import config
 import db_cache
+import macro_engine
 import scorer
 import stock_engine
 import ui_styles
@@ -671,6 +672,256 @@ class TestAuditRegressions(unittest.TestCase):
         # 4) Clearing both back to `[]` restores all 4 rows
         res_cleared = apply_fn(df, selected_sectors=[], selected_signals=[])
         self.assertEqual(len(res_cleared), 4)
+
+    def test_15_phase2_hy_spread_asymmetric_healing_and_nfci_thresholds(self) -> None:
+        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v6")
+        idx = pd.bdate_range("2026-09-01", periods=65)
+
+        # 1) HY 5.8% & >= SMA20 (widening above 5.5%) -> RED
+        hy_widening = pd.Series(np.concatenate([np.full(45, 4.8), np.linspace(5.2, 5.8, 20)]), index=idx)
+        c_wide = macro_engine._eval_hy_spread(hy_widening)
+        self.assertEqual(c_wide["risk_level"], "RED")
+        self.assertFalse(c_wide["is_healing"])
+
+        # 2) HY 5.8% & < SMA20 (peaked at 6.6% within 60D, now cooling below SMA20 ~6.25%) -> YELLOW healing + BLUE bottom
+        hy_healing = pd.Series(
+            np.concatenate([np.full(40, 5.0), np.full(20, 6.6), np.array([6.3, 6.1, 5.95, 5.85, 5.80])]),
+            index=idx,
+        )
+        c_heal = macro_engine._eval_hy_spread(hy_healing)
+        self.assertEqual(c_heal["risk_level"], "YELLOW")
+        self.assertTrue(c_heal["is_healing"])
+        self.assertIn("고점 통과 진정 국면", c_heal["status_label"])
+        self.assertIn("고점 통과 진정 국면", c_heal["interpretation"])
+        self.assertTrue(c_heal["is_bottom_signal"])
+
+        # 3) HY 7.6% -> unconditional RED even if below 20D SMA (~8.2%)
+        hy_extreme = pd.Series(np.concatenate([np.full(45, 8.4), np.full(19, 8.3), np.array([7.6])]), index=idx)
+        c_ext = macro_engine._eval_hy_spread(hy_extreme)
+        self.assertEqual(c_ext["risk_level"], "RED")
+
+        # 4) HY < 4.50% -> GREEN; 4.50~5.50% -> YELLOW
+        self.assertEqual(macro_engine._eval_hy_spread(pd.Series(np.full(25, 4.35), index=idx[:25]))["risk_level"], "GREEN")
+        self.assertEqual(macro_engine._eval_hy_spread(pd.Series(np.full(25, 4.85), index=idx[:25]))["risk_level"], "YELLOW")
+
+        # 5) NFCI post-2010 thresholds (-0.10 / +0.20) and 26W bottom (>= +0.15, -0.05 drop, < SMA4W)
+        w_idx = pd.date_range("2026-01-02", periods=30, freq="W-FRI")
+        self.assertEqual(macro_engine._eval_nfci(pd.Series(np.full(30, -0.25), index=w_idx))["risk_level"], "GREEN")
+        self.assertEqual(macro_engine._eval_nfci(pd.Series(np.full(30, -0.05), index=w_idx))["risk_level"], "YELLOW")
+        self.assertEqual(macro_engine._eval_nfci(pd.Series(np.full(30, 0.24), index=w_idx))["risk_level"], "RED")
+
+        nfci_turn = pd.Series(np.concatenate([np.full(25, -0.15), np.array([0.22, 0.19, 0.16, 0.13, 0.11])]), index=w_idx)
+        c_nf_turn = macro_engine._eval_nfci(nfci_turn)
+        self.assertEqual(c_nf_turn["risk_level"], "YELLOW")
+        self.assertTrue(c_nf_turn["is_bottom_signal"])
+
+    def test_16_phase2_term_premium_sole_red_and_yellow_two_tier_split(self) -> None:
+        def _card(cid: str, grp: str, rl: str = "GREEN", btm: bool = False) -> dict[str, object]:
+            return {
+                "id": cid,
+                "group": grp,
+                "name": cid,
+                "display_value": "0.0",
+                "risk_level": rl,
+                "display_tone": rl,
+                "is_bottom_signal": btm,
+            }
+
+        calm_tactical = {
+            "vix": {"id": "vix", "group": "T", "name": "VIX", "display_value": "16.0", "value": 16.0, "risk_level": "GREEN", "display_tone": "GREEN", "vix_stage": 0, "vix_peaked_out": False, "is_bottom_signal": False},
+            "sp500_drawdown": {"id": "sp500_drawdown", "group": "T", "name": "DD", "display_value": "-2.0%", "value": -2.0, "risk_level": "GREEN", "display_tone": "GREEN", "dd_stage": 0, "is_bottom_signal": False},
+            "sp500_rsi14": {"id": "sp500_rsi14", "group": "T", "name": "RSI", "display_value": "54.0", "value": 54.0, "risk_level": "GREEN", "display_tone": "GREEN", "is_bottom_signal": False},
+            "skew": {"id": "skew", "group": "T", "name": "SKEW", "display_value": "132.0", "value": 132.0, "risk_level": "GREEN", "display_tone": "GREEN", "is_bottom_signal": False},
+        }
+
+        # 1) Term Premium >= 1.0% sole RED (HY & MOVE GREEN, Group B RED < 2) -> YELLOW (STRICT, 0.50), NOT RED(0.0)
+        md_tp_sole = {
+            "hy_spread": _card("hy_spread", "A", "GREEN"),
+            "move": _card("move", "A", "GREEN"),
+            "term_premium_10y": _card("term_premium_10y", "A", "RED"),
+            "nfci": _card("nfci", "B", "GREEN"),
+            "sahm": _card("sahm", "B", "GREEN"),
+            "inflation_cross": _card("inflation_cross", "B", "YELLOW"),
+        }
+        res_tp = macro_engine.evaluate_priority_tree(md_tp_sole, calm_tactical)
+        self.assertEqual(res_tp["macro_status"], "YELLOW")
+        self.assertEqual(res_tp["macro_caution_tier"], "STRICT")
+        self.assertEqual(res_tp["tactical_action"], "NORMAL_HOLD")
+        self.assertAlmostEqual(res_tp["position_scale"], 0.50)
+        badges_tp = macro_engine.resolve_tier_header_badges(res_tp)
+        self.assertIn("Macro 복합 주의 · 비중 50%", badges_tp["tier1_header_badge"])
+
+        # Also verify 21D change >= +0.40%p adds "단기 금리 급등 주의"
+        tp_idx = pd.bdate_range("2026-11-01", periods=25)
+        tp_surge = pd.Series(np.concatenate([np.full(5, 0.35), np.linspace(0.40, 0.85, 20)]), index=tp_idx)
+        tp_card = macro_engine._eval_term_premium_10y(tp_surge)
+        self.assertTrue(tp_card["is_rate_surge_21d"])
+        self.assertIn("단기 금리 급등 주의", tp_card["interpretation"])
+
+        # 2) Mild YELLOW (0.75): e.g. PPI > CPI alone (Group A all GREEN, Group B 1 YELLOW)
+        md_mild = {
+            "hy_spread": _card("hy_spread", "A", "GREEN"),
+            "move": _card("move", "A", "GREEN"),
+            "term_premium_10y": _card("term_premium_10y", "A", "GREEN"),
+            "nfci": _card("nfci", "B", "GREEN"),
+            "sahm": _card("sahm", "B", "GREEN"),
+            "inflation_cross": _card("inflation_cross", "B", "YELLOW"),
+        }
+        res_mild = macro_engine.evaluate_priority_tree(md_mild, calm_tactical)
+        self.assertEqual(res_mild["macro_status"], "YELLOW")
+        self.assertEqual(res_mild["macro_caution_tier"], "MILD")
+        self.assertAlmostEqual(res_mild["position_scale"], 0.75)
+        self.assertIn("Macro 경미 주의 · 비중 75%", macro_engine.resolve_tier_header_badges(res_mild)["tier1_header_badge"])
+
+        # Mild YELLOW triggers BUY_STEP_1 at VIX = 21.5 (scale 0.75), whereas Strict YELLOW skips VIX 20~25 (NORMAL_HOLD, scale 0.50)
+        vix21_tactical = dict(
+            calm_tactical,
+            vix=dict(calm_tactical["vix"], value=21.5, vix_stage=1),
+        )
+        res_mild_vix21 = macro_engine.evaluate_priority_tree(md_mild, vix21_tactical)
+        self.assertEqual(res_mild_vix21["tactical_action"], "BUY_STEP_1")
+        self.assertAlmostEqual(res_mild_vix21["position_scale"], 0.75)
+
+        md_strict_ab = dict(md_mild, move=_card("move", "A", "YELLOW"))  # Group A 1 YELLOW + Group B 1 YELLOW -> STRICT
+        res_strict_vix21 = macro_engine.evaluate_priority_tree(md_strict_ab, vix21_tactical)
+        self.assertEqual(res_strict_vix21["macro_caution_tier"], "STRICT")
+        self.assertEqual(res_strict_vix21["tactical_action"], "NORMAL_HOLD")
+        self.assertAlmostEqual(res_strict_vix21["position_scale"], 0.50)
+
+    def test_17_phase2_bottom_scout_two_stage_and_overheated_split_with_short_timing(self) -> None:
+        def _card(cid: str, grp: str, rl: str = "GREEN", btm: bool = False) -> dict[str, object]:
+            return {
+                "id": cid,
+                "group": grp,
+                "name": cid,
+                "display_value": "0.0",
+                "risk_level": rl,
+                "display_tone": rl,
+                "is_bottom_signal": btm,
+            }
+
+        # 1) Early Bottom Scout (`EARLY_30`, 0.30): Macro RED, macro_bottom_turn=False, DD <= -18.5%, Group A bottom >= 1
+        md_red_early = {
+            "hy_spread": _card("hy_spread", "A", "RED", btm=False),
+            "move": _card("move", "A", "YELLOW", btm=True),  # 1 daily Group-A bottom signal
+            "term_premium_10y": _card("term_premium_10y", "A", "GREEN", btm=False),
+            "nfci": _card("nfci", "B", "YELLOW", btm=False),
+            "sahm": _card("sahm", "B", "GREEN", btm=False),
+            "inflation_cross": _card("inflation_cross", "B", "YELLOW", btm=False),
+        }
+        tc_deep = {
+            "vix": {"id": "vix", "group": "T", "name": "VIX", "display_value": "31.0", "value": 31.0, "risk_level": "RED", "display_tone": "BLUE", "vix_stage": 3, "vix_peaked_out": False, "is_bottom_signal": True},
+            "sp500_drawdown": {"id": "sp500_drawdown", "group": "T", "name": "DD", "display_value": "-19.2%", "value": -19.2, "risk_level": "YELLOW", "display_tone": "BLUE", "dd_stage": 2, "is_bottom_signal": True},
+            "sp500_rsi14": {"id": "sp500_rsi14", "group": "T", "name": "RSI", "display_value": "28.0", "value": 28.0, "risk_level": "GREEN", "display_tone": "BLUE", "is_bottom_signal": True},
+            "skew": {"id": "skew", "group": "T", "name": "SKEW", "display_value": "120.0", "value": 120.0, "risk_level": "GREEN", "display_tone": "GREEN", "is_bottom_signal": False},
+        }
+        res_early = macro_engine.evaluate_priority_tree(md_red_early, tc_deep)
+        self.assertEqual(res_early["macro_status"], "RED")
+        self.assertFalse(res_early["macro_bottom_turn"])
+        self.assertEqual(res_early["tactical_action"], "BOTTOM_SCOUT")
+        self.assertEqual(res_early["bottom_scout_mode"], "EARLY_30")
+        self.assertAlmostEqual(res_early["position_scale"], 0.30)
+        b_early = macro_engine.resolve_tier_header_badges(res_early)
+        self.assertIn("선행 바닥 정찰", b_early["tier1_turn_badge"])
+        self.assertIn("30%", b_early["tier2_header_badge"])
+
+        # 2) Confirmed Bottom Scout (`CONFIRMED_50`, 0.50): Macro RED + macro_bottom_turn=True (Group B bottoms >= 2)
+        md_red_conf = dict(
+            md_red_early,
+            sahm=_card("sahm", "B", "RED", btm=True),
+            inflation_cross=_card("inflation_cross", "B", "YELLOW", btm=True),
+        )
+        res_conf = macro_engine.evaluate_priority_tree(md_red_conf, tc_deep)
+        self.assertTrue(res_conf["macro_bottom_turn"])
+        self.assertEqual(res_conf["tactical_action"], "BOTTOM_SCOUT")
+        self.assertEqual(res_conf["bottom_scout_mode"], "CONFIRMED_50")
+        self.assertAlmostEqual(res_conf["position_scale"], 0.50)
+        b_conf = macro_engine.resolve_tier_header_badges(res_conf)
+        self.assertIn("매크로 바닥 전환", b_conf["tier1_turn_badge"])
+        self.assertIn("50%", b_conf["tier2_header_badge"])
+
+        # 3) OVERHEATED_CAUTION split: RSI >= 75 -> 0.0 (blocks short-term timing) vs SKEW-only -> 0.30 (does NOT block)
+        md_green = {k: _card(k, "A" if k in ("hy_spread", "move", "term_premium_10y") else "B", "GREEN") for k in md_red_early}
+        tc_rsi_lock = {
+            "vix": {"id": "vix", "group": "T", "name": "VIX", "display_value": "13.5", "value": 13.5, "risk_level": "GREEN", "display_tone": "GREEN", "vix_stage": 0, "vix_peaked_out": False, "is_bottom_signal": False},
+            "sp500_drawdown": {"id": "sp500_drawdown", "group": "T", "name": "DD", "display_value": "-0.5%", "value": -0.5, "risk_level": "GREEN", "display_tone": "GREEN", "dd_stage": 0, "is_bottom_signal": False},
+            "sp500_rsi14": {"id": "sp500_rsi14", "group": "T", "name": "RSI", "display_value": "76.4", "value": 76.4, "risk_level": "ORANGE", "display_tone": "ORANGE", "is_bottom_signal": False},
+            "skew": {"id": "skew", "group": "T", "name": "SKEW", "display_value": "155.0", "value": 155.0, "risk_level": "ORANGE", "display_tone": "ORANGE", "is_bottom_signal": False},
+        }
+        res_rsi = macro_engine.evaluate_priority_tree(md_green, tc_rsi_lock)
+        self.assertEqual(res_rsi["tactical_action"], "OVERHEATED_CAUTION")
+        self.assertEqual(res_rsi["overheated_submode"], "RSI_LOCK")
+        self.assertAlmostEqual(res_rsi["position_scale"], 0.0)
+        self.assertIn("단기 과열(RSI) · 매수 보류 (0%)", macro_engine.resolve_tier_header_badges(res_rsi)["tier2_header_badge"])
+
+        tc_skew_only = dict(
+            tc_rsi_lock,
+            sp500_rsi14={"id": "sp500_rsi14", "group": "T", "name": "RSI", "display_value": "58.0", "value": 58.0, "risk_level": "GREEN", "display_tone": "GREEN", "is_bottom_signal": False},
+        )
+        res_skew = macro_engine.evaluate_priority_tree(md_green, tc_skew_only)
+        self.assertEqual(res_skew["tactical_action"], "OVERHEATED_CAUTION")
+        self.assertEqual(res_skew["overheated_submode"], "SKEW_PARTIAL")
+        self.assertAlmostEqual(res_skew["position_scale"], 0.30)
+        self.assertIn("옵션 SKEW 경계 · 목표가 종목만 30%", macro_engine.resolve_tier_header_badges(res_skew)["tier2_header_badge"])
+
+        # Verify evaluate_short_term_timing blocking behavior:
+        # RSI_LOCK (0.0) -> TOP_ALERT_HOLD (`⛔`), whereas SKEW_PARTIAL (0.30) & EARLY_30 (0.30) -> NOT blocked + 30% cap note
+        rebound_prices = pd.DataFrame(
+            {
+                "Open": np.concatenate([np.linspace(110, 95, 35), np.array([95.5, 96.0, 96.5, 97.5, 99.0])]),
+                "High": np.concatenate([np.linspace(111, 96, 35), np.array([96.5, 97.0, 97.5, 98.5, 100.0])]),
+                "Low": np.concatenate([np.linspace(109, 94, 35), np.array([94.5, 95.0, 95.5, 96.5, 98.0])]),
+                "Close": np.concatenate([np.linspace(110, 95, 35), np.array([95.2, 95.8, 96.4, 97.8, 99.5])]),
+                "Volume": np.full(40, 1_200_000),
+            },
+            index=pd.bdate_range("2026-10-01", periods=40),
+        )
+        sb_stock = {
+            "Ticker": "MSFT",
+            "Close": 99.5,
+            "Target_SMA200": 108.0,
+            "SMA_200_diff_pct": -7.87,
+            "BB40_pct_b": 0.12,
+            "Action_Signal": config.ACTION_SIGNAL_LABELS["STRONG_BUY"],
+            "Is_Earnings_Warning": False,
+        }
+
+        st_rsi_block = stock_engine.evaluate_short_term_timing(price_df=rebound_prices, stock_row=sb_stock, macro_dash=res_rsi)
+        self.assertEqual(st_rsi_block["code"], "TOP_ALERT_HOLD")
+
+        st_skew_open = stock_engine.evaluate_short_term_timing(price_df=rebound_prices, stock_row=sb_stock, macro_dash=res_skew)
+        self.assertNotEqual(st_skew_open["code"], "TOP_ALERT_HOLD")
+        self.assertIn("현재 시장 제한 예산(30%) 한도 내 대응", st_skew_open["verdict_message"])
+
+        st_early_open = stock_engine.evaluate_short_term_timing(price_df=rebound_prices, stock_row=sb_stock, macro_dash=res_early)
+        self.assertNotEqual(st_early_open["code"], "TOP_ALERT_HOLD")
+        self.assertIn("현재 시장 제한 예산(30%) 한도 내 대응", st_early_open["verdict_message"])
+
+        # Also check Gemini AI prompt carries Phase 2 context accurately
+        ai_prompt_skew = ai_analyst._build_analyst_prompt(sb_stock, [], macro_context=res_skew, short_term_timing=st_skew_open)
+        self.assertIn("옵션 SKEW 단독 경계", ai_prompt_skew)
+        self.assertIn("30%", ai_prompt_skew)
+
+    def test_18_premarket_vix_future_date_filtering(self) -> None:
+        gspc_dates = pd.to_datetime(["2026-12-22", "2026-12-23", "2026-12-24"])
+        vix_dates_premarket = pd.to_datetime(["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28"])
+
+        raw_pre = {
+            "^GSPC": pd.Series([7318.07, 7378.44, 7430.93], index=gspc_dates),
+            "^VIX": pd.Series([17.35, 15.68, 14.82, 17.05], index=vix_dates_premarket),
+            "^MOVE": pd.Series([86.89, 85.05, 82.73], index=gspc_dates),
+            "^SKEW": pd.Series([152.34, 154.80, 152.37], index=gspc_dates),
+        }
+        aligned_pre = macro_engine._align_yf_series_map_to_gspc(raw_pre)
+        self.assertEqual(str(aligned_pre["^VIX"].index[-1].date()), "2026-12-24")
+        self.assertAlmostEqual(float(aligned_pre["^VIX"].iloc[-1]), 14.82)
+
+        # Once regular US trading opens on 2026-12-28, ^GSPC also has 2026-12-28 -> intraday VIX 17.05 is preserved
+        gspc_open_dates = pd.to_datetime(["2026-12-22", "2026-12-23", "2026-12-24", "2026-12-28"])
+        raw_open = dict(raw_pre, **{"^GSPC": pd.Series([7318.07, 7378.44, 7430.93, 7412.10], index=gspc_open_dates)})
+        aligned_open = macro_engine._align_yf_series_map_to_gspc(raw_open)
+        self.assertEqual(str(aligned_open["^VIX"].index[-1].date()), "2026-12-28")
+        self.assertAlmostEqual(float(aligned_open["^VIX"].iloc[-1]), 17.05)
 
 
 if __name__ == "__main__":

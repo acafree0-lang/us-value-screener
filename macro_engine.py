@@ -18,9 +18,31 @@ import yfinance as yf
 from fredapi import Fred
 
 from config import (
+    BOTTOM_SCOUT_CONFIRMED_SCALE,
+    BOTTOM_SCOUT_DRAWDOWN_MAX,
+    BOTTOM_SCOUT_EARLY_SCALE,
+    BOTTOM_SCOUT_VIX_MIN,
     FRED_SERIES_IDS,
+    HY_SPREAD_BOTTOM_DROP_MIN,
+    HY_SPREAD_BOTTOM_PEAK_MIN,
+    HY_SPREAD_EXTREME_RED,
+    HY_SPREAD_GREEN_MAX,
+    HY_SPREAD_HEALING_MIN,
+    MACRO_SCALE_GREEN,
+    MACRO_SCALE_RED,
+    MACRO_SCALE_YELLOW_MILD,
+    MACRO_SCALE_YELLOW_STRICT,
     MACRO_YF_TICKERS,
+    NFCI_BOTTOM_DROP_MIN,
+    NFCI_BOTTOM_PEAK_MIN,
+    NFCI_GREEN_MAX,
+    NFCI_RED_MIN,
     RSI_PERIOD,
+    SKEW_PARTIAL_CAP_SCALE,
+    TERM_PREMIUM_21D_SURGE_WARN,
+    TERM_PREMIUM_21D_YELLOW_JUMP,
+    TERM_PREMIUM_RED_MIN,
+    TERM_PREMIUM_YELLOW_MIN,
     TTL_DAILY_DATA,
     get_fred_api_key,
 )
@@ -28,7 +50,7 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MACRO_CACHE_KEY = "macro:official_3tier_v5"
+MACRO_CACHE_KEY = "macro:official_3tier_v6"
 
 RISK_BADGE_MAP: dict[str, str] = {
     "GREEN": "🟢 안정",
@@ -133,9 +155,66 @@ def _drawdown_to_stage(dd_pct: float | None) -> int:
 # ---------------------------------------------------------------------------
 # Raw Series Fetchers (100% Official FRED + yfinance, Fault-Isolated)
 # ---------------------------------------------------------------------------
+def _normalize_daily_series(s: pd.Series | None) -> pd.Series:
+    """Normalize a raw daily Close series to timezone-naive calendar dates, dropping genuine NaNs first."""
+    if s is None or s.empty:
+        return pd.Series(dtype="float64")
+    clean = pd.to_numeric(s, errors="coerce").dropna()
+    if clean.empty:
+        return pd.Series(dtype="float64")
+    idx = pd.to_datetime(clean.index, errors="coerce")
+    if getattr(idx, "tz", None) is not None:
+        try:
+            idx = idx.tz_convert("America/New_York").tz_localize(None)
+        except Exception:
+            idx = idx.tz_localize(None)
+    clean.index = pd.DatetimeIndex(idx.normalize()).astype("datetime64[ns]")
+    clean = clean[~clean.index.isna()].sort_index()
+    clean = clean[~clean.index.duplicated(keep="last")]
+    return clean.astype("float64")
+
+
+def _align_yf_series_map_to_gspc(raw_map: dict[str, pd.Series]) -> dict[str, pd.Series]:
+    """Align `^MOVE`, `^VIX`, `^GSPC`, `^SKEW` to `^GSPC` trading dates (`<= last_gspc_date`).
+
+    Prevents pre-market CBOE global session `^VIX` ticks (dated ahead of `^GSPC`'s last completed
+    or active cash session) from shifting the previous close's macro/tactical verdict before US market open.
+    Once US regular trading opens, `^GSPC` has today's date so live intraday values flow through normally.
+    """
+    cleaned_map: dict[str, pd.Series] = {
+        sym: _normalize_daily_series(raw_map.get(sym)) for sym in MACRO_YF_TICKERS
+    }
+    for sym, s in raw_map.items():
+        if sym not in cleaned_map:
+            cleaned_map[sym] = _normalize_daily_series(s)
+
+    gspc_s = cleaned_map.get("^GSPC", pd.Series(dtype="float64"))
+    if gspc_s.empty:
+        return cleaned_map
+
+    last_gspc_date = gspc_s.index[-1]
+    gspc_cal = gspc_s.index
+
+    aligned_map: dict[str, pd.Series] = {}
+    for sym, s in cleaned_map.items():
+        if s.empty:
+            aligned_map[sym] = s
+            continue
+        clipped = s.loc[s.index <= last_gspc_date]
+        if clipped.empty:
+            aligned_map[sym] = pd.Series(dtype="float64")
+            continue
+        if sym == "^GSPC":
+            aligned_map[sym] = clipped
+        else:
+            union_idx = clipped.index.union(gspc_cal).sort_values()
+            aligned_map[sym] = clipped.reindex(union_idx).ffill(limit=5).reindex(gspc_cal).dropna()
+    return aligned_map
+
+
 def _fetch_yfinance_series_map() -> dict[str, pd.Series]:
-    """Batch-download 2Y daily Close series for ^MOVE, ^VIX, ^GSPC, ^SKEW with ffill().dropna()."""
-    series_map: dict[str, pd.Series] = {}
+    """Batch-download 2Y daily Close series for ^MOVE, ^VIX, ^GSPC, ^SKEW aligned to ^GSPC trading dates."""
+    raw_series_map: dict[str, pd.Series] = {}
     try:
         raw = yf.download(
             MACRO_YF_TICKERS,
@@ -165,23 +244,19 @@ def _fetch_yfinance_series_map() -> dict[str, pd.Series]:
                 else:
                     sub = raw
                 if not sub.empty and "Close" in sub.columns:
-                    s = pd.to_numeric(sub["Close"], errors="coerce")
+                    # Drop genuine NaNs BEFORE any ffill so pre-market rows on sibling tickers don't leak fake dates
+                    s = pd.to_numeric(sub["Close"], errors="coerce").dropna()
 
-            if s.dropna().empty:
+            if s.empty:
                 hist = yf.Ticker(sym).history(period="2y", auto_adjust=False)
                 if hist is not None and not hist.empty and "Close" in hist.columns:
-                    s = pd.to_numeric(hist["Close"], errors="coerce")
-
-            if not s.empty:
-                if isinstance(s.index, pd.DatetimeIndex) and s.index.tz is not None:
-                    s.index = s.index.tz_localize(None)
-                s = s.sort_index().ffill().dropna()
+                    s = pd.to_numeric(hist["Close"], errors="coerce").dropna()
         except Exception as exc:
             logger.warning("yfinance series extraction failed for %s: %s", sym, exc)
             s = pd.Series(dtype="float64")
-        series_map[sym] = s
+        raw_series_map[sym] = s
 
-    return series_map
+    return _align_yf_series_map_to_gspc(raw_series_map)
 
 
 def _fetch_fred_series_map() -> dict[str, pd.Series]:
@@ -219,7 +294,7 @@ def _fetch_fred_series_map() -> dict[str, pd.Series]:
 # Stage 1: Macro Check Evaluators (6 Official Indicators: Group A + Group B)
 # ---------------------------------------------------------------------------
 def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
-    """1. High Yield Spread (FRED: BAMLH0A0HYM2, Daily, %)."""
+    """1. High Yield Spread (FRED: BAMLH0A0HYM2, Daily, %) — Asymmetric widening vs healing phase."""
     if s is None or len(s) < 2:
         return _delayed_card("hy_spread", "High Yield Spread", "[일간]", "FRED: BAMLH0A0HYM2", group="A")
 
@@ -228,19 +303,40 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
     delta = curr - prev
     max_60d = float(s.tail(60).max())
     ma_20d = float(s.tail(20).mean())
+    is_healing = False
 
-    if curr >= 5.0:
+    if curr >= HY_SPREAD_EXTREME_RED:
         risk = "RED"
-        note = "High Yield Spread 급등 — 기업 신용 경색 경보 (5.0% 이상)"
-    elif curr >= 4.0:
+        badge = RISK_BADGE_MAP["RED"]
+        note = f"High Yield Spread 극단적 신용 위기 경보 ({HY_SPREAD_EXTREME_RED:.2f}% 이상)"
+    elif curr >= HY_SPREAD_HEALING_MIN and curr >= ma_20d:
+        risk = "RED"
+        badge = RISK_BADGE_MAP["RED"]
+        note = f"High Yield Spread 위험선 상회 및 확장 중 — 신용 경색 경보 ({HY_SPREAD_HEALING_MIN:.2f}% 이상 & 20일선 상회)"
+    elif curr >= HY_SPREAD_HEALING_MIN and curr < ma_20d:
         risk = "YELLOW"
-        note = "High Yield Spread 확대 주의 (4.0% ~ 5.0%)"
+        is_healing = True
+        badge = "🟡 주의 (고점 통과 진정 국면)"
+        note = f"고점 통과 진정 국면 — {HY_SPREAD_HEALING_MIN:.2f}~{HY_SPREAD_EXTREME_RED:.2f}% 구간이나 20일선 하회 치유 중"
+    elif curr >= HY_SPREAD_GREEN_MAX:
+        risk = "YELLOW"
+        badge = RISK_BADGE_MAP["YELLOW"]
+        note = f"High Yield Spread 확대 주의 ({HY_SPREAD_GREEN_MAX:.2f}% ~ {HY_SPREAD_HEALING_MIN:.2f}%)"
     else:
         risk = "GREEN"
-        note = "High Yield Spread 안정 — 기업 신용 위험 낮음 (4.0% 미만)"
+        badge = RISK_BADGE_MAP["GREEN"]
+        note = f"High Yield Spread 안정 — 기업 신용 위험 낮음 ({HY_SPREAD_GREEN_MAX:.2f}% 미만)"
 
-    is_bottom = bool(max_60d >= 6.5 and curr <= (max_60d - 0.5) and curr < ma_20d)
-    bottom_note = f"60일 최고치({max_60d:.2f}%) 통과 후 0.5%p 이상 축소 및 20일 평균({ma_20d:.2f}%) 하회" if is_bottom else ""
+    is_bottom = bool(
+        max_60d >= HY_SPREAD_BOTTOM_PEAK_MIN
+        and curr <= (max_60d - HY_SPREAD_BOTTOM_DROP_MIN)
+        and curr < ma_20d
+    )
+    bottom_note = (
+        f"60일 최고치({max_60d:.2f}%) 통과 후 {HY_SPREAD_BOTTOM_DROP_MIN:.2f}%p 이상 축소 및 20일 평균({ma_20d:.2f}%) 하회"
+        if is_bottom
+        else ""
+    )
 
     return {
         "id": "hy_spread",
@@ -250,6 +346,9 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
         "source": "FRED: BAMLH0A0HYM2",
         "as_of": str(s.index[-1].date()),
         "value": round(curr, 2),
+        "ma_20d": round(ma_20d, 3),
+        "max_60d": round(max_60d, 2),
+        "is_healing": is_healing,
         "display_value": f"{curr:.2f}%",
         "delta": round(delta, 2),
         "delta_text": _fmt_delta(delta, 2, "%p"),
@@ -257,7 +356,7 @@ def _eval_hy_spread(s: pd.Series | None) -> dict[str, Any]:
         "display_tone": risk,
         "is_bottom_signal": is_bottom,
         "bottom_note": bottom_note,
-        "status_label": RISK_BADGE_MAP[risk],
+        "status_label": badge,
         "interpretation": f"{note} · 20일 평균 {ma_20d:.2f}%",
         "is_delayed": False,
     }
@@ -322,16 +421,18 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
     chg_21d = curr - ref_21d
     max_60d = float(s.tail(60).max())
     ma_20d = float(s.tail(20).mean())
+    is_rate_surge = bool(chg_21d >= TERM_PREMIUM_21D_SURGE_WARN)
+    surge_suffix = " · 단기 금리 급등 주의" if is_rate_surge else ""
 
-    if curr >= 1.0:
+    if curr >= TERM_PREMIUM_RED_MIN:
         risk = "RED"
-        note = "10년물 Term Premium 급등 — 주식 밸류에이션 부담 경보 (1.0% 이상)"
-    elif curr >= 0.5 or chg_21d >= 0.30:
+        note = f"10년물 Term Premium 급등 — 주식 밸류에이션 부담 경보 (1.0% 이상, 최근 1개월 {chg_21d:+.2f}%p){surge_suffix}"
+    elif curr >= TERM_PREMIUM_YELLOW_MIN or chg_21d >= TERM_PREMIUM_21D_YELLOW_JUMP:
         risk = "YELLOW"
-        if curr < 0.5 and chg_21d >= 0.30:
-            note = f"최근 1개월 10년물 Term Premium 급등 주의 (21거래일 {chg_21d:+.2f}%p)"
+        if curr < TERM_PREMIUM_YELLOW_MIN and chg_21d >= TERM_PREMIUM_21D_YELLOW_JUMP:
+            note = f"최근 1개월 10년물 Term Premium 급등 주의 (21거래일 {chg_21d:+.2f}%p){surge_suffix}"
         else:
-            note = f"10년물 Term Premium 상승 주의 (0.5~1.0%, 최근 1개월 {chg_21d:+.2f}%p)"
+            note = f"10년물 Term Premium 상승 주의 (0.5~1.0%, 최근 1개월 {chg_21d:+.2f}%p){surge_suffix}"
     else:
         risk = "GREEN"
         note = f"10년물 Term Premium 안정 (0.5% 미만, 최근 1개월 {chg_21d:+.2f}%p)"
@@ -351,6 +452,7 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
         "delta": round(delta, 3),
         "delta_text": _fmt_delta(delta, 2, "%p"),
         "change_21d": round(chg_21d, 3),
+        "is_rate_surge_21d": is_rate_surge,
         "risk_level": risk,
         "display_tone": risk,
         "is_bottom_signal": is_bottom,
@@ -362,7 +464,7 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
 
 
 def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
-    """4. Chicago Fed National Financial Conditions Index (FRED: NFCI, Weekly)."""
+    """4. Chicago Fed National Financial Conditions Index (FRED: NFCI, Weekly) — Post-2010 calibrated."""
     if s is None or len(s) < 2:
         return _delayed_card("nfci", "NFCI", "[주간]", "FRED: NFCI", group="B")
 
@@ -372,21 +474,29 @@ def _eval_nfci(s: pd.Series | None) -> dict[str, Any]:
     max_26w = float(s.tail(26).max())
     ma_4w = float(s.tail(4).mean())
 
-    if curr >= 0.50:
+    if curr >= NFCI_RED_MIN:
         risk = "RED"
         badge = "🔴 위험 (금융 경색)"
-        note = "시중 유동성 및 신용 여건 경색 (+0.50 이상)"
-    elif curr >= 0.0:
+        note = f"시중 유동성 및 신용 여건 경색 ({NFCI_RED_MIN:+.2f} 이상)"
+    elif curr >= NFCI_GREEN_MAX:
         risk = "YELLOW"
         badge = "🟡 주의 (긴축 주의)"
-        note = "시중 금융 여건 긴축 전환 주의 (0.0 ~ +0.50)"
+        note = f"시중 금융 여건 긴축 전환 주의 ({NFCI_GREEN_MAX:+.2f} ~ {NFCI_RED_MIN:+.2f})"
     else:
         risk = "GREEN"
         badge = "🟢 안정 (완화·양호)"
-        note = "시중 금융 여건 완화 및 유동성 양호 (0.0 미만)"
+        note = f"시중 금융 여건 완화 및 유동성 양호 ({NFCI_GREEN_MAX:+.2f} 미만)"
 
-    is_bottom = bool(max_26w >= 0.50 and curr < ma_4w)
-    bottom_note = f"26주 고점({max_26w:+.2f}) 통과 후 최근 4주 평균({ma_4w:+.2f}) 하회" if is_bottom else ""
+    is_bottom = bool(
+        max_26w >= NFCI_BOTTOM_PEAK_MIN
+        and curr <= (max_26w - NFCI_BOTTOM_DROP_MIN)
+        and curr < ma_4w
+    )
+    bottom_note = (
+        f"26주 고점({max_26w:+.2f}) 통과 후 {NFCI_BOTTOM_DROP_MIN:.2f}p 이상 완화 및 최근 4주 평균({ma_4w:+.2f}) 하회"
+        if is_bottom
+        else ""
+    )
 
     return {
         "id": "nfci",
@@ -782,28 +892,54 @@ def _eval_skew(s: pd.Series | None, vix_curr: float | None) -> dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Pure Deterministic Composite Verdict & 5-Branch Priority Tree
+# Pure Deterministic Composite Verdict & 5-Branch Priority Tree (Phase 2)
 # ---------------------------------------------------------------------------
 def evaluate_priority_tree(
     macro_details: dict[str, dict[str, Any]],
     tactical_cards: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Compute Stage-1 `macro_status`, `macro_bottom_turn`, and strict 5-branch `tactical_action`."""
+    """Compute Stage-1 `macro_status` (with 2-tier `YELLOW`: MILD 75% vs STRICT 50%),
+    `macro_bottom_turn`, and strict 5-branch `tactical_action`."""
+    hy_card = macro_details.get("hy_spread", {})
+    move_card = macro_details.get("move", {})
+    tp_card = macro_details.get("term_premium_10y", {})
+
     group_a = [macro_details[k] for k in ("hy_spread", "move", "term_premium_10y") if k in macro_details]
     group_b = [macro_details[k] for k in ("nfci", "sahm", "inflation_cross") if k in macro_details]
 
-    a_red = sum(1 for c in group_a if c["risk_level"] == "RED")
-    a_yellow = sum(1 for c in group_a if c["risk_level"] == "YELLOW")
-    b_red = sum(1 for c in group_b if c["risk_level"] == "RED")
-    b_yellow = sum(1 for c in group_b if c["risk_level"] == "YELLOW")
+    hy_rl = str(hy_card.get("risk_level", "GREEN"))
+    mv_rl = str(move_card.get("risk_level", "GREEN"))
+    tp_rl = str(tp_card.get("risk_level", "GREEN"))
 
-    # ① Stage-1 Composite Macro Verdict (`macro_status`)
-    if a_red >= 1 or b_red >= 2:
+    a_yellow = sum(1 for c in group_a if c.get("risk_level") == "YELLOW")
+    b_red = sum(1 for c in group_b if c.get("risk_level") == "RED")
+    b_yellow = sum(1 for c in group_b if c.get("risk_level") == "YELLOW")
+    all_green = all(c.get("risk_level", "GREEN") == "GREEN" for c in (group_a + group_b))
+
+    # ① Stage-1 Composite Macro Verdict (`macro_status`, `macro_caution_tier`, `macro_base_scale`)
+    # Note: Sole Term Premium RED (when HY != RED, MOVE != RED, Group B RED < 2) routes to YELLOW (STRICT, 50%).
+    if (hy_rl == "RED") or (mv_rl == "RED") or (b_red >= 2):
         macro_status = "RED"
-    elif a_yellow >= 1 or b_red == 1 or b_yellow >= 2:
-        macro_status = "YELLOW"
-    else:
+        macro_caution_tier = "NONE"
+        macro_base_scale = MACRO_SCALE_RED
+    elif all_green:
         macro_status = "GREEN"
+        macro_caution_tier = "NONE"
+        macro_base_scale = MACRO_SCALE_GREEN
+    else:
+        macro_status = "YELLOW"
+        is_strict_caution = bool(
+            (tp_rl == "RED")
+            or (b_red >= 1)
+            or (a_yellow >= 2)
+            or (a_yellow >= 1 and b_yellow >= 1)
+        )
+        if is_strict_caution:
+            macro_caution_tier = "STRICT"
+            macro_base_scale = MACRO_SCALE_YELLOW_STRICT
+        else:
+            macro_caution_tier = "MILD"
+            macro_base_scale = MACRO_SCALE_YELLOW_MILD
 
     # Stage-1 Bottom Turn Auxiliary Badge (`macro_bottom_turn`)
     a_bottoms = sum(1 for c in group_a if c.get("is_bottom_signal"))
@@ -833,26 +969,56 @@ def evaluate_priority_tree(
     cooldown_notice = "직전 매수 후 매수 간격 1~2주 유지 권장" if vix_peaked_out else ""
 
     sub_tags: list[str] = []
+    bottom_scout_mode = "NONE"
+    overheated_submode = "NONE"
+
+    # Helper checks for Branch 1 (BOTTOM_SCOUT) and Branch 3 (BUY_STEP)
+    vix_35_peaked = bool(vix_num >= BOTTOM_SCOUT_VIX_MIN and vix_peaked_out)
+    dd_deep_185 = bool(dd_num <= BOTTOM_SCOUT_DRAWDOWN_MAX)
+    confirmed_bottom_50 = bool(
+        macro_status == "RED" and macro_bottom_turn and (dd_deep_185 or vix_35_peaked)
+    )
+    early_bottom_30 = bool(
+        macro_status == "RED"
+        and (not macro_bottom_turn)
+        and dd_deep_185
+        and (vix_35_peaked or a_bottoms >= 1)
+    )
+
+    is_green_or_mild = (macro_status == "GREEN") or (
+        macro_status == "YELLOW" and macro_caution_tier == "MILD"
+    )
+    is_strict_yellow = macro_status == "YELLOW" and macro_caution_tier == "STRICT"
 
     # ② Strict 5-Priority Action Tree (`if / elif` order strictly enforced)
-    # 1순위: BOTTOM_SCOUT (🟣 과매도 반등 분할매수 검토 — 평소 예산의 30~50%)
-    if (
-        macro_status == "RED"
-        and macro_bottom_turn
-        and ((vix_num >= 35.0 and vix_peaked_out) or (dd_num <= -20.0))
-    ):
+    # 1순위: BOTTOM_SCOUT (🟣 대바닥 선행 정찰 30% / 매크로 바닥 전환 확인 50%)
+    if confirmed_bottom_50 or early_bottom_30:
         tactical_action = "BOTTOM_SCOUT"
-        position_scale = 0.35
-        scale_label = "평소 예산의 30~50%"
-        action_badge = "🟣 과매도 반등 분할매수 검토 — 평소 예산의 30~50%"
         action_color = "PURPLE"
-        tier2_header_badge = "🟣 과매도 반등 · 소액 분할 (30~50%)"
         tier2_badge_tone = "PURPLE"
-        one_line_guide = (
-            "거시경제 위험 구간이지만 핵심 지표의 바닥 전환 신호와 극심한 과매도(VIX 35 이상 고점 통과 후 하락 전환 또는 S&P 500 -20% 하락)가 "
-            "동시에 확인되었습니다. 평소 예산의 30~50% 수준으로만 신중하게 소액 분할 진입을 검토하세요."
-        )
-        sub_tags.append("🌟 매크로 바닥 전환 + 과매도 반등 확인")
+        if confirmed_bottom_50:
+            bottom_scout_mode = "CONFIRMED_50"
+            position_scale = BOTTOM_SCOUT_CONFIRMED_SCALE
+            scale_label = "매크로 바닥 전환 확인 · 평소 예산의 50%"
+            action_badge = "🟣 대바닥 전환 확인 분할매수 — 평소 예산의 50%"
+            tier2_header_badge = "🟣 대바닥 전환 확인 · 분할매수 (50%)"
+            one_line_guide = (
+                "거시경제 위험 구간이지만 매크로 바닥 전환 확인과 극심한 과매도(S&P 500 -18.5% 이하 하락 또는 VIX 35 이상 피크아웃)가 "
+                "동시에 확인되었습니다. 매크로 바닥 전환 확인 기준으로 평소 예산의 50% 분할매수를 검토하세요."
+            )
+            sub_tags.append("🌟 매크로 바닥 전환 확인 · 평소 예산의 50% 분할매수")
+        else:
+            bottom_scout_mode = "EARLY_30"
+            position_scale = BOTTOM_SCOUT_EARLY_SCALE
+            scale_label = "선행 바닥 정찰 · 평소 예산의 30%"
+            action_badge = "🟣 대바닥 선행 정찰 분할매수 — 평소 예산의 30%"
+            tier2_header_badge = "🟣 대바닥 선행 정찰 · 소액 분할 (30%)"
+            one_line_guide = (
+                "거시경제 위험 구간에서 후행 월간 지표 전환 전이나, S&P 500 -18.5% 이하 하락과 일간 공포·채권 피크아웃이 선행 확인되었습니다. "
+                "평소 예산의 30% 한도 선행 분할매수로만 신중하게 접근하세요."
+            )
+            sub_tags.append("🟣 선행 바닥 정찰 · 평소 예산의 30% 한도 선행 분할매수")
+
         if rsi_num <= 30.0:
             sub_tags.append("RSI 과매도 동반 (매수 신뢰도 상승)")
         if vix_peaked_out:
@@ -865,14 +1031,14 @@ def evaluate_priority_tree(
         scale_label = "신규 매수 보류 (0%)"
         action_badge = "🔴 신규 매수 중단 — 현금 비중 방어 우선"
         action_color = "RED"
-        tier2_header_badge = "🔴 Macro 위험 구간 · 관망"
+        tier2_header_badge = "🔴 Macro 위험 구간 · 관망 (0%)"
         tier2_badge_tone = "RED"
         if macro_bottom_turn:
             one_line_guide = (
                 "거시경제 위험 경보가 켜져 있어 신규 분할매수를 중단하고 현금 비중을 방어하는 구간입니다. "
-                "(매크로 바닥 전환 신호가 감지되었으나, S&P 500 -20% 하락 또는 VIX 35 이상 고점 통과 후 하락 전환 전까지 매수 보류를 유지합니다.)"
+                "(매크로 바닥 전환 신호가 감지되었으나, S&P 500 -18.5% 하락 또는 VIX 35 이상 피크아웃 전까지 매수 보류를 유지합니다.)"
             )
-            sub_tags.append("매크로 바닥 전환 감지 — S&P 500 -20% 또는 VIX 35 고점 통과 후 하락 전환 대기")
+            sub_tags.append("매크로 바닥 전환 감지 — S&P 500 -18.5% 또는 VIX 35 피크아웃 대기")
         else:
             one_line_guide = (
                 "채권·신용 시장 불안 또는 경기침체 위험 신호가 커진 상태입니다. "
@@ -880,29 +1046,35 @@ def evaluate_priority_tree(
             )
             sub_tags.append("🔒 거시경제 위험 경보로 신규 매수 중단 중")
 
-    # 3순위: BUY_STEP_1~4 (🔵 분할매수 1~4단계 구간)
+    # 3순위: BUY_STEP_1~4 (🔵 분할매수 1~4단계 구간: GREEN 100% / MILD 75% / STRICT 50%)
     elif (
-        (macro_status == "GREEN" and (vix_num >= 20.0 or dd_num <= -10.0))
-        or (macro_status == "YELLOW" and (vix_num >= 25.0 or dd_num <= -10.0))
+        (is_green_or_mild and (vix_num >= 20.0 or dd_num <= -10.0))
+        or (is_strict_yellow and (vix_num >= 25.0 or dd_num <= -10.0))
     ):
         eff_stage = max(1, min(4, vix_buy_stage))
         vix_buy_stage = eff_stage
         tactical_action = f"BUY_STEP_{eff_stage}"
-        tier2_header_badge = f"🔵 조정 진입 · 분할매수 {eff_stage}단계"
+        position_scale = macro_base_scale
+        pct_int = int(round(position_scale * 100))
+        scale_label = f"평소 예산의 {pct_int}%"
+        tier2_header_badge = f"🔵 조정 진입 · 분할매수 {eff_stage}단계 ({pct_int}%)"
         tier2_badge_tone = "BLUE"
-        if macro_status == "GREEN":
-            position_scale = 1.0
-            scale_label = "평소 예산의 100%"
-            action_badge = f"🔵 분할매수 {eff_stage}단계 구간"
-            macro_ctx = "거시경제 여건이 안정적인 상태에서"
-        else:
-            position_scale = 0.5
-            scale_label = "평소 예산의 50%"
-            action_badge = f"🔵 분할매수 {eff_stage}단계 구간 — 매수 금액 50% 축소"
-            macro_ctx = "경제 지표 주의 구간이므로 매수 비중을 50%로 줄여"
-            sub_tags.append("Macro 주의 — 비중 50% 축소")
-
         action_color = "BLUE"
+
+        if macro_status == "GREEN":
+            action_badge = f"🔵 분할매수 {eff_stage}단계 구간 (100%)"
+            macro_ctx = "거시경제 여건이 안정적인 상태에서"
+        elif macro_caution_tier == "MILD":
+            action_badge = f"🔵 분할매수 {eff_stage}단계 구간 — 경미 주의 비중 75%"
+            macro_ctx = "1단계 경미 주의 구간이므로 매수 비중을 75%로 조절하여"
+            sub_tags.append("Macro 경미 주의 — 비중 75% 적용")
+        else:
+            action_badge = f"🔵 분할매수 {eff_stage}단계 구간 — 복합 주의 비중 50%"
+            macro_ctx = "1단계 복합 주의 구간이므로 매수 비중을 50%로 줄여"
+            sub_tags.append("Macro 복합 주의 — 비중 50% 축소")
+
+        if tp_rl == "RED":
+            sub_tags.append("10년물 Term Premium 1.0% 상회 — 복합 주의 반영")
         if rsi_num <= 30.0:
             sub_tags.append("RSI 과매도 동반 (매수 신뢰도 상승)")
         if vix_peaked_out:
@@ -913,66 +1085,97 @@ def evaluate_priority_tree(
             f"아래 우량 저평가 종목 중 목표 매수가에 도달한 종목을 {scale_label}로 나누어 매수하세요."
         )
 
-    # 4순위: OVERHEATED_CAUTION (🟠 단기 과열 주의 — 추격 매수 자제)
+    # 4순위: OVERHEATED_CAUTION (🟠 단기 과열 이원화: RSI>=75 전면 보류 0% vs SKEW 단독 목표가 종목만 30%)
     elif macro_status != "RED" and (rsi_num >= 75.0 or (vix_num < 15.0 and skew_num >= 150.0)):
         tactical_action = "OVERHEATED_CAUTION"
-        position_scale = 0.0
-        scale_label = "신규 매수 보류 (0%)"
-        action_badge = "🟠 단기 과열 주의 — 추격 매수 자제"
         action_color = "ORANGE"
-        tier2_header_badge = "🟠 단기 과열 · SKEW 경보 (매수 보류)"
         tier2_badge_tone = "ORANGE"
-        if rsi_num >= 75.0:
-            sub_tags.append(f"S&P 500 RSI 단기 과열 ({rsi_num:.1f})")
-        if vix_num < 15.0 and skew_num >= 150.0:
-            sub_tags.append(f"VIX {vix_num:.1f} 저변동성 · SKEW 경보 ({skew_num:.1f})")
-        one_line_guide = (
-            "S&P 500 RSI 단기 과열 또는 저변동성 속 SKEW 경보가 켜진 구간입니다. "
-            "성급한 추격 매수를 자제하고 관심 종목이 목표 매수가(200일선 및 볼린저밴드 하단)로 내려올 때까지 기다리세요."
-        )
 
-    # 5순위: NORMAL_HOLD (🟢 정상 구간 / 🟡 신중 모드)
+        if rsi_num >= 75.0:
+            overheated_submode = "RSI_LOCK"
+            position_scale = 0.0
+            scale_label = "신규 매수 보류 (0%)"
+            action_badge = "🟠 단기 과열 주의(RSI 75+) — 추격 매수 보류 (0%)"
+            tier2_header_badge = "🟠 단기 과열(RSI) · 매수 보류 (0%)"
+            sub_tags.append(f"S&P 500 RSI 단기 과열 ({rsi_num:.1f})")
+            if vix_num < 15.0 and skew_num >= 150.0:
+                sub_tags.append(f"VIX {vix_num:.1f} 저변동성 · SKEW 경보 ({skew_num:.1f}) 동반")
+            one_line_guide = (
+                "S&P 500 RSI(14) 75 이상 단기 과열 구간입니다. "
+                "성급한 추격 매수를 전면 보류하고 관심 종목이 목표 매수가(200일선 및 볼린저밴드 하단)로 내려올 때까지 기다리세요."
+            )
+        else:
+            overheated_submode = "SKEW_PARTIAL"
+            position_scale = round(min(macro_base_scale, SKEW_PARTIAL_CAP_SCALE), 2)
+            pct_int = int(round(position_scale * 100))
+            scale_label = f"목표 매수가 종목만 평소 예산의 {pct_int}%"
+            action_badge = f"🟠 옵션 SKEW 경계 — 목표 매수가 종목만 {pct_int}% 선별 허용"
+            tier2_header_badge = f"🟠 옵션 SKEW 경계 · 목표가 종목만 {pct_int}%"
+            sub_tags.append(f"VIX {vix_num:.1f} 저변동성 · SKEW 경보 ({skew_num:.1f}) 단독")
+            sub_tags.append(f"목표 매수가 도달 소외 우량주만 {pct_int}% 한도 허용")
+            one_line_guide = (
+                f"저변동성 속 옵션 SKEW 경보 구간입니다. 지수·과열주 추격 매수는 자제하되, "
+                f"3단계 목표 매수가에 도달한 소외 우량주에 한해 평소 예산의 {pct_int}% 이내 선별 분할매수를 허용합니다."
+            )
+
+    # 5순위: NORMAL_HOLD (🟢 정상 구간 100% / 🟡 경미 주의 75% · 복합 주의 50%)
     else:
         tactical_action = "NORMAL_HOLD"
-        tier2_header_badge = "🟢 타이밍 중립 · 목표 매수가 대기"
+        position_scale = macro_base_scale
+        pct_int = int(round(position_scale * 100))
+        scale_label = f"평소 예산의 {pct_int}%"
+        tier2_header_badge = f"🟢 타이밍 중립 · 목표 매수가 대기 ({pct_int}%)"
         tier2_badge_tone = "GREEN"
-        if macro_status == "GREEN":
-            position_scale = 1.0
-            scale_label = "평소 예산의 100%"
-            action_badge = "🟢 정상 구간 — 기존 보유 및 적립 유지"
-            action_color = "GREEN"
-        else:
-            position_scale = 0.5
-            scale_label = "평소 예산의 50%"
-            action_badge = "🟡 신중 모드 — 관망 및 매수 금액 50% 축소"
-            action_color = "YELLOW"
-            sub_tags.append("Macro 주의 — 비중 50% 축소")
 
-        if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
-            sub_tags.append("VIX 1차 분할매수 보류 (VIX 25 이상 대기)")
+        if macro_status == "GREEN":
+            action_badge = "🟢 정상 구간 — 기존 보유 및 적립 유지 (100%)"
+            action_color = "GREEN"
+        elif macro_caution_tier == "MILD":
+            action_badge = "🟡 경미 주의 모드 — 선별 접근 및 매수 금액 75% 조절"
+            action_color = "YELLOW"
+            sub_tags.append("Macro 경미 주의 — 비중 75% 적용")
+        else:
+            action_badge = "🟡 복합 주의 모드 — 관망 및 매수 금액 50% 축소"
+            action_color = "YELLOW"
+            sub_tags.append("Macro 복합 주의 — 비중 50% 축소")
+
+        if tp_rl == "RED":
+            sub_tags.append("10년물 Term Premium 1.0% 단독 위험 — 복합 주의(50%) 완화 적용")
+        if is_strict_yellow and 20.0 <= vix_num < 25.0:
+            sub_tags.append("VIX 1차 분할매수 보류 (복합 주의 · VIX 25 이상 대기)")
         if -10.0 < dd_num <= -5.0:
             sub_tags.append("S&P 500 단기 조정 초입 — 추가 하락 관망")
         if vix_peaked_out and vix_num >= 20.0:
             sub_tags.append(cooldown_notice)
 
-        if macro_status == "YELLOW" and 20.0 <= vix_num < 25.0:
+        if is_strict_yellow and 20.0 <= vix_num < 25.0:
             one_line_guide = (
-                "Macro 주의(비중 50%) 신호가 있어 VIX 1차 분할매수를 보류하고 더 확실한 조정(VIX 25 이상 또는 S&P 500 -10% 하락)을 기다리는 구간입니다. "
-                "개별 종목 접근 시에도 평소 예산의 50% 이내로 신중하게 대응하세요."
+                "1단계 복합 주의(비중 50%) 신호가 있어 VIX 1차 분할매수를 보류하고 더 확실한 조정(VIX 25 이상 또는 S&P 500 -10% 하락)을 기다리는 구간입니다. "
+                "개별 목표 매수가 도달 종목 접근 시에도 평소 예산의 50% 이내로 신중하게 대응하세요."
             )
         else:
             one_line_guide = (
                 "시장 전체의 큰 폭 조정은 아직 없는 평시 흐름입니다. "
-                "기존 보유 비중을 유지하면서 개별 종목이 목표 매수가(200일선 및 볼린저밴드 하단)에 도달했을 때만 선별적으로 검토하세요."
+                f"기존 보유 비중을 유지하면서 개별 종목이 목표 매수가(200일선 및 볼린저밴드 하단)에 도달했을 때만 평소 예산의 {pct_int}% 범위에서 선별적으로 검토하세요."
             )
 
-    tier1_header_badge = {
-        "GREEN": "🟢 Macro 안정 · 비중 100%",
-        "YELLOW": "🟡 Macro 주의 · 비중 50%",
-        "RED": "🔴 Macro 위험 · 신규 매수 중단",
-    }.get(macro_status, "🟢 Macro 안정 · 비중 100%")
+    if macro_status == "GREEN":
+        tier1_header_badge = "🟢 Macro 안정 · 비중 100%"
+    elif macro_status == "YELLOW":
+        if macro_caution_tier == "MILD":
+            tier1_header_badge = "🟡 Macro 경미 주의 · 비중 75%"
+        else:
+            tier1_header_badge = "🟡 Macro 복합 주의 · 비중 50%"
+    else:
+        tier1_header_badge = "🔴 Macro 위험 · 신규 매수 중단"
+
     tier1_badge_tone = macro_status if macro_status in ("GREEN", "YELLOW", "RED") else "GREEN"
-    tier1_turn_badge = "🌟 매크로 바닥 전환" if macro_bottom_turn else ""
+    if tactical_action == "BOTTOM_SCOUT" and bottom_scout_mode == "EARLY_30":
+        tier1_turn_badge = "🟣 선행 바닥 정찰"
+    elif macro_bottom_turn:
+        tier1_turn_badge = "🌟 매크로 바닥 전환"
+    else:
+        tier1_turn_badge = ""
 
     # Collect active warning chips & bottom-signal chips across all 10 indicators
     active_warnings: list[str] = []
@@ -1012,11 +1215,18 @@ def evaluate_priority_tree(
         "sub_tags": sub_tags,
         "cooldown_notice": cooldown_notice,
         "is_buy_locked": tactical_action == "LOCK_DEFENSE",
+        "macro_caution_tier": macro_caution_tier,
+        "bottom_scout_mode": bottom_scout_mode,
+        "overheated_submode": overheated_submode,
     }
 
     return {
         "macro_status": macro_status,
+        "macro_caution_tier": macro_caution_tier,
+        "macro_base_scale": macro_base_scale,
         "macro_bottom_turn": macro_bottom_turn,
+        "bottom_scout_mode": bottom_scout_mode,
+        "overheated_submode": overheated_submode,
         "macro_details": macro_details,
         "tactical_action": tactical_action,
         "tactical_details": tactical_details,
@@ -1037,39 +1247,54 @@ def resolve_tier_header_badges(macro_dash: dict[str, Any]) -> dict[str, str]:
     """Return 1:1 synchronized Tier-1 and Tier-2 right-side header badges & tones from a macro_dash payload."""
     td = macro_dash.get("tactical_details") or {}
     m_status = str(macro_dash.get("macro_status", "GREEN")).upper()
+    m_caution = str(macro_dash.get("macro_caution_tier") or td.get("macro_caution_tier") or "NONE").upper()
     m_turn = bool(macro_dash.get("macro_bottom_turn", False))
     t_action = str(macro_dash.get("tactical_action", "NORMAL_HOLD")).upper()
+    scout_mode = str(macro_dash.get("bottom_scout_mode") or td.get("bottom_scout_mode") or "NONE").upper()
+    overheat_mode = str(macro_dash.get("overheated_submode") or td.get("overheated_submode") or "NONE").upper()
+    try:
+        pos_scale = float(macro_dash.get("position_scale", 1.0))
+    except (TypeError, ValueError):
+        pos_scale = 1.0
+    pct_int = int(round(pos_scale * 100))
 
-    t1_badge = str(
-        macro_dash.get("tier1_header_badge")
-        or td.get("tier1_header_badge")
-        or {
-            "GREEN": "🟢 Macro 안정 · 비중 100%",
-            "YELLOW": "🟡 Macro 주의 · 비중 50%",
-            "RED": "🔴 Macro 위험 · 신규 매수 중단",
-        }.get(m_status, "🟢 Macro 안정 · 비중 100%")
-    )
+    if m_status == "GREEN":
+        default_t1 = "🟢 Macro 안정 · 비중 100%"
+    elif m_status == "YELLOW":
+        default_t1 = "🟡 Macro 경미 주의 · 비중 75%" if m_caution == "MILD" else "🟡 Macro 복합 주의 · 비중 50%"
+    else:
+        default_t1 = "🔴 Macro 위험 · 신규 매수 중단"
+
+    t1_badge = str(macro_dash.get("tier1_header_badge") or td.get("tier1_header_badge") or default_t1)
     t1_tone = str(
         macro_dash.get("tier1_badge_tone")
         or td.get("tier1_badge_tone")
         or (m_status if m_status in ("GREEN", "YELLOW", "RED") else "GREEN")
     )
+
+    default_turn = (
+        "🟣 선행 바닥 정찰"
+        if (t_action == "BOTTOM_SCOUT" and scout_mode == "EARLY_30")
+        else ("🌟 매크로 바닥 전환" if m_turn else "")
+    )
     t1_turn = str(
         macro_dash.get("tier1_turn_badge")
         or td.get("tier1_turn_badge")
-        or ("🌟 매크로 바닥 전환" if m_turn else "")
+        or default_turn
     )
 
     t2_badge = macro_dash.get("tier2_header_badge") or td.get("tier2_header_badge")
     t2_tone = macro_dash.get("tier2_badge_tone") or td.get("tier2_badge_tone")
 
     if not t2_badge or not t2_tone:
-        # Strict 1:1 fallback following the exact 5-priority `if / elif` order
         if t_action == "BOTTOM_SCOUT":
-            t2_badge = "🟣 과매도 반등 · 소액 분할 (30~50%)"
+            if scout_mode == "CONFIRMED_50" or pct_int >= 50:
+                t2_badge = "🟣 대바닥 전환 확인 · 분할매수 (50%)"
+            else:
+                t2_badge = "🟣 대바닥 선행 정찰 · 소액 분할 (30%)"
             t2_tone = "PURPLE"
         elif t_action == "LOCK_DEFENSE" or m_status == "RED":
-            t2_badge = "🔴 Macro 위험 구간 · 관망"
+            t2_badge = "🔴 Macro 위험 구간 · 관망 (0%)"
             t2_tone = "RED"
         elif t_action.startswith("BUY_STEP_"):
             try:
@@ -1077,13 +1302,16 @@ def resolve_tier_header_badges(macro_dash: dict[str, Any]) -> dict[str, str]:
             except (TypeError, ValueError):
                 stage_num = int(macro_dash.get("vix_buy_stage") or 1)
             stage_num = max(1, min(4, stage_num))
-            t2_badge = f"🔵 조정 진입 · 분할매수 {stage_num}단계"
+            t2_badge = f"🔵 조정 진입 · 분할매수 {stage_num}단계 ({pct_int}%)"
             t2_tone = "BLUE"
         elif t_action == "OVERHEATED_CAUTION":
-            t2_badge = "🟠 단기 과열 · SKEW 경보 (매수 보류)"
+            if overheat_mode == "SKEW_PARTIAL" or pct_int > 0:
+                t2_badge = f"🟠 옵션 SKEW 경계 · 목표가 종목만 {pct_int}%"
+            else:
+                t2_badge = "🟠 단기 과열(RSI) · 매수 보류 (0%)"
             t2_tone = "ORANGE"
         else:
-            t2_badge = "🟢 타이밍 중립 · 목표 매수가 대기"
+            t2_badge = f"🟢 타이밍 중립 · 목표 매수가 대기 ({pct_int}%)"
             t2_tone = "GREEN"
 
     return {

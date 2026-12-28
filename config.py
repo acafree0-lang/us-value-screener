@@ -508,6 +508,34 @@ VIX_SPLIT_BUY_STAGES: list[int] = [20, 25, 30, 40]
 SP500_DRAWDOWN_BUY_STAGES: list[float] = [-10.0, -15.0, -20.0, -30.0]
 RSI_PERIOD: int = 14
 
+# Phase 2 Calibrated Macro & Market Timing Thresholds (16Y Backtest Validated)
+HY_SPREAD_GREEN_MAX: float = 4.50
+HY_SPREAD_HEALING_MIN: float = 5.50
+HY_SPREAD_EXTREME_RED: float = 7.50
+HY_SPREAD_BOTTOM_PEAK_MIN: float = 6.00
+HY_SPREAD_BOTTOM_DROP_MIN: float = 0.50
+
+NFCI_GREEN_MAX: float = -0.10
+NFCI_RED_MIN: float = 0.20
+NFCI_BOTTOM_PEAK_MIN: float = 0.15
+NFCI_BOTTOM_DROP_MIN: float = 0.05
+
+TERM_PREMIUM_YELLOW_MIN: float = 0.50
+TERM_PREMIUM_RED_MIN: float = 1.00
+TERM_PREMIUM_21D_YELLOW_JUMP: float = 0.30
+TERM_PREMIUM_21D_SURGE_WARN: float = 0.40
+
+MACRO_SCALE_GREEN: float = 1.00
+MACRO_SCALE_YELLOW_MILD: float = 0.75
+MACRO_SCALE_YELLOW_STRICT: float = 0.50
+MACRO_SCALE_RED: float = 0.00
+
+BOTTOM_SCOUT_DRAWDOWN_MAX: float = -18.5
+BOTTOM_SCOUT_VIX_MIN: float = 35.0
+BOTTOM_SCOUT_EARLY_SCALE: float = 0.30
+BOTTOM_SCOUT_CONFIRMED_SCALE: float = 0.50
+SKEW_PARTIAL_CAP_SCALE: float = 0.30
+
 # ---------------------------------------------------------------------------
 # Finviz Rate-Limit / Outage Fallback Universe (Top 30 S&P 500 + Top 30 Nasdaq-100)
 # ---------------------------------------------------------------------------

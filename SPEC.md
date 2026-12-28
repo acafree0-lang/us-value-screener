@@ -29,7 +29,8 @@ us-value-screener/
 ├── tests/
 │   └── test_audit_regression.py # Automated regression test suite (timezone, weight SSOT, bucket priority, cache)
 ├── scripts/
-│   └── collect_estimates.py # Daily post-close consensus EPS/Revenue snapshot collector (`data-history` branch)
+│   ├── collect_estimates.py # Daily post-close consensus EPS/Revenue snapshot collector (`data-history` branch)
+│   └── backtest_macro_regime.py # 16-year (2011-2026) lag-adjusted Tier 1-2 regime backtest & live parity verifier
 └── .github/workflows/
     └── daily_estimates.yml # Weekday post-close GitHub Actions workflow (`git worktree` -> `data-history` CSV)
 ```
@@ -49,32 +50,42 @@ us-value-screener/
 4. **5-Year & 1-Year Historical Valuation Medians (No Web Scraping)**:
    - Combine quarterly TTM EPS, TTM EBITDA, TTM FCF, Book Value, Net Debt, and Shares Outstanding with 5-year daily Close prices using `pandas.merge_asof` (backward match by quarter end + 45-day filing lag to prevent look-ahead bias).
    - Calculate 5-year Median and 1-year Median for `PER`, `EV/EBITDA`, `P/FCF`, and `PBR` (exclude negative multiples when computing medians).
-5. **Zero-Scraping 3-Tier Macro & Market Tactical Engine (`fredapi` + `yfinance` ONLY)**:
+5. **Zero-Scraping 3-Tier Macro & Market Tactical Engine (`fredapi` + `yfinance` ONLY, SQLite Key `macro:official_3tier_v6`)**:
    - **No scraping, no unofficial JSON/CSV/Excel downloads, and no manual inputs**: Use strictly **6 official FRED series** (`BAMLH0A0HYM2`, `THREEFYTP10`, `NFCI`, `SAHMREALTIME`, `PPIFIS`, `CPIAUCSL`) and **4 standard `yfinance` indices** (`^MOVE`, `^VIX`, `^GSPC`, `^SKEW`).
+   - **Pre-Market Derivative Desync Guard**: Aligns all 4 `yfinance` series (`^MOVE`, `^VIX`, `^GSPC`, `^SKEW`) to `^GSPC` trading dates (`<= last_gspc_date`, dropping genuine NaNs before `ffill(limit=5)`) so pre-market CBOE global session `^VIX` ticks ahead of `^GSPC` never alter the prior regular close's verdict before US cash market open.
    - **Separate `risk_level` (`"GREEN"` | `"YELLOW"` | `"RED"` | `"ORANGE"`) and `is_bottom_signal` (`bool`)** on every indicator so bottom-turn signals never overwrite active risk warnings.
-   - **Fault Tolerance**: Apply `ffill().dropna()` on all time series and isolate each indicator with `try-except` (defaulting failed cards to `GREEN / 데이터 일시 지연`).
-   - **Tier-1 Macro Gate (6 Indicators)**:
+   - **Fault Tolerance**: Isolate each indicator with `try-except` (defaulting failed cards to `GREEN / 데이터 일시 지연`).
+   - **Tier-1 Macro Gate (6 Indicators — Phase 2 16Y Backtest Calibrated)**:
      - *Group A — Immediate Credit/Bond Risk (3)*:
-       1. **High Yield Spread** (`FRED: BAMLH0A0HYM2`, Daily, %): `<4.0` GREEN / `4.0~5.0` YELLOW / `>=5.0` RED. Bottom (`🔵`): 60D max `>=6.5` AND `curr <= max_60d - 0.5` AND `curr < MA20`.
-       2. **MOVE Index** (`yfinance: ^MOVE`, Daily): `<100` GREEN / `100~130` YELLOW (`120+` "경계 강화") / `>=130` RED. Bottom (`🔵`): 60D max `>=130` AND `curr < MA20`.
-       3. **10Y Term Premium** (`FRED: THREEFYTP10`, Daily, %): `<0.5` (with 21D change `<+0.30%p`) GREEN / `0.5~1.0` or 21D change `>=+0.30%p` YELLOW / `>=1.0` RED. Bottom (`🔵`): 60D max `>=1.0` AND `curr <= max_60d - 0.15` AND `curr < MA20`.
+       1. **High Yield Spread** (`FRED: BAMLH0A0HYM2`, Daily, %): `<4.50` GREEN / `4.50~5.50` OR `(5.50~7.50 & curr < SMA20)` YELLOW (`"고점 통과 진정 국면"` healing phase) / `>=7.50` OR `(>=5.50 & curr >= SMA20)` RED. Bottom (`🔵`): 60D max `>=6.00` AND `curr <= max_60d - 0.50` AND `curr < SMA20`.
+       2. **MOVE Index** (`yfinance: ^MOVE`, Daily): `<100` GREEN / `100~130` YELLOW (`120+` "경계 강화") / `>=130` RED. Bottom (`🔵`): 60D max `>=130` AND `curr < SMA20`.
+       3. **10Y Term Premium** (`FRED: THREEFYTP10`, Daily, %): `<0.50` (with 21D change `<+0.30%p`) GREEN / `0.50~1.00` or 21D change `>=+0.30%p` YELLOW / `>=1.00` RED (appends `"단기 금리 급등 주의"` when 21D change `>=+0.40%p`). Bottom (`🔵`): 60D max `>=1.00` AND `curr <= max_60d - 0.15` AND `curr < SMA20`.
      - *Group B — Medium-Term Macro Health (3, 100% FRED)*:
-       4. **Chicago Fed NFCI** (`FRED: NFCI`, Weekly): `<0.0` GREEN / `0.0~+0.50` YELLOW / `>=+0.50` RED. Bottom (`🔵`): 26W max `>=+0.50` AND `curr < MA4W`.
+       4. **Chicago Fed NFCI** (`FRED: NFCI`, Weekly): `<-0.10` GREEN / `-0.10~+0.20` YELLOW / `>=+0.20` RED. Bottom (`🔵`): 26W max `>=+0.15` AND `curr <= max_26w - 0.05` AND `curr < SMA4W`.
        5. **Sahm Rule Recession Indicator** (`FRED: SAHMREALTIME`, Monthly, %p): `<0.30` GREEN / `0.30~0.50` YELLOW / `>=0.50` RED. Bottom (`🔵`): 12M max `>=0.50` AND `curr < prev_month`.
        6. **Inflation Pressure Cross** (`FRED: PPIFIS` YoY % vs `FRED: CPIAUCSL` YoY %, Monthly via 3Y+ `pct_change(12)*100`): `CPI<3.0 & PPI<=CPI` GREEN / `CPI>=3.5 & PPI>prev_PPI` RED / else YELLOW. Bottom (`🔵`): 12M max `CPI>=3.0` AND `PPI<CPI` AND `curr_CPI < CPI_3m_ago`.
-     - *Composite `macro_status`*: `RED` if (Group A RED >= 1 OR Group B RED >= 2); `YELLOW` if not RED and (Group A YELLOW >= 1 OR Group B RED == 1 OR Group B YELLOW >= 2); else `GREEN`.
+     - *Composite `macro_status`, `macro_caution_tier`, and `macro_base_scale`*:
+       - `RED` (`macro_base_scale = 0.0`): `High Yield Spread == "RED"` OR `MOVE == "RED"` OR `Group B RED >= 2` (sole `Term Premium >= 1.0%` without `HY/MOVE RED` or `Group B RED >= 2` routes to `YELLOW STRICT`).
+       - `GREEN` (`macro_base_scale = 1.0`): Not `RED` and all 6 indicators `GREEN`.
+       - `YELLOW` — 2-tier split:
+         - `STRICT` (`macro_base_scale = 0.50`): Not `RED` and (`Term Premium == "RED"` OR `Group B RED == 1` OR `Group A YELLOW >= 2` OR `(Group A YELLOW >= 1 & Group B YELLOW >= 1)`).
+         - `MILD` (`macro_base_scale = 0.75`): All other mild/single-group caution states (e.g., `PPI > CPI` sole caution or single `YELLOW`).
      - *Composite `macro_bottom_turn`*: `(Group B bottoms >= 2) OR (Group B bottoms >= 1 AND Group A bottoms >= 2)`.
    - **Tier-2 Market Tactical Timing (4 Indicators via `yfinance`)**:
      7. **VIX** (`^VIX`, Daily): `<15` GREEN (자만 구간) / `15~20` GREEN (정상) / `>=20` BLUE split-buy candidate (`20+: 1단`, `25+: 2단`, `30+: 3단`, `40+: 4단`). `vix_peaked_out`: `<= -8%` from 5D high OR 2 consecutive daily declines (adds 1~2 week cooldown notice).
      8. **S&P 500 52W Drawdown** (`^GSPC`, % vs 252D max close): `0~-5%` GREEN / `-5~-10%` YELLOW / `-10~-20%` BLUE / `<=-20%` RED/BLUE. Stages: `-10~-15%`(1단), `-15~-20%`(2단), `-20~-30%`(3단), `<=-30%`(4단).
      9. **S&P 500 Wilder's RSI(14)** (`^GSPC` daily close): `<=30` BLUE (`<=25` 투매 극점) / `30~70` GREEN / `70~75` YELLOW / `>=75` ORANGE (추격매수 금지).
      10. **SKEW** (`^SKEW`, VIX composite only): `VIX<15 & SKEW>=150` ORANGE / `VIX<15 & 140<=SKEW<150` YELLOW / all else GREEN.
-   - **Strict Priority Tree (`tactical_action`)**:
-     1. `BOTTOM_SCOUT` (`🟣`, `position_scale=0.35`): `macro_status=="RED"` & `macro_bottom_turn` & (`(VIX>=35 & vix_peaked_out)` OR `SP500<=-20%`).
+   - **Strict 5-Branch Priority Tree (`tactical_action`)**:
+     1. `BOTTOM_SCOUT` (`🟣`): In `macro_status=="RED"`, two sub-modes (`bottom_scout_mode`):
+        - `CONFIRMED_50` (`position_scale=0.50`): `macro_bottom_turn==True` & (`SP500<=-18.5%` OR `(VIX>=35 & vix_peaked_out)`).
+        - `EARLY_30` (`position_scale=0.30`): `macro_bottom_turn==False` & `SP500<=-18.5%` & (`(VIX>=35 & vix_peaked_out)` OR `Group A bottoms >= 1`).
      2. `LOCK_DEFENSE` (`🔴`, `position_scale=0.0`): all other `macro_status=="RED"`.
-     3. `BUY_STEP_1~4` (`🔵`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): (`GREEN` & (`VIX>=20` or `SP500<=-10%`)) OR (`YELLOW` & (`VIX>=25` or `SP500<=-10%`)). Stage = `max(vix_stage, dd_stage)`.
-     4. `OVERHEATED_CAUTION` (`🟠`, `position_scale=0.0`): `macro_status!="RED"` & (`RSI14>=75` or `(VIX<15 & SKEW>=150)`).
-     5. `NORMAL_HOLD` (`🟢`, `position_scale=1.0` for GREEN, `0.5` for YELLOW): all remaining states (with sub-tags for `YELLOW` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
+     3. `BUY_STEP_1~4` (`🔵`, `position_scale=macro_base_scale`: `1.00` GREEN, `0.75` YELLOW MILD, `0.50` YELLOW STRICT): (`GREEN` or `YELLOW MILD` with `VIX>=20` or `SP500<=-10%`) OR (`YELLOW STRICT` with `VIX>=25` or `SP500<=-10%`). Stage = `max(vix_stage, dd_stage)`.
+     4. `OVERHEATED_CAUTION` (`🟠`): In `macro_status!="RED"`, two sub-modes (`overheated_submode`):
+        - `RSI_LOCK` (`position_scale=0.0`): `RSI14 >= 75`.
+        - `SKEW_PARTIAL` (`position_scale=min(macro_base_scale, 0.30)`): `RSI14 < 75` & `(VIX<15 & SKEW>=150)` (selective 30% cap exclusively for Stage-3 target-price undervalued picks).
+     5. `NORMAL_HOLD` (`🟢` `1.00` / `🟡` `0.75` MILD · `0.50` STRICT): all remaining states (with sub-tags for `YELLOW STRICT` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
 6. **Gemini API (`google-genai` SDK)**:
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
    - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v6:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
@@ -139,17 +150,17 @@ us-value-screener/
   - **State-Split `st.expander` Collapse & Tooltip Protection**: Expander collapse/expand height transitions are disabled (`transition: none !important; animation: none !important; height: auto !important;`), closed/mid-collapse `[data-testid="stExpanderDetails"][inert]` and `details:not([open])` enforce `display: none !important; overflow: hidden !important;` so collapsing cards/Plotly charts never overlap lower sections, while fully open `details[open]` allows `overflow: visible !important;` with downward tooltips (`.uv-tip-bottom`) on first-row elements so tooltips never collide with `<summary>`.
 - **Sidebar**: Top zero-PIN **`👤 사용자 프로필`** one-click switcher (`본인` | `BG` | `SM`, bidirectionally synced with `?user=` URL query param and home-screen bookmark caption), `[🔄 실시간 데이터 강제 새로고침]` button with optional `"재무제표(7일)·AI 진단(24시간) 캐시까지 전체 초기화"` checkbox, `+ 분석 티커 수동 추가 (유니버스 외)` input, and scoring category weight sliders (dynamically scaling `Total_Score`, `Quality/Valuation/Timing_Score`, effective `/max` denominators, and `Score_Breakdown` with a `"⚖️ 가중치 환산 적용 중"` badge while keeping the `55/80` `Fundamental_Score` safety-margin gate invariant).
 - **View-Scoped Macro UI & Shared Backend State**:
-  - **UI Restricted to `01 시그널 보드` Only**: The **오늘의 투자 전략** top banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `50%` / `30~50%` / `0%`, 1-line guidance, hover trigger explanation), 10-chip **mini traffic-light strip**, and `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`) are grouped inside a dedicated Market Environment Zone container (`.st-key-market_env_zone`) and rendered **exclusively on `01 시그널 보드`** (hidden on `02 종목 상세` and `03 밸류·마진 비교`).
+  - **UI Restricted to `01 시그널 보드` Only**: The **오늘의 투자 전략** top banner (priority-tree verdict `🔴` / `🟣` / `🔵` / `🟠` / `🟢`, deployment budget ratio `100%` / `75%` / `50%` / `30%` / `0%`, 1-line guidance, hover trigger explanation), 10-chip **mini traffic-light strip**, and `st.expander("📊 1·2단계 거시경제 & 시장 타이밍 상세 지표 보기")` (auto-expanded when `RED`, `YELLOW`, or overheated; collapsed when `GREEN`) are grouped inside a dedicated Market Environment Zone container (`.st-key-market_env_zone`) and rendered **exclusively on `01 시그널 보드`** (hidden on `02 종목 상세` and `03 밸류·마진 비교`).
   - **Unified Tier-1 & Tier-2 Right-Side Header Pills (`resolve_tier_header_badges`)**:
     - Both **`🛡️ 1단계: 거시경제 점검`** and **`🎯 2단계: 시장 타이밍`** share identical left-title / right-pill header geometry (`.tier-header` + `.tier-pill`) with high Light/Dark contrast:
-      - *Tier-1 (`macro_status`)*: `🟢 Macro 안정 · 비중 100%` (`GREEN`) | `🟡 Macro 주의 · 비중 50%` (`YELLOW`) | `🔴 Macro 위험 · 신규 매수 중단` (`RED`), plus auxiliary `🌟 매크로 바닥 전환` pill alongside when `macro_bottom_turn == True`.
+      - *Tier-1 (`macro_status` & `macro_caution_tier`)*: `🟢 Macro 안정 · 비중 100%` (`GREEN`) | `🟡 Macro 경미 주의 · 비중 75%` (`YELLOW MILD`) | `🟡 Macro 복합 주의 · 비중 50%` (`YELLOW STRICT`) | `🔴 Macro 위험 · 신규 매수 중단` (`RED`), plus auxiliary `🟣 선행 바닥 정찰` (`EARLY_30`) or `🌟 매크로 바닥 전환` (`macro_bottom_turn`) pill alongside when active.
       - *Tier-2 (`tactical_action` 5-priority 1:1 sync)*:
-        1. `BOTTOM_SCOUT` → `🟣 과매도 반등 · 소액 분할 (30~50%)`
-        2. `LOCK_DEFENSE` → `🔴 Macro 위험 구간 · 관망` (wins whenever Tier-1 is `RED` without #1, even if `VIX >= 20`)
-        3. `BUY_STEP_1~4` → `🔵 조정 진입 · 분할매수 {N}단계` (`N = 1~4`)
-        4. `OVERHEATED_CAUTION` → `🟠 단기 과열 · SKEW 경보 (매수 보류)`
-        5. `NORMAL_HOLD` → `🟢 타이밍 중립 · 목표 매수가 대기` (including `YELLOW` + `20 <= VIX < 25` Step-1 hold)
-  - **Shared Backend Calculation**: `macro_engine` (`macro_dash`) runs globally across all 3 views so `02 종목 상세` recommended budget ratio guidance, `03 차트·단기시점` top-level alert override (`⛔ 상위 경보 우선`), and bottom `Gemini AI 심층 진단` prompt context remain 100% synchronized.
+        1. `BOTTOM_SCOUT` → `🟣 대바닥 선행 정찰 · 소액 분할 (30%)` (`EARLY_30`) or `🟣 대바닥 전환 확인 · 분할매수 (50%)` (`CONFIRMED_50`)
+        2. `LOCK_DEFENSE` → `🔴 Macro 위험 구간 · 관망 (0%)` (wins whenever Tier-1 is `RED` without #1, even if `VIX >= 20`)
+        3. `BUY_STEP_1~4` → `🔵 조정 진입 · 분할매수 {N}단계 ({100|75|50}%)` (`N = 1~4`)
+        4. `OVERHEATED_CAUTION` → `🟠 단기 과열(RSI) · 매수 보류 (0%)` (`RSI_LOCK`) or `🟠 옵션 SKEW 경계 · 목표가 종목만 30%` (`SKEW_PARTIAL`)
+        5. `NORMAL_HOLD` → `🟢 타이밍 중립 · 목표 매수가 대기 ({100|75|50}%)` (including `YELLOW STRICT` + `20 <= VIX < 25` Step-1 hold)
+  - **Shared Backend Calculation**: `macro_engine` (`macro_dash`) runs globally across all 3 views so `02 종목 상세` recommended budget ratio guidance, `03 차트·단기시점` top-level alert override (`⛔ 상위 경보 우선` triggered strictly when `position_scale <= 0.0` or earnings warning, while partial-budget modes `0 < position_scale < 1` display normal chart verdicts with `"현재 시장 제한 예산({int(scale*100)}%) 한도 내 대응"`), and bottom `Gemini AI 심층 진단` prompt context remain 100% synchronized.
 - **View 1 — `시그널 보드` (Market Environment Zone + `STEP 03` Stock Recommendations & Persistent Watchlist)**:
   - **Top Zone (Tier 1·2 Market Environment)**: Contained inside `.st-key-market_env_zone` (`오늘의 투자 전략` banner + 10-chip mini traffic-light strip + collapsible 10-indicator detail grid), cleanly eliminating redundant top Bento summary cards for minimal first-screen scroll.
   - **Clear Visual Boundary (`STEP 03 · 우량 저평가 종목 추천`)**: Vertical spacing, `.step3-zone-divider`, and a left-accented `.step3-hero-header` (`STEP 03 · 우량 저평가 종목 추천`) visually separate market diagnosis above from individual stock picks below.
