@@ -324,22 +324,229 @@ def _score_quality_financial(row: pd.Series | dict[str, Any]) -> tuple[float, di
 
 
 # ---------------------------------------------------------------------------
+# Phase 3-1: Valuation Regime Calibration (Derating Caution vs Rerating Growth)
+# ---------------------------------------------------------------------------
+VALUATION_REGIME_LABELS: dict[str, str] = {
+    "DERATING_CAUTION": "성장 둔화 · 멀티플 재조정 주의",
+    "RERATING_GROWTH": "이익 고성장 · 멀티플 재평가",
+    "NORMAL": "",
+}
+DERATING_5Y_MULTIPLE_CAP_RATIO: float = 0.60
+
+
+def evaluate_valuation_regime(
+    row: pd.Series | dict[str, Any],
+    q_raw: float | None = None,
+    fin_track: bool | None = None,
+    is_earnings_warning: bool | None = None,
+) -> dict[str, Any]:
+    """Classify a stock's 5Y multiple regime into `DERATING_CAUTION`, `RERATING_GROWTH`, or `NORMAL`.
+
+    - `DERATING_CAUTION`: `PER_5Y_Discount_Pct >= 15.0%` AND expected forward earnings growth `< 8.0%`
+      AND (forward growth <= 50% of historical 3~5Y growth OR `PER_1Y_Median` is >=25% below `PER_5Y_Median`).
+      Applies a 60% cap to 5Y historical multiple discount points (4.8/8 and 6.0/10, or 7.2/12 PBR for financials).
+    - `RERATING_GROWTH`: `-35.0% <= PER_5Y_Discount_Pct <= -15.0%` AND `Quality_Raw >= 30.0`
+      AND (`Fwd_PEG <= 1.35` OR (`forward EPS growth >= 18.0%` & current operating margin > 5Y average))
+      AND `BB40_pct_b < 0.85` (not technically overheated).
+    """
+    if fin_track is None:
+        tr_str = str(row.get("Track", "") or "")
+        if tr_str in ("Financial", "Standard"):
+            fin_track = tr_str == "Financial"
+        else:
+            fin_track = is_financial_track(
+                str(row.get("Ticker", "")),
+                str(row.get("Sector", "")),
+                str(row.get("Industry", "")),
+            )
+
+    if q_raw is not None and pd.notna(q_raw):
+        q_raw_val = float(q_raw)
+    else:
+        q_raw_val = _safe(row.get("Quality_Raw"))
+        if pd.isna(q_raw_val):
+            q_raw_val = _safe(row.get("Quality_Score"))
+
+    if is_earnings_warning is None:
+        is_warn = bool(row.get("Is_Earnings_Warning", False))
+    else:
+        is_warn = bool(is_earnings_warning)
+
+    per_disc = _safe(row.get("PER_5Y_Discount_Pct"))
+    per_5y = _safe(row.get("PER_5Y_Median"))
+    per_1y = _safe(row.get("PER_1Y_Median"))
+    curr_pe = _safe(row.get("Current_PER"))
+    fwd_pe = _safe(row.get("Fwd_PER"))
+
+    pe_implied_g = (
+        ((curr_pe / fwd_pe - 1.0) * 100.0)
+        if (pd.notna(curr_pe) and pd.notna(fwd_pe) and curr_pe > 0.0 and fwd_pe > 0.0)
+        else np.nan
+    )
+    eps_5y = _safe(row.get("EPS_Next_5Y_Pct"))
+    implied_fwd_g = _implied_fwd_eps_growth_pct(row)
+
+    # Expected forward earnings growth: prefer Next 5Y EPS growth, fallback to Trailing-vs-Forward PER implied growth
+    if pd.notna(eps_5y):
+        expected_fwd_g = float(eps_5y)
+    elif pd.notna(pe_implied_g):
+        expected_fwd_g = float(pe_implied_g)
+    else:
+        expected_fwd_g = float(implied_fwd_g) if pd.notna(implied_fwd_g) else np.nan
+
+    hist_g = _safe(row.get("Hist_Growth_CAGR_Pct"))
+    if pd.isna(hist_g):
+        hist_cands = [
+            float(v)
+            for v in (_safe(row.get("Hist_EPS_CAGR_Pct")), _safe(row.get("Hist_Rev_CAGR_Pct")))
+            if pd.notna(v)
+        ]
+        hist_g = max(hist_cands) if hist_cands else np.nan
+
+    per_1y_vs_5y_chg = (
+        ((per_1y / per_5y - 1.0) * 100.0)
+        if (pd.notna(per_1y) and pd.notna(per_5y) and per_5y > 0.0)
+        else np.nan
+    )
+
+    is_growth_halved = bool(
+        pd.notna(hist_g) and hist_g > 0.0 and pd.notna(expected_fwd_g) and expected_fwd_g <= 0.5 * hist_g + 1e-9
+    )
+    is_1y_per_compressed = bool(pd.notna(per_1y_vs_5y_chg) and per_1y_vs_5y_chg <= -25.0 + 1e-9)
+
+    # 1) Check DERATING_CAUTION
+    if (
+        pd.notna(per_disc)
+        and per_disc >= 15.0
+        and pd.notna(expected_fwd_g)
+        and expected_fwd_g < 8.0
+        and (is_growth_halved or is_1y_per_compressed)
+    ):
+        cap_desc = "5Y PER·PBR 배점 60% 상한" if fin_track else "5Y PER·EV/EBITDA 배점 60% 상한"
+        if is_growth_halved and is_1y_per_compressed:
+            reason = (
+                f"5년 중앙값 PER 대비 {per_disc:+.1f}% 할인 구간이나, 예상 EPS 성장률({expected_fwd_g:+.1f}%)이 "
+                f"과거 3~5년 성장률({hist_g:+.1f}%)의 절반 이하로 둔화되고 최근 1년 중앙값 PER({per_1y:.1f}x)도 "
+                f"5년 중앙값({per_5y:.1f}x)보다 {abs(per_1y_vs_5y_chg):.1f}% 낮아져 {cap_desc}을 적용했습니다."
+            )
+        elif is_1y_per_compressed:
+            reason = (
+                f"5년 중앙값 PER 대비 {per_disc:+.1f}% 할인 구간이나, 예상 EPS 성장률이 {expected_fwd_g:+.1f}%로 둔화되고 "
+                f"최근 1년 중앙값 PER({per_1y:.1f}x)이 5년 중앙값({per_5y:.1f}x)보다 {abs(per_1y_vs_5y_chg):.1f}% 낮게 고착되어 "
+                f"{cap_desc}을 적용했습니다."
+            )
+        else:
+            reason = (
+                f"5년 중앙값 PER 대비 {per_disc:+.1f}% 할인 구간이나, 예상 EPS 성장률({expected_fwd_g:+.1f}%)이 "
+                f"과거 3~5년 성장률({hist_g:+.1f}%)의 절반 이하로 둔화되어 과거 고성장기 멀티플 착시 방지를 위해 "
+                f"{cap_desc}을 적용했습니다."
+            )
+        return {
+            "regime": "DERATING_CAUTION",
+            "label": VALUATION_REGIME_LABELS["DERATING_CAUTION"],
+            "tone": "YELLOW",
+            "reason": reason,
+            "expected_growth_pct": round(expected_fwd_g, 2),
+            "hist_growth_pct": round(hist_g, 2) if pd.notna(hist_g) else None,
+            "per_1y_vs_5y_change_pct": round(per_1y_vs_5y_chg, 2) if pd.notna(per_1y_vs_5y_chg) else None,
+        }
+
+    # 2) Check RERATING_GROWTH
+    bb40 = _safe(row.get("BB40_pct_b"))
+    not_bb_hot = bool(pd.isna(bb40) or bb40 < 0.85)
+    peg = _safe(row.get("Fwd_PEG"))
+    peg_ok = bool(pd.notna(peg) and 0.0 < peg <= 1.35)
+
+    fwd_cands = [
+        float(v)
+        for v in (eps_5y, pe_implied_g, _safe(row.get("EPS_Next_Y_Pct")), implied_fwd_g)
+        if pd.notna(v)
+    ]
+    max_fwd_g = max(fwd_cands) if fwd_cands else np.nan
+
+    if fin_track:
+        curr_m = _safe(row.get("Profit_Margin_Pct"))
+        avg_m = _safe(row.get("NM_5Y_Mean_Pct"))
+        m_diff_yoy = _safe(row.get("NM_YoY_Diff_Pct"))
+    else:
+        curr_m = _safe(row.get("Oper_Margin_Pct"))
+        avg_m = _safe(row.get("OM_5Y_Mean_Pct"))
+        m_diff_yoy = _safe(row.get("OM_YoY_Diff_Pct"))
+
+    if pd.notna(curr_m) and pd.notna(avg_m):
+        margin_above_5y = bool(curr_m > avg_m)
+    elif pd.notna(m_diff_yoy):
+        margin_above_5y = bool(m_diff_yoy > 0.0)
+    else:
+        margin_above_5y = False
+
+    growth_margin_ok = bool(pd.notna(max_fwd_g) and max_fwd_g >= 18.0 and margin_above_5y)
+
+    if (
+        (not is_warn)
+        and pd.notna(per_disc)
+        and (-35.0 <= per_disc <= -15.0)
+        and pd.notna(q_raw_val)
+        and q_raw_val >= 30.0
+        and (peg_ok or growth_margin_ok)
+        and not_bb_hot
+    ):
+        if peg_ok:
+            reason = (
+                f"5년 중앙값 PER 대비 {abs(per_disc):.1f}% 할증 구간이나, 우량도 원점수({q_raw_val:.1f}/40점)와 "
+                f"성장 대비 밸류에이션(PEG {peg:.2f})이 뒷받침되고 단기 과열도 아니어서 고평가 경고 대신 정상 후보군으로 분류합니다."
+            )
+        else:
+            reason = (
+                f"5년 중앙값 PER 대비 {abs(per_disc):.1f}% 할증 구간이나, 우량도 원점수({q_raw_val:.1f}/40점)·"
+                f"선행 EPS 고성장({max_fwd_g:+.1f}%)·마진 개선이 확인되고 단기 과열도 아니어서 고평가 경고 대신 정상 후보군으로 분류합니다."
+            )
+        return {
+            "regime": "RERATING_GROWTH",
+            "label": VALUATION_REGIME_LABELS["RERATING_GROWTH"],
+            "tone": "BLUE",
+            "reason": reason,
+            "expected_growth_pct": round(max_fwd_g, 2) if pd.notna(max_fwd_g) else None,
+            "hist_growth_pct": round(hist_g, 2) if pd.notna(hist_g) else None,
+            "per_1y_vs_5y_change_pct": round(per_1y_vs_5y_chg, 2) if pd.notna(per_1y_vs_5y_chg) else None,
+        }
+
+    return {
+        "regime": "NORMAL",
+        "label": "",
+        "tone": "NEUTRAL",
+        "reason": "",
+        "expected_growth_pct": round(expected_fwd_g, 2) if pd.notna(expected_fwd_g) else None,
+        "hist_growth_pct": round(hist_g, 2) if pd.notna(hist_g) else None,
+        "per_1y_vs_5y_change_pct": round(per_1y_vs_5y_chg, 2) if pd.notna(per_1y_vs_5y_chg) else None,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Category 2: Historical Undervaluation (40 Points)
 # ---------------------------------------------------------------------------
-def _score_valuation_standard(row: pd.Series | dict[str, Any]) -> tuple[float, dict[str, float]]:
+def _score_valuation_standard(
+    row: pd.Series | dict[str, Any],
+    valuation_regime: str = "NORMAL",
+) -> tuple[float, dict[str, float]]:
     """Standard Track Historical Undervaluation (40 pts max) per SPEC.md Section 4.2."""
     parts: dict[str, float] = {}
+    is_derating = str(valuation_regime or "").upper() == "DERATING_CAUTION"
 
-    # 1. Discount vs 5Y Median PER (8 pts)
-    parts["per_5y_discount"] = round(_score_discount_vs_median(row.get("PER_5Y_Discount_Pct"), 8.0), 2)
+    # 1. Discount vs 5Y Median PER (8 pts; 60% cap = max 4.8 pts when DERATING_CAUTION)
+    raw_p5 = _score_discount_vs_median(row.get("PER_5Y_Discount_Pct"), 8.0)
+    if is_derating:
+        raw_p5 = min(raw_p5, 8.0 * DERATING_5Y_MULTIPLE_CAP_RATIO)
+    parts["per_5y_discount"] = round(raw_p5, 2)
 
-    # 2. Discount vs 1Y Median PER (4 pts)
+    # 2. Discount vs 1Y Median PER (4 pts — uncapped)
     parts["per_1y_discount"] = round(_score_discount_vs_median(row.get("PER_1Y_Discount_Pct"), 4.0), 2)
 
-    # 3. Discount vs 5Y Median EV/EBITDA (10 pts)
-    parts["ev_ebitda_5y_discount"] = round(
-        _score_discount_vs_median(row.get("EV_EBITDA_5Y_Discount_Pct"), 10.0), 2
-    )
+    # 3. Discount vs 5Y Median EV/EBITDA (10 pts; 60% cap = max 6.0 pts when DERATING_CAUTION)
+    raw_ev5 = _score_discount_vs_median(row.get("EV_EBITDA_5Y_Discount_Pct"), 10.0)
+    if is_derating:
+        raw_ev5 = min(raw_ev5, 10.0 * DERATING_5Y_MULTIPLE_CAP_RATIO)
+    parts["ev_ebitda_5y_discount"] = round(raw_ev5, 2)
 
     # 4. P/FCF attractiveness & Bonus when PER > 5Y Median but EV/EBITDA < 5Y Median (6 pts)
     pfcf_disc = _safe(row.get("PFCF_5Y_Discount_Pct"))
@@ -385,17 +592,25 @@ def _score_valuation_standard(row: pd.Series | dict[str, Any]) -> tuple[float, d
     return round(total, 2), parts
 
 
-def _score_valuation_financial(row: pd.Series | dict[str, Any]) -> tuple[float, dict[str, float]]:
+def _score_valuation_financial(
+    row: pd.Series | dict[str, Any],
+    valuation_regime: str = "NORMAL",
+) -> tuple[float, dict[str, float]]:
     """Pure Financial Track Historical Undervaluation (40 pts max) per SPEC.md Section 4.2."""
     parts: dict[str, float] = {}
+    is_derating = str(valuation_regime or "").upper() == "DERATING_CAUTION"
 
-    # 1. Discount vs 5Y / 1Y Median PER (12 pts: 8 pts 5Y + 4 pts 1Y)
+    # 1. Discount vs 5Y / 1Y Median PER (12 pts: 8 pts 5Y [60% cap = max 4.8] + 4 pts 1Y [uncapped])
     p5 = _score_discount_vs_median(row.get("PER_5Y_Discount_Pct"), 8.0)
+    if is_derating:
+        p5 = min(p5, 8.0 * DERATING_5Y_MULTIPLE_CAP_RATIO)
     p1 = _score_discount_vs_median(row.get("PER_1Y_Discount_Pct"), 4.0)
     parts["per_5y_1y_discount"] = round(p5 + p1, 2)
 
-    # 2. Discount vs 5Y Median PBR (16 pts: 12 pts 5Y PBR + 4 pts 1Y PBR)
+    # 2. Discount vs 5Y Median PBR (16 pts: 12 pts 5Y PBR [60% cap = max 7.2] + 4 pts 1Y PBR [uncapped])
     b5 = _score_discount_vs_median(row.get("PBR_5Y_Discount_Pct"), 12.0)
+    if is_derating:
+        b5 = min(b5, 12.0 * DERATING_5Y_MULTIPLE_CAP_RATIO)
     b1 = _score_discount_vs_median(row.get("PBR_1Y_Discount_Pct"), 4.0)
     parts["pbr_5y_discount"] = round(b5 + b1, 2)
 
@@ -507,14 +722,27 @@ def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
     bb40_pct_b = _safe(row.get("BB40_pct_b"))
     sma_diff = _safe(row.get("SMA_200_diff_pct"))
 
+    val_regime = str(row.get("Valuation_Regime") or "").strip().upper()
+    if not val_regime:
+        val_regime = str(evaluate_valuation_regime(row).get("regime", "NORMAL")).upper()
+
+    is_extreme_5y_prem = pd.notna(per_disc) and per_disc < -35.0
+    is_bb_hot = pd.notna(bb40_pct_b) and bb40_pct_b >= 0.85
+
     is_overvalued_5y = (
         (pd.notna(per_disc) and per_disc <= -15.0)
         or (pd.notna(sec_disc) and sec_disc <= -15.0)
         or (pd.notna(val_raw) and val_raw < 14.0)
     )
-    is_tech_hot = (pd.notna(bb40_pct_b) and bb40_pct_b >= 0.85) or (pd.notna(sma_diff) and sma_diff >= 15.0)
+    is_tech_hot = is_bb_hot or (pd.notna(sma_diff) and sma_diff >= 15.0)
 
-    if (not is_watch_top5) and (is_overvalued_5y or is_tech_hot):
+    is_rerating_exempt = (
+        val_regime == "RERATING_GROWTH"
+        and (not is_extreme_5y_prem)
+        and (not is_bb_hot)
+    )
+
+    if (not is_watch_top5) and (not is_rerating_exempt) and (is_overvalued_5y or is_tech_hot):
         return "OVERVALUED_HOT"
 
     fund_score = _safe(row.get("Fundamental_Score"))
@@ -547,8 +775,11 @@ def build_score_breakdown(
     target_q: float | None = None,
     target_v: float | None = None,
     target_t: float | None = None,
+    valuation_regime: str | None = None,
 ) -> list[dict[str, Any]]:
     """Build 9 transparent score contribution items summing to 100 effective points."""
+    eff_regime = str(valuation_regime or row.get("Valuation_Regime") or "NORMAL").strip().upper()
+    is_derating = eff_regime == "DERATING_CAUTION"
     def _qp(k: str) -> float:
         return float(q_parts.get(k, 0.0) or 0.0)
 
@@ -641,6 +872,7 @@ def build_score_breakdown(
         p1_txt = _fmt_score_raw_num(row.get("PER_1Y_Discount_Pct"), suffix="%", signed=True)
         curr_pe = _fmt_score_raw_num(row.get("Current_PER"), suffix="x")
         med_pe5 = _fmt_score_raw_num(row.get("PER_5Y_Median"), suffix="x")
+        p5_cap_note = " · [성장 둔화 · 멀티플 재조정 주의: 5Y PER 배점 60% 상한 캡(최대 4.8점) 적용]" if is_derating else ""
         items.append({
             "category": "VALUATION",
             "category_label": "저평가도",
@@ -650,7 +882,7 @@ def build_score_breakdown(
             "raw_text": f"5Y {p5_txt} · 1Y {p1_txt}",
             "rule_tip": (
                 f"5년 중앙값 PER 할인 {_vp('per_5y_discount'):.1f}/8점 (현재 {curr_pe} vs 5Y {med_pe5}, 할인율 {p5_txt}) · "
-                f"1년 중앙값 PER 할인 {_vp('per_1y_discount'):.1f}/4점 (할인율 {p1_txt}, 양수=저평가)"
+                f"1년 중앙값 PER 할인 {_vp('per_1y_discount'):.1f}/4점 (할인율 {p1_txt}, 양수=저평가){p5_cap_note}"
             ),
         })
 
@@ -659,6 +891,7 @@ def build_score_breakdown(
         med_ev5 = _fmt_score_raw_num(row.get("EV_EBITDA_5Y_Median"), suffix="x")
         pfcf_txt = _fmt_score_raw_num(row.get("Current_PFCF"), suffix="x")
         pfcf_d = _fmt_score_raw_num(row.get("PFCF_5Y_Discount_Pct"), suffix="%", signed=True)
+        ev5_cap_note = " · [성장 둔화 · 멀티플 재조정 주의: 5Y EV/EBITDA 배점 60% 상한 캡(최대 6.0점) 적용]" if is_derating else ""
         items.append({
             "category": "VALUATION",
             "category_label": "저평가도",
@@ -668,7 +901,7 @@ def build_score_breakdown(
             "raw_text": f"EV {ev_d} · P/FCF {pfcf_txt}",
             "rule_tip": (
                 f"5년 EV/EBITDA 할인 {_vp('ev_ebitda_5y_discount'):.1f}/10점 (현재 {curr_ev} vs 5Y {med_ev5}, 할인율 {ev_d}) · "
-                f"P/FCF 및 현금흐름 보너스 {_vp('pfcf_and_bonus'):.1f}/6점 (P/FCF {pfcf_txt}, 5Y 할인율 {pfcf_d})"
+                f"P/FCF 및 현금흐름 보너스 {_vp('pfcf_and_bonus'):.1f}/6점 (P/FCF {pfcf_txt}, 5Y 할인율 {pfcf_d}){ev5_cap_note}"
             ),
         })
 
@@ -748,6 +981,7 @@ def build_score_breakdown(
         p1_txt = _fmt_score_raw_num(row.get("PER_1Y_Discount_Pct"), suffix="%", signed=True)
         curr_pe = _fmt_score_raw_num(row.get("Current_PER"), suffix="x")
         med_pe5 = _fmt_score_raw_num(row.get("PER_5Y_Median"), suffix="x")
+        p5_fin_cap_note = " · [성장 둔화 · 멀티플 재조정 주의: 5Y PER 배점 60% 상한 캡(최대 4.8점) 적용]" if is_derating else ""
         items.append({
             "category": "VALUATION",
             "category_label": "저평가도",
@@ -755,13 +989,14 @@ def build_score_breakdown(
             "score": round(_vp("per_5y_1y_discount"), 2),
             "max_score": 12.0,
             "raw_text": f"5Y {p5_txt} · 1Y {p1_txt}",
-            "rule_tip": f"5Y 중앙 PER 할인(8점, 현재 {curr_pe} vs 5Y {med_pe5}, {p5_txt}) + 1Y 중앙 PER 할인(4점, {p1_txt})",
+            "rule_tip": f"5Y 중앙 PER 할인(8점, 현재 {curr_pe} vs 5Y {med_pe5}, {p5_txt}) + 1Y 중앙 PER 할인(4점, {p1_txt}){p5_fin_cap_note}",
         })
 
         b5_txt = _fmt_score_raw_num(row.get("PBR_5Y_Discount_Pct"), suffix="%", signed=True)
         b1_txt = _fmt_score_raw_num(row.get("PBR_1Y_Discount_Pct"), suffix="%", signed=True)
         curr_pb = _fmt_score_raw_num(row.get("Current_PBR"), suffix="x", decimals=2)
         med_pb5 = _fmt_score_raw_num(row.get("PBR_5Y_Median"), suffix="x", decimals=2)
+        b5_fin_cap_note = " · [성장 둔화 · 멀티플 재조정 주의: 5Y PBR 배점 60% 상한 캡(최대 7.2점) 적용]" if is_derating else ""
         items.append({
             "category": "VALUATION",
             "category_label": "저평가도",
@@ -769,7 +1004,7 @@ def build_score_breakdown(
             "score": round(_vp("pbr_5y_discount"), 2),
             "max_score": 16.0,
             "raw_text": f"PBR {curr_pb} ({b5_txt})",
-            "rule_tip": f"금융주 핵심 PBR 할인율: 5Y 중앙({med_pb5}) 대비 {b5_txt} (12점) + 1Y 중앙 대비 {b1_txt} (4점)",
+            "rule_tip": f"금융주 핵심 PBR 할인율: 5Y 중앙({med_pb5}) 대비 {b5_txt} (12점) + 1Y 중앙 대비 {b1_txt} (4점){b5_fin_cap_note}",
         })
 
         fpe_txt = _fmt_score_raw_num(row.get("Fwd_PER"), suffix="x")
@@ -1033,6 +1268,10 @@ def score_universe(
     tracks: list[str] = []
     warnings: list[bool] = []
     warning_reasons: list[str] = []
+    val_regimes: list[str] = []
+    val_regime_labels: list[str] = []
+    val_regime_tones: list[str] = []
+    val_regime_reasons: list[str] = []
     breakdowns: list[dict[str, Any]] = []
     score_breakdowns: list[list[dict[str, Any]]] = []
 
@@ -1048,7 +1287,6 @@ def score_universe(
         sec_om_med = np.nan
         if fin_track:
             q_raw, q_parts = _score_quality_financial(row)
-            v_raw, v_parts = _score_valuation_financial(row)
         else:
             sec = str(row.get("Sector", ""))
             sec_gm_med = sector_gm_medians.get(sec, np.nan)
@@ -1058,10 +1296,22 @@ def score_universe(
                 sector_gm_med=sec_gm_med,
                 sector_om_med=sec_om_med,
             )
-            v_raw, v_parts = _score_valuation_standard(row)
+
+        is_warn, warn_msg = _check_earnings_downtrend_warning(row, fin_track=fin_track)
+        reg_info = evaluate_valuation_regime(
+            row=row,
+            q_raw=q_raw,
+            fin_track=fin_track,
+            is_earnings_warning=is_warn,
+        )
+        v_regime = str(reg_info["regime"])
+
+        if fin_track:
+            v_raw, v_parts = _score_valuation_financial(row, valuation_regime=v_regime)
+        else:
+            v_raw, v_parts = _score_valuation_standard(row, valuation_regime=v_regime)
 
         t_raw, t_parts = _score_technical_timing(row)
-        is_warn, warn_msg = _check_earnings_downtrend_warning(row, fin_track=fin_track)
 
         fund_raw = round(q_raw + v_raw, 2)  # Invariant base 80-point scale used for >=55/80 signal threshold
         q_scaled = round(q_raw * scale_q, 2)
@@ -1079,6 +1329,10 @@ def score_universe(
         total_scores.append(weighted_total)
         warnings.append(is_warn)
         warning_reasons.append(warn_msg)
+        val_regimes.append(v_regime)
+        val_regime_labels.append(str(reg_info["label"]))
+        val_regime_tones.append(str(reg_info["tone"]))
+        val_regime_reasons.append(str(reg_info["reason"]))
         breakdowns.append({"quality": q_parts, "valuation": v_parts, "timing": t_parts})
         score_breakdowns.append(
             build_score_breakdown(
@@ -1095,6 +1349,7 @@ def score_universe(
                 target_q=q_scaled,
                 target_v=v_scaled,
                 target_t=t_scaled,
+                valuation_regime=v_regime,
             )
         )
 
@@ -1113,6 +1368,10 @@ def score_universe(
     df["Total_Score"] = total_scores
     df["Is_Earnings_Warning"] = warnings
     df["Warning_Reason"] = warning_reasons
+    df["Valuation_Regime"] = val_regimes
+    df["Valuation_Regime_Label"] = val_regime_labels
+    df["Valuation_Regime_Tone"] = val_regime_tones
+    df["Valuation_Regime_Reason"] = val_regime_reasons
     df["Score_Details"] = breakdowns
     df["Score_Breakdown"] = score_breakdowns
 
@@ -1157,6 +1416,102 @@ def score_universe(
     df = df.sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False]).reset_index(drop=True)
     df["Rank"] = np.arange(1, len(df) + 1)
     return df
+
+
+# ---------------------------------------------------------------------------
+# Phase 3-3: Sector Concentration Detection & Diversified Top 5 Selection
+# ---------------------------------------------------------------------------
+def detect_sector_concentration(
+    cards_df: pd.DataFrame | None,
+    min_total: int = 3,
+    min_same_sector: int = 3,
+) -> dict[str, Any]:
+    """Check if `>= min_same_sector` displayed cards share a single `Sector` (when `len >= min_total`)."""
+    total_n = int(len(cards_df)) if isinstance(cards_df, pd.DataFrame) else 0
+    empty_res: dict[str, Any] = {
+        "is_concentrated": False,
+        "sector": "",
+        "count": 0,
+        "total": total_n,
+        "badge_text": "",
+    }
+    if cards_df is None or cards_df.empty or total_n < min_total or "Sector" not in cards_df.columns:
+        return empty_res
+
+    sec_series = cards_df["Sector"].fillna("Unknown").astype(str).str.strip()
+    sec_series = sec_series[sec_series != ""]
+    if sec_series.empty:
+        return empty_res
+
+    vc = sec_series.value_counts()
+    top_sector = str(vc.index[0])
+    top_count = int(vc.iloc[0])
+    if top_count < min_same_sector:
+        return empty_res
+
+    return {
+        "is_concentrated": True,
+        "sector": top_sector,
+        "count": top_count,
+        "total": total_n,
+        "badge_text": f"섹터 편중 알림 · {top_sector} {top_count}/{total_n}종목",
+    }
+
+
+def select_top_watchlist_stocks(
+    scored_df: pd.DataFrame | None,
+    top_n: int = 5,
+    diversify_sectors: bool = False,
+    max_per_sector: int = 2,
+) -> pd.DataFrame:
+    """Select Top 5 target-waiting undervalued quality stocks, optionally enforcing `<= max_per_sector` per Sector."""
+    if scored_df is None or scored_df.empty:
+        return pd.DataFrame()
+
+    sort_cols = [c for c in ("Fundamental_Score", "Total_Score") if c in scored_df.columns]
+    if not diversify_sectors:
+        if "Action_Signal" in scored_df.columns:
+            sub = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]].copy()
+            if sort_cols:
+                sub = sub.sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+            return sub.head(top_n).copy()
+        warn_m = scored_df["Is_Earnings_Warning"].fillna(False).astype(bool) if "Is_Earnings_Warning" in scored_df.columns else pd.Series(False, index=scored_df.index)
+        sub = scored_df.loc[~warn_m].copy()
+        if sort_cols:
+            sub = sub.sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+        return sub.head(top_n).copy()
+
+    # Diversified mode (`diversify_sectors=True`):
+    # Candidate pool: Fundamental_Score >= 55, excluding earnings warnings (VALUE_TRAP) and already-triggered STRONG_BUY
+    min_fund = float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])
+    warn_mask = (
+        scored_df["Is_Earnings_Warning"].fillna(False).astype(bool)
+        if "Is_Earnings_Warning" in scored_df.columns
+        else pd.Series(False, index=scored_df.index)
+    )
+    if "Action_Signal" in scored_df.columns:
+        warn_mask = warn_mask | (scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WARNING"])
+        sb_mask = scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["STRONG_BUY"]
+    else:
+        sb_mask = pd.Series(False, index=scored_df.index)
+
+    fund_vals = pd.to_numeric(scored_df["Fundamental_Score"], errors="coerce")
+    pool = scored_df.loc[(~warn_mask) & (~sb_mask) & (fund_vals >= min_fund)].copy()
+    if sort_cols:
+        pool = pool.sort_values(by=sort_cols, ascending=[False] * len(sort_cols))
+
+    picked_indices: list[Any] = []
+    sector_counts: dict[str, int] = {}
+    for idx, r in pool.iterrows():
+        sec = str(r.get("Sector") or "Unknown").strip() or "Unknown"
+        if sector_counts.get(sec, 0) >= max_per_sector:
+            continue
+        picked_indices.append(idx)
+        sector_counts[sec] = sector_counts.get(sec, 0) + 1
+        if len(picked_indices) >= top_n:
+            break
+
+    return pool.loc[picked_indices].copy()
 
 
 if __name__ == "__main__":

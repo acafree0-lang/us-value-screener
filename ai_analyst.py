@@ -20,10 +20,12 @@ from config import (
     normalize_ticker,
 )
 from db_cache import SQLiteCacheManager, default_cache
+from scorer import evaluate_valuation_regime
+from stock_engine import compute_conservative_1y_target
 
 logger = logging.getLogger(__name__)
 
-AI_CACHE_PREFIX = "ai_report:v6:"
+AI_CACHE_PREFIX = "ai_report:v7:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
 
 
@@ -339,9 +341,56 @@ def _build_analyst_prompt(
     t_max_p = stock_row.get("Timing_Max", 20)
     w_note_p = " [사용자 가중치 환산 적용]" if bool(stock_row.get("Is_Custom_Weights", False)) else ""
 
+    dd_52w_p = stock_row.get("High_52W_Drawdown_Pct")
+    if dd_52w_p is None or pd.isna(dd_52w_p):
+        dd_52w_p = stock_row.get("High_52W_DD_Pct")
+
+    # Phase 3-1: Valuation Regime & Conservative 1Y Median PER reference
+    val_reg_code = str(stock_row.get("Valuation_Regime") or "").strip().upper()
+    val_reg_lbl = str(stock_row.get("Valuation_Regime_Label") or "").strip()
+    val_reg_rsn = str(stock_row.get("Valuation_Regime_Reason") or "").strip()
+    if not val_reg_code:
+        reg_eval = evaluate_valuation_regime(stock_row)
+        val_reg_code = str(reg_eval.get("regime", "NORMAL")).upper()
+        val_reg_lbl = str(reg_eval.get("label", "")).strip()
+        val_reg_rsn = str(reg_eval.get("reason", "")).strip()
+
+    if val_reg_code == "DERATING_CAUTION":
+        regime_line = f"성장 둔화 · 멀티플 재조정 주의 — {val_reg_rsn or '과거 5년 고성장기 멀티플 착시 방지를 위해 5Y 멀티플 배점 60% 상한 적용'}"
+    elif val_reg_code == "RERATING_GROWTH":
+        regime_line = f"이익 고성장 · 멀티플 재평가 — {val_reg_rsn or '우량도와 이익 성장성이 뒷받침된 체질 개선 재평가 구간'}"
+    else:
+        regime_line = "특이 체제 변화 없음 (과거 5년·1년 멀티플 정상 비교 구간)"
+
+    cons_target_obj = (estimate_revision or {}).get("consensus_target") if isinstance(estimate_revision, dict) else None
+    cons_1y_info = compute_conservative_1y_target(cons_target_obj, stock_row)
+    per_1y_txt = _fmt_val(stock_row.get("PER_1Y_Median"), "x")
+    per_1y_disc_txt = _fmt_val(stock_row.get("PER_1Y_Discount_Pct"), "%")
+    if cons_1y_info.get("show") and cons_1y_info.get("summary_text"):
+        cons_1y_line = f"최근 1년 중앙값 PER {per_1y_txt} (1년 대비 할인율 {per_1y_disc_txt}) | {cons_1y_info['summary_text']}"
+    elif cons_1y_info.get("triggered") and cons_1y_info.get("multiple_1y_applied") is not None:
+        gap_1y_txt = _fmt_val(cons_1y_info.get("per_1y_gap_vs_5y_pct"), "%", 1)
+        cons_1y_line = (
+            f"최근 1년 중앙값 PER {per_1y_txt} (1년 대비 할인율 {per_1y_disc_txt}, 5년 중앙값 대비 {gap_1y_txt} 하락 — "
+            f"보수적 참고 기준 배수 {cons_1y_info['multiple_1y_applied']:.1f}x)"
+        )
+    else:
+        cons_1y_line = f"최근 1년 중앙값 PER {per_1y_txt} (1년 대비 할인율 {per_1y_disc_txt})"
+
+    # Phase 3-2: Idiosyncratic Crash vs Market status
+    idio_flag = bool(stock_row.get("Idiosyncratic_Shock", False))
+    idio_sum_txt = str(stock_row.get("Idiosyncratic_Shock_Summary") or "").strip()
+    if idio_flag:
+        idio_line = (
+            f"단독 급락 · 악재 확인 우선 ({idio_sum_txt or 'S&P 500 대비 개별 종목 단기 급락 감지'}) — "
+            "애널리스트 실적 추정치 하향 반영까지 3~10일 시차가 있을 수 있으므로 최신 뉴스 원인과 실적 훼손 여부를 최우선 점검할 것"
+        )
+    else:
+        idio_line = "해당 없음 (시장 지수 대비 비정상 단독 급락 미감지)"
+
     return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
 아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치, 30일·90일 미래 실적 추정치 괴리 데이터 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
-단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
+단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 금융 고유명사(`Forward PER`, `EV/EBITDA`, `FCF`, `ROIC`, `ROE`, `PEG`, `RSI`, `TTM` 등)는 괄호 번역 없이 영문 그대로 표기하며, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
 
 ### [1·2단계 거시경제 · 시장 타이밍 전략]
 {macro_block}
@@ -350,10 +399,13 @@ def _build_analyst_prompt(
 - 섹터 / 산업 / 평가 기준: {sector} / {industry} ({track})
 - 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점{w_note_p} (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/{_fmt_val(q_max_p, decimals=0)} | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/{_fmt_val(v_max_p, decimals=0)} | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/{_fmt_val(t_max_p, decimals=0)})
 - 3단계 종목 분류: {raw_sig}
-- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(ytd_for_prompt, '%')})
+- 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(ytd_for_prompt, '%')} | 52주 고점 대비 낙폭 {_fmt_val(dd_52w_p, '%')})
+- 시장 대비 단독 급락 여부: {idio_line}
 - 목표 매수가 기준: 200일 이동평균선(${_fmt_val(stock_row.get('Target_SMA200') or stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('Target_BB40_Lower') or stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})
 - 수익성/성장성: 매출 YoY {_fmt_val(stock_row.get('Rev_YoY_Pct'), '%')} | 영업이익률 {_fmt_val(stock_row.get('Oper_Margin_Pct'), '%')} (YoY {_fmt_val(stock_row.get('OM_YoY_Diff_Pct'), '%p')}) | ROE {_fmt_val(stock_row.get('ROE_Pct'), '%')} | ROIC {_fmt_val(stock_row.get('ROIC_Pct'), '%')} | 향후 5년 EPS 성장률 추정 {_fmt_val(stock_row.get('EPS_Next_5Y_Pct'), '%')}
-- 밸류에이션: 현재 PER {_fmt_val(stock_row.get('Current_PER'), 'x')} (5년 중앙값 {_fmt_val(stock_row.get('PER_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('PER_5Y_Discount_Pct'), '%')}) | Fwd PER {_fmt_val(stock_row.get('Fwd_PER'), 'x')} | Fwd PEG {_fmt_val(stock_row.get('Fwd_PEG'))}
+- 밸류에이션: 현재 PER {_fmt_val(stock_row.get('Current_PER'), 'x')} (5년 중앙값 {_fmt_val(stock_row.get('PER_5Y_Median'), 'x')}, 5년 대비 할인율 {_fmt_val(stock_row.get('PER_5Y_Discount_Pct'), '%')}) | Forward PER {_fmt_val(stock_row.get('Fwd_PER'), 'x')} | PEG {_fmt_val(stock_row.get('Fwd_PEG'))}
+- 멀티플 체제 진단: {regime_line}
+- 보수적 1년 중앙 PER 참고치: {cons_1y_line}
 {val_extra}
 
 ### [단기 차트 시점 지표 및 실적 발표 일정]
@@ -365,21 +417,27 @@ def _build_analyst_prompt(
 ### [최신 뉴스 헤드라인]
 {news_block}
 
+### [뉴스 공포 편향 방지 — 역발상 균형 대조 원칙 (필수 준수)]
+- 주가 하락·조정 구간에서는 언론 헤드라인 대부분이 자극적인 비관론으로 채워지는 특성이 있다. 뉴스의 부정적 어조를 그대로 따라가 기계적인 '관망/보류' 결론을 내리지 말 것.
+- 2번(일시적 노이즈 vs 본업 경쟁력 훼손 판별)과 5번(최종 매매 시점 의견) 작성 시 반드시 **[비관 근거: 해당 악재가 향후 2~3년 FCF와 경제적 해자를 구조적으로 훼손하는 논리]**와 **[역발상·선반영 근거: 현재 52주 고점 대비 낙폭, 5Y/1Y 멀티플 할인율, 추정 EPS 유지 여부에 비추어 악재가 이미 주가에 과도하게 반영되었을 논리]**를 1:1로 균형 있게 대조한 뒤, 1·2단계 권장 예산 및 단기 차트 지표와 결합해 구체적인 행동 의견을 제시할 것.
+
 ### [작성 형식 지침 — 반드시 아래 5개 소제목으로만 간결하게 작성]
 #### ① 최근 주가 조정 또는 밸류에이션 할인(할증) 핵심 원인
-- 현재 주가 위치와 역사적 멀티플 대비 할인(또는 프리미엄)을 유발한 핵심 배경을 뉴스와 실적 수치 기반으로 2~3문장(불릿)으로 요약하세요.
+- 현재 주가 위치와 역사적 멀티플 대비 할인(또는 프리미엄)을 유발한 핵심 배경을 뉴스와 실적 수치·멀티플 체제 진단 기반으로 2~3문장(불릿)으로 요약하세요.
 
 #### ② 일시적 노이즈 vs 본업 경쟁력(경제적 해자) 훼손 여부 판별
-- **[판정: 일시적 노이즈 / 중립 관찰 / 해자 훼손 우려 중 택1]** 을 첫 줄에 굵게 명시하고, 마진율·ROIC·현금흐름·산업 구조 관점에서 근거를 2~3개 불릿으로 제시하세요.
+- **[판정: 일시적 노이즈 / 중립 관찰 / 해자 훼손 우려 중 택1]** 을 첫 줄에 굵게 명시하세요.
+- 이어서 **[비관 근거]**(향후 2~3년 FCF 및 경제적 해자의 구조적 훼손 가능성)와 **[역발상·선반영 근거]**(현재 52주 고점 대비 낙폭, 5Y·1Y 멀티플 할인율, 추정 EPS 유지 여부에 비추어 악재가 이미 주가에 과도하게 반영되었을 논리)를 1:1로 균형 있게 대조해 제시하세요.
 
 #### ③ 📉 주가 급등락 vs 미래 실적 추정치 정합성 진단
-- **30일 및 90일** 두 기간의 주가 등락률과 애널리스트 EPS 추정치 변화율·상하향 건수·최근 증권사 투자의견(및 급등락 반영 시차 여부)을 함께 아울러, 현재 주가 움직임이 실적 추정치와 부합하는지 과도한 괴리(과매도 기회 또는 멀티플 과열/컨센서스 악화)인지 2~3줄로 명확히 진단하세요.
+- **30일 및 90일** 두 기간의 주가 등락률과 애널리스트 EPS 추정치 변화율·상하향 건수·최근 증권사 투자의견(및 단독 급락·반영 시차 여부)을 함께 아울러, 현재 주가 움직임이 실적 추정치와 부합하는지 과도한 괴리(과매도 기회 또는 멀티플 과열/컨센서스 악화)인지 2~3줄로 명확히 진단하세요.
 
 #### ④ 다음 실적 발표 핵심 체크포인트
 - 분할매수 전 또는 다음 분기 어닝콜에서 반드시 확인해야 할 정량/정성 지표 3가지를 구체적으로 제시하세요.
 
 #### ⑤ 단기 차트 기준 최종 매매 시점 의견
-- **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하고, 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·단기 차트 수치 5종·미래 추정치 추이와 다음 실적 발표 일정을 근거로 2~3줄로 명확히 결론 내리세요.
+- **[최종 시점 의견: 오늘 분할 진입 검토 / 며칠 대기 / 추격 자제·일부 익절 참고 중 택1]** 을 첫 줄에 굵게 명시하세요.
+- 앞서 대조한 **[비관 근거] vs [역발상·선반영 근거]**의 경중을 1·2단계 권장 매수 금액·3단계 목표 매수가 도달 여부·보수적 1년 중앙 PER 눈높이·단기 차트 수치 5종 및 다음 실적 발표 일정과 결합하여 기계적 보류가 아닌 구체적인 행동 의견을 2~3줄로 결론 내리세요.
 
 ※ 필수 작성 원칙: ①~⑤번 모든 섹션을 빠짐없이 끝까지 작성하되 각 항목은 핵심 위주(2~4줄)로 간결하게 완결할 것 (중간 문장 끊김이나 섹션 생략 절대 금지).
 """

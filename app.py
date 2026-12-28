@@ -41,7 +41,7 @@ if (
 ):
     _macro_mod = importlib.reload(_macro_mod)
 if (
-    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v6:"
+    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v7:"
     or not hasattr(_ai_mod, "get_ai_report_cache_key")
 ):
     _ai_mod = importlib.reload(_ai_mod)
@@ -50,6 +50,8 @@ if (
     or not hasattr(_stock_mod, "fetch_consensus_estimates")
     or not hasattr(_stock_mod, "build_financial_statement_tables")
     or not hasattr(_stock_mod, "get_estimate_revision_data")
+    or not hasattr(_stock_mod, "compute_idiosyncratic_shock")
+    or not hasattr(_stock_mod, "compute_conservative_1y_target")
     or getattr(_stock_mod, "ESTIMATE_REV_CACHE_PREFIX", "") != "estimates:rev_v2:"
 ):
     _stock_mod = importlib.reload(_stock_mod)
@@ -57,6 +59,9 @@ if (
     not hasattr(_scorer_mod, "classify_bento_bucket")
     or not hasattr(_scorer_mod, "build_score_breakdown")
     or not hasattr(_scorer_mod, "generate_rule_based_commentary")
+    or not hasattr(_scorer_mod, "evaluate_valuation_regime")
+    or not hasattr(_scorer_mod, "select_top_watchlist_stocks")
+    or not hasattr(_scorer_mod, "detect_sector_concentration")
     or "rev_data" not in _scorer_mod.generate_rule_based_commentary.__code__.co_varnames
     or "scale_q" not in _scorer_mod.build_score_breakdown.__code__.co_varnames
     or "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
@@ -81,13 +86,17 @@ from macro_engine import resolve_tier_header_badges
 from scorer import (
     build_score_breakdown,
     classify_bento_bucket,
+    detect_sector_concentration,
+    evaluate_valuation_regime,
     generate_rule_based_commentary,
     score_universe,
+    select_top_watchlist_stocks,
 )
 from stock_engine import (
     build_financial_statement_tables,
     build_short_term_timing_summary,
     build_universe_dataset,
+    compute_conservative_1y_target,
     fetch_consensus_estimates,
     get_estimate_revision_data,
 )
@@ -148,7 +157,7 @@ def load_core_screener_data(
     custom_tickers_str: str,
     force_flag: int,
     full_force: bool = False,
-    schema_ver: str = "step_c_v2",
+    schema_ver: str = "phase3_v1",
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
     """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
     _ = (force_flag, schema_ver)
@@ -952,10 +961,66 @@ _STAGE5_BADGE_MAP: dict[str, tuple[str, str, str, str]] = {
 }
 
 
+_IDIOSYNCRATIC_SHOCK_TIP_TEXT = (
+    "지수 대비 개별 종목만 단기 급락했습니다. 애널리스트 실적 추정치 하향 반영까지 "
+    "3~10일 시차가 있을 수 있으니 최신 뉴스와 AI 심층 진단을 먼저 확인하세요."
+)
+_SECTOR_CONC_TIP_TEXT = (
+    "동일 섹터 비중이 높습니다. 계좌 내 단일 테마 쏠림을 주의하고 필요 시 우측 섹터 분산 보기를 활용하세요."
+)
+
+
 def _render_stage5_pill_html(st5_lbl: str, st5_cls: str, st5_tone: str, margin_zero: bool = False) -> str:
     clean_lbl, _ = strip_leading_status_emoji(st5_lbl)
     style_attr = ' style="margin-left:0;"' if margin_zero else ""
     return f'<span class="stage5-pill {st5_cls}"{style_attr}>{render_dot_html(st5_tone, size="sm")}<span>{_esc_tip(clean_lbl)}</span></span>'
+
+
+def _render_idiosyncratic_shock_badge_html(
+    row: pd.Series | dict[str, Any],
+    align: str = "left",
+    down: bool = False,
+) -> str:
+    """Render high-contrast amber circular-dot pill badge when isolated stock crash is detected."""
+    if not bool(row.get("Idiosyncratic_Shock", False)):
+        return ""
+    shock_sum = str(row.get("Idiosyncratic_Shock_Summary") or "").strip()
+    tip_body = (
+        f"<b>{_esc_tip(shock_sum)}</b><br/>{_IDIOSYNCRATIC_SHOCK_TIP_TEXT}"
+        if shock_sum
+        else _IDIOSYNCRATIC_SHOCK_TIP_TEXT
+    )
+    pill_html = render_status_badge_html("단독 급락 · 악재 확인 우선", tone="YELLOW", pill=True, size="sm")
+    return _tip_html(pill_html, tip_body, align=align, down=down)
+
+
+def _render_valuation_regime_banner_html(row: pd.Series | dict[str, Any]) -> str:
+    """Render 1-line Valuation_Regime badge & rationale for DERATING_CAUTION or RERATING_GROWTH stocks."""
+    regime = str(row.get("Valuation_Regime") or "").strip().upper()
+    reason = str(row.get("Valuation_Regime_Reason") or "").strip()
+    lbl = str(row.get("Valuation_Regime_Label") or "").strip()
+    if not regime:
+        reg_eval = evaluate_valuation_regime(row)
+        regime = str(reg_eval.get("regime", "NORMAL")).upper()
+        reason = str(reg_eval.get("reason", "")).strip()
+        lbl = str(reg_eval.get("label", "")).strip()
+    if regime not in ("DERATING_CAUTION", "RERATING_GROWTH"):
+        return ""
+    if not lbl:
+        lbl = "성장 둔화 · 멀티플 재조정 주의" if regime == "DERATING_CAUTION" else "이익 고성장 · 멀티플 재평가"
+    tone = "YELLOW" if regime == "DERATING_CAUTION" else "BLUE"
+    box_cls = "cons-bridge-box" if regime == "DERATING_CAUTION" else "cons-neutral-box"
+    pill_html = render_status_badge_html(lbl, tone=tone, pill=True, size="sm")
+    reason_html = f'<div style="margin-top:4px;">{_esc_tip(reason)}</div>' if reason else ""
+    return f'<div class="{box_cls}" style="margin:0 0 10px 0;"><div>{pill_html}</div>{reason_html}</div>'
+
+
+def _render_sector_conc_badge_html(conc_info: dict[str, Any], align: str = "right") -> str:
+    """Render auxiliary sector concentration pill badge with black hover tooltip when >=3 cards share a Sector."""
+    if not isinstance(conc_info, dict) or not conc_info.get("is_concentrated"):
+        return ""
+    pill_html = render_status_badge_html(conc_info.get("badge_text", ""), tone="YELLOW", pill=True, size="sm")
+    return _tip_html(pill_html, _SECTOR_CONC_TIP_TEXT, align=align)
 
 
 def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
@@ -985,6 +1050,8 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
         f"<b>5단계 판정</b><br/>{st5_tip}",
         align="left",
     )
+    idio_pill_html = _render_idiosyncratic_shock_badge_html(row, align="left")
+    idio_inline_html = f'<span style="margin-left:5px;">{idio_pill_html}</span>' if idio_pill_html else ""
 
     rank_badge = (
         f"전체 {int(row['Rank'])}위 · {_display_signal(row.get('Action_Signal', ''))}"
@@ -1028,7 +1095,7 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
                     <div>
                         <span class="pick-ticker">{_esc_tip(sym)}</span>
                         <span class="pick-company">{_esc_tip(row.get('Company', ''))}</span>
-                        {stage5_pill_html}
+                        {stage5_pill_html}{idio_inline_html}
                     </div>
                     <div class="pick-meta">
                         {_esc_tip(row.get('Sector', ''))} · {track_kr} · 지수: <b>{_esc_tip(row.get('Index_Tag', ''))}</b> · <b>{_esc_tip(rank_badge)}</b>
@@ -1239,10 +1306,12 @@ if active_view == "시그널 보드":
                 with u_cols[idx % 2]:
                     _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="custom")
 
+    sb_conc_info = detect_sector_concentration(strong_buys_df, min_total=3, min_same_sector=3)
+    sb_conc_badge_html = _render_sector_conc_badge_html(sb_conc_info, align="right")
     _render_html(
         f'<div class="tier-header"><div class="tier-title">'
         f'<span class="uv-dot-inline">{render_dot_html("GREEN", size="lg")}<span>강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)</span></span>'
-        f'</div></div>'
+        f'</div>{f"<div>{sb_conc_badge_html}</div>" if sb_conc_badge_html else ""}</div>'
     )
     st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 200일선 아래이면서 볼린저밴드(40,2) 하단(%B ≤ 0.15) 도달")
 
@@ -1257,14 +1326,39 @@ if active_view == "시그널 보드":
             with sb_cols[idx % 2]:
                 _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="buy")
 
-    _render_html('<div class="tier-header" style="margin-top:20px;"><div class="tier-title">👀 상시 저평가 우량주 Top 5 — 목표 매수가 대기</div></div>')
-    st.caption("선정 기준: 아직 목표 매수가에 도달하지 않은 우량 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목과 목표 매수가입니다.")
+    st.markdown("<div style='height:14px;'></div>", unsafe_allow_html=True)
+    top5_hdr_left, top5_hdr_right = st.columns([2.45, 1.15], vertical_alignment="center")
+    with top5_hdr_right:
+        top5_sector_diversify = st.toggle(
+            "섹터 분산 보기 (섹터당 최대 2종목)",
+            value=False,
+            key="top5_sector_diversify_toggle",
+        )
+    display_watchlist_df = select_top_watchlist_stocks(
+        scored_df,
+        top_n=5,
+        diversify_sectors=bool(top5_sector_diversify),
+        max_per_sector=2,
+    )
+    top5_conc_info = detect_sector_concentration(display_watchlist_df, min_total=3, min_same_sector=3)
+    top5_conc_badge_html = _render_sector_conc_badge_html(top5_conc_info, align="left")
+    with top5_hdr_left:
+        _render_html(
+            f'<div class="tier-header" style="margin-top:0;margin-bottom:2px;">'
+            f'<div class="tier-title" style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">'
+            f'<span>👀 상시 저평가 우량주 Top 5 — 목표 매수가 대기</span>{top5_conc_badge_html}'
+            f'</div></div>'
+        )
+    if top5_sector_diversify:
+        st.caption("선정 기준: 기본 기업가치(우량도+저평가) 55점/80점 이상 목표 매수가 대기 우량주 중 **동일 섹터 최대 2종목** 제한을 적용해 고르게 선별한 상위 5개 종목입니다.")
+    else:
+        st.caption("선정 기준: 아직 목표 매수가에 도달하지 않은 우량 종목 중 **(우량도 + 역사적 저평가 점수)** 합계 최상위 5개 종목과 목표 매수가입니다.")
 
-    if watchlist_df.empty:
+    if display_watchlist_df.empty:
         st.warning("표시할 예비 관심종목이 없습니다.")
     else:
         wl_cols = st.columns(2)
-        for idx, (_, wl_row) in enumerate(watchlist_df.iterrows()):
+        for idx, (_, wl_row) in enumerate(display_watchlist_df.iterrows()):
             with wl_cols[idx % 2]:
                 _render_stock_recommendation_card(wl_row, card_kind="watch", key_prefix="top5")
 
@@ -2070,6 +2164,8 @@ else:
                 if sel_row.get("Action_Signal") == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]
                 else ""
             )
+            sel_idio_badge_html = _render_idiosyncratic_shock_badge_html(sel_row, align="left", down=True)
+            sel_regime_banner_html = _render_valuation_regime_banner_html(sel_row)
             det_weight_pill_html = (
                 '<div style="text-align:right;margin-top:3px;"><span class="weight-adj-pill">⚖️ 가중치 환산 적용 중</span></div>'
                 if sel_is_custom_w
@@ -2088,6 +2184,7 @@ else:
                                 <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
                                 <span class="det-tag">{track_kr}</span>
                                 {_render_stage5_pill_html(st5_lbl_sel, st5_cls_sel, st5_tone_sel, margin_zero=True)}
+                                {sel_idio_badge_html}
                                 {sel_top5_tag}
                             </div>
                             {det_alloc_pill}
@@ -2184,6 +2281,7 @@ else:
                         <span>왜 이 점수인가 (세부 기여도 분해)</span>
                         {why_sub_html}
                     </div>
+                    {sel_regime_banner_html}
                     <div class="cat-bar-grid">
                         <div class="cat-bar-card">
                             <div class="cat-bar-top"><span>우량도</span><span class="uv-num">{q_val:.1f}/{sel_q_max_s}</span></div>
@@ -2278,6 +2376,7 @@ else:
                         <span>밸류에이션 (역사적 할인 여부)</span>
                         <span class="uv-card-sub">{'금융 PBR 중심' if is_fin_sel else 'PER · EV/EBITDA · FCF'}</span>
                     </div>
+                    {sel_regime_banner_html}
                     <div class="val-hero {hero_cls}">
                         <div>
                             <div class="val-hero-lbl">{hero_top_lbl}</div>
@@ -2818,6 +2917,13 @@ else:
                 "</div>"
             )
 
+        cons_1y_info = compute_conservative_1y_target(cons_data, sel_dict)
+        cons_1y_notice_html = (
+            f'<div class="cons-neutral-box">📉 <b>{_esc_tip(cons_1y_info["summary_text"])}</b></div>'
+            if cons_1y_info.get("show") and cons_1y_info.get("summary_text")
+            else ""
+        )
+
         if cons_data.get("can_estimate_price"):
             cons_left, cons_right = st.columns([1.48, 1.0], gap="medium")
             with cons_left:
@@ -2866,6 +2972,7 @@ else:
                                 <tbody>{tbody_html}</tbody>
                             </table>
                         </div>
+                        {cons_1y_notice_html}
                         {horizon_notice_html}
                         <div class="cons-footnote">※ 과거 5년 중앙값 멀티플 회귀 및 애널리스트 컨센서스 EPS 달성을 가정한 단순 참고치입니다.</div>
                     </div>

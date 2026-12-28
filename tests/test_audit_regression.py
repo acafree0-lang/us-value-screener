@@ -923,6 +923,389 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(str(aligned_open["^VIX"].index[-1].date()), "2026-12-28")
         self.assertAlmostEqual(float(aligned_open["^VIX"].iloc[-1]), 17.05)
 
+    def test_19_derating_caution_5y_multiple_cap_and_weight_invariance(self) -> None:
+        # Standard Track: 5Y PER discount +35% (>=15%), forward growth 5.0% (<8%), past growth 16.0% (halved) & 1Y PER 18x vs 5Y 28x (-35.7%)
+        derating_std = {
+            "Ticker": "LEGACY_STD",
+            "Company": "Legacy Growth Corp",
+            "Sector": "Technology",
+            "Industry": "Software - Infrastructure",
+            "Close": 110.0,
+            "Gross_Margin_Pct": 68.0,
+            "Oper_Margin_Pct": 24.0,
+            "Profit_Margin_Pct": 18.0,
+            "ROIC_Pct": 16.0,
+            "ROE_Pct": 20.0,
+            "Rev_YoY_Pct": 4.0,
+            "GM_YoY_Diff_Pct": 0.1,
+            "OM_YoY_Diff_Pct": 0.1,
+            "TTM_FCF_B": 8.5,
+            "EBITDA_YoY_Pct": 4.5,
+            "FCF_YoY_Pct": 5.0,
+            "EPS_Next_5Y_Pct": 5.0,
+            "EPS_Next_Y_Pct": 4.8,
+            "Hist_Growth_CAGR_Pct": 16.0,
+            "LT_Debt_Eq": 0.35,
+            "Debt_Eq": 0.55,
+            "Quick_Ratio": 1.4,
+            "Net_Debt_B": -2.0,
+            "Shares_3Y_Change_Pct": -3.2,
+            "Current_PER": 18.2,
+            "Fwd_PER": 17.3,
+            "Fwd_PEG": 3.46,
+            "PER_5Y_Median": 28.0,
+            "PER_1Y_Median": 18.0,
+            "PER_5Y_Discount_Pct": 35.0,
+            "PER_1Y_Discount_Pct": -1.1,
+            "Current_EV_EBITDA": 11.5,
+            "EV_EBITDA_5Y_Median": 19.0,
+            "EV_EBITDA_5Y_Discount_Pct": 39.5,
+            "Current_PFCF": 16.5,
+            "PFCF_5Y_Median": 24.0,
+            "PFCF_5Y_Discount_Pct": 31.2,
+            "SMA_200": 118.0,
+            "SMA_200_diff_pct": -6.78,
+            "BB40_lower": 105.0,
+            "BB40_upper": 125.0,
+            "BB40_pct_b": 0.25,
+        }
+        # Pure Financial Track derating stock: 5Y PER discount +30%, 5Y PBR discount +32%, growth 4.5% vs past 13%, 1Y PER -28% vs 5Y
+        derating_fin = {
+            "Ticker": "USB",
+            "Company": "Regional Bank Corp",
+            "Sector": "Financial",
+            "Industry": "Banks - Regional",
+            "Close": 42.0,
+            "ROE_Pct": 13.0,
+            "ROA_Pct": 1.05,
+            "Profit_Margin_Pct": 22.0,
+            "Rev_YoY_Pct": 3.0,
+            "NI_YoY_Pct": 3.5,
+            "NM_YoY_Diff_Pct": 0.1,
+            "EPS_Next_5Y_Pct": 4.5,
+            "EPS_Next_Y_Pct": 4.0,
+            "Hist_Growth_CAGR_Pct": 13.0,
+            "Shares_3Y_Change_Pct": -1.5,
+            "Dividend_Pct": 3.8,
+            "Current_PER": 9.8,
+            "Fwd_PER": 9.4,
+            "Fwd_PEG": 2.09,
+            "PER_5Y_Median": 14.0,
+            "PER_1Y_Median": 10.0,
+            "PER_5Y_Discount_Pct": 30.0,
+            "PER_1Y_Discount_Pct": 2.0,
+            "Current_PBR": 1.02,
+            "PBR_5Y_Median": 1.50,
+            "PBR_1Y_Median": 1.05,
+            "PBR_5Y_Discount_Pct": 32.0,
+            "PBR_1Y_Discount_Pct": 2.9,
+            "SMA_200": 44.0,
+            "SMA_200_diff_pct": -4.55,
+            "BB40_lower": 40.0,
+            "BB40_upper": 46.0,
+            "BB40_pct_b": 0.33,
+        }
+        # Counterpart without derating (same discounts, but healthy 14% forward growth)
+        healthy_std = dict(derating_std, Ticker="HEALTHY_STD", EPS_Next_5Y_Pct=14.0, EPS_Next_Y_Pct=14.0)
+
+        df_in = pd.DataFrame([derating_std, derating_fin, healthy_std])
+        scored = scorer.score_universe(df_in)
+        by_sym = {r["Ticker"]: r for _, r in scored.iterrows()}
+
+        r_std = by_sym["LEGACY_STD"]
+        r_fin = by_sym["USB"]
+        r_ok = by_sym["HEALTHY_STD"]
+
+        self.assertEqual(r_std["Valuation_Regime"], "DERATING_CAUTION")
+        self.assertEqual(r_std["Valuation_Regime_Label"], "성장 둔화 · 멀티플 재조정 주의")
+        self.assertAlmostEqual(r_std["Score_Details"]["valuation"]["per_5y_discount"], 4.80, places=2)
+        self.assertAlmostEqual(r_std["Score_Details"]["valuation"]["ev_ebitda_5y_discount"], 6.00, places=2)
+
+        # Uncapped healthy peer gets full 8.0 and 10.0 on 5Y multiples; P/FCF & 1Y PER stay identical
+        self.assertEqual(r_ok["Valuation_Regime"], "NORMAL")
+        self.assertAlmostEqual(r_ok["Score_Details"]["valuation"]["per_5y_discount"], 8.00, places=2)
+        self.assertAlmostEqual(r_ok["Score_Details"]["valuation"]["ev_ebitda_5y_discount"], 10.00, places=2)
+        self.assertAlmostEqual(
+            r_std["Score_Details"]["valuation"]["per_1y_discount"],
+            r_ok["Score_Details"]["valuation"]["per_1y_discount"],
+            places=2,
+        )
+        self.assertAlmostEqual(
+            r_std["Score_Details"]["valuation"]["pfcf_and_bonus"],
+            r_ok["Score_Details"]["valuation"]["pfcf_and_bonus"],
+            places=2,
+        )
+
+        # Pure Financial Track 60% cap: 5Y PER max 4.80 + 1Y PER, 5Y PBR max 7.20 + 1Y PBR
+        self.assertEqual(r_fin["Valuation_Regime"], "DERATING_CAUTION")
+        p1_expected = scorer._score_discount_vs_median(derating_fin["PER_1Y_Discount_Pct"], 4.0)
+        b1_expected = scorer._score_discount_vs_median(derating_fin["PBR_1Y_Discount_Pct"], 4.0)
+        self.assertAlmostEqual(r_fin["Score_Details"]["valuation"]["per_5y_1y_discount"], round(4.80 + p1_expected, 2), places=2)
+        self.assertAlmostEqual(r_fin["Score_Details"]["valuation"]["pbr_5y_discount"], round(7.20 + b1_expected, 2), places=2)
+
+        # Fundamental_Score invariance & Total_Score == Q + V + T == sum(Score_Breakdown) under custom weights
+        base_funds = dict(zip(scored["Ticker"], scored["Fundamental_Score"]))
+        for weights in (
+            {"quality": 40, "valuation": 40, "timing": 20},
+            {"quality": 60, "valuation": 20, "timing": 20},
+            {"quality": 25, "valuation": 55, "timing": 20},
+            {"quality": 50, "valuation": 50, "timing": 0},
+        ):
+            w_df = scorer.score_universe(df_in, custom_weights=weights)
+            self.assertEqual(base_funds, dict(zip(w_df["Ticker"], w_df["Fundamental_Score"])))
+            for _, wr in w_df.iterrows():
+                tot = round(float(wr["Total_Score"]), 2)
+                cat_sum = round(float(wr["Quality_Score"]) + float(wr["Valuation_Score"]) + float(wr["Timing_Score"]), 2)
+                bd_sum = round(sum(float(it["score"]) for it in wr["Score_Breakdown"]), 2)
+                self.assertAlmostEqual(tot, cat_sum, places=2)
+                self.assertAlmostEqual(tot, bd_sum, places=2)
+
+        # Conservative 1Y Median PER target price reference check
+        cons_mock = {
+            "can_estimate_price": True,
+            "raw_per_5y_median": 28.0,
+            "periods": [
+                {"period": "FY1", "period_key": "0y", "eps_usd": 6.50},
+                {"period": "FY2", "period_key": "+1y", "eps_usd": 7.00},
+            ],
+        }
+        c1y = stock_engine.compute_conservative_1y_target(cons_mock, r_std)
+        self.assertTrue(c1y["show"])
+        self.assertAlmostEqual(c1y["fy1_price"], 117.00, places=2)
+        self.assertAlmostEqual(c1y["fy2_price"], 126.00, places=2)
+        self.assertIn("보수적 참고 예상 주가 (최근 1년 중앙 PER 18.0x 적용 시", c1y["summary_text"])
+
+    def test_20_rerating_growth_overvalued_exemption_vs_hot_stocks(self) -> None:
+        # Quality compounder: moderate 5Y PER premium (-22%), Quality_Raw >= 30, PEG 1.18 <= 1.35, BB40_pct_b 0.58 < 0.85
+        rerating_leader = {
+            "Ticker": "META_LIKE",
+            "Company": "Rerating Compounder Inc",
+            "Sector": "Communication Services",
+            "Industry": "Internet Content & Information",
+            "Close": 580.0,
+            "Gross_Margin_Pct": 81.0,
+            "Oper_Margin_Pct": 41.0,
+            "OM_5Y_Mean_Pct": 33.5,
+            "Profit_Margin_Pct": 35.0,
+            "ROIC_Pct": 28.0,
+            "ROE_Pct": 34.0,
+            "Rev_YoY_Pct": 19.0,
+            "GM_YoY_Diff_Pct": 1.2,
+            "OM_YoY_Diff_Pct": 3.5,
+            "TTM_FCF_B": 52.0,
+            "EBITDA_YoY_Pct": 24.0,
+            "FCF_YoY_Pct": 22.0,
+            "EPS_Next_5Y_Pct": 20.5,
+            "EPS_Next_Y_Pct": 19.5,
+            "LT_Debt_Eq": 0.22,
+            "Debt_Eq": 0.25,
+            "Quick_Ratio": 2.4,
+            "Net_Debt_B": -35.0,
+            "Shares_3Y_Change_Pct": -4.5,
+            "Current_PER": 26.8,
+            "Fwd_PER": 23.0,
+            "Fwd_PEG": 1.18,
+            "PER_5Y_Median": 22.0,
+            "PER_1Y_Median": 25.0,
+            "PER_5Y_Discount_Pct": -21.8,
+            "PER_1Y_Discount_Pct": -7.2,
+            "Current_EV_EBITDA": 16.5,
+            "EV_EBITDA_5Y_Median": 14.0,
+            "EV_EBITDA_5Y_Discount_Pct": -17.9,
+            "Current_PFCF": 27.0,
+            "PFCF_5Y_Median": 23.5,
+            "PFCF_5Y_Discount_Pct": -14.9,
+            "SMA_200": 515.0,
+            "SMA_200_diff_pct": 12.6,
+            "BB40_lower": 530.0,
+            "BB40_upper": 616.0,
+            "BB40_pct_b": 0.58,
+        }
+        # Extreme 5Y premium (-52.5% < -35%) + BB upper breakout (1.01 >= 0.85) -> must stay OVERVALUED_HOT
+        avgo_hot = dict(
+            rerating_leader,
+            Ticker="AVGO_HOT",
+            PER_5Y_Discount_Pct=-52.5,
+            EV_EBITDA_5Y_Discount_Pct=-42.0,
+            SMA_200_diff_pct=24.0,
+            BB40_pct_b=1.01,
+        )
+        # Moderate 5Y premium (-22%), high quality & low PEG, BUT short-term BB40_pct_b = 0.90 >= 0.85 -> must stay OVERVALUED_HOT
+        bb_hot = dict(
+            rerating_leader,
+            Ticker="BB_HOT",
+            BB40_pct_b=0.90,
+        )
+        # Filler Top 5 undervalued peers so META_LIKE is evaluated as a non-Top-5 HOLD stock in classify_bento_bucket
+        fillers = [
+            dict(
+                rerating_leader,
+                Ticker=f"VAL_{i}",
+                PER_5Y_Discount_Pct=24.0 + i,
+                PER_1Y_Discount_Pct=15.0,
+                EV_EBITDA_5Y_Discount_Pct=22.0 + i,
+                PFCF_5Y_Discount_Pct=20.0,
+                SMA_200_diff_pct=3.0,
+                BB40_pct_b=0.45,
+            )
+            for i in range(6)
+        ]
+
+        sdf = scorer.score_universe(pd.DataFrame([rerating_leader, avgo_hot, bb_hot, *fillers]))
+        rmap = {r["Ticker"]: r for _, r in sdf.iterrows()}
+
+        r_meta = rmap["META_LIKE"]
+        self.assertGreaterEqual(float(r_meta["Quality_Raw"]), 30.0)
+        self.assertEqual(r_meta["Valuation_Regime"], "RERATING_GROWTH")
+        self.assertEqual(r_meta["Valuation_Regime_Label"], "이익 고성장 · 멀티플 재평가")
+        self.assertNotEqual(r_meta["Action_Signal"], config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+        expected_bucket = "QUALITY_WATCH" if float(r_meta["Fundamental_Score"]) >= 55.0 else "NEUTRAL_HOLD"
+        self.assertEqual(r_meta["Bento_Bucket"], expected_bucket)
+
+        # Both extreme 5Y premium and short-term BB overheat remain strictly OVERVALUED_HOT
+        self.assertNotEqual(rmap["AVGO_HOT"]["Valuation_Regime"], "RERATING_GROWTH")
+        self.assertEqual(rmap["AVGO_HOT"]["Bento_Bucket"], "OVERVALUED_HOT")
+        self.assertNotEqual(rmap["BB_HOT"]["Valuation_Regime"], "RERATING_GROWTH")
+        self.assertEqual(rmap["BB_HOT"]["Bento_Bucket"], "OVERVALUED_HOT")
+
+        # Also check direct classify_bento_bucket when Fundamental_Score < 55 on a RERATING_GROWTH row -> NEUTRAL_HOLD
+        rerating_mid = dict(r_meta.to_dict(), Fundamental_Score=53.0, Action_Signal=config.ACTION_SIGNAL_LABELS["HOLD"])
+        self.assertEqual(scorer.classify_bento_bucket(rerating_mid), "NEUTRAL_HOLD")
+
+    def test_21_idiosyncratic_shock_isolated_crash_vs_market_selloff(self) -> None:
+        dates = pd.bdate_range("2026-11-02", periods=20)
+        # Calm S&P 500: ~ -0.5% over last 5 trading days, +0.4% over last 10 trading days
+        sp_calm = pd.DataFrame(
+            {"Close": np.concatenate([np.linspace(5950, 6025, 15), np.array([6020, 6015, 6010, 6005, 5995])])},
+            index=dates,
+        )
+        # Stock drops -10.0% in 5 trading days (100 -> 90) while S&P 500 is -0.5% (rel = -9.5%p <= -6.0%p)
+        stock_crash_5d = pd.DataFrame(
+            {"Close": np.concatenate([np.full(15, 100.0), np.array([98.0, 96.0, 94.0, 92.0, 90.0])])},
+            index=dates,
+        )
+        res_iso5 = stock_engine.compute_idiosyncratic_shock(stock_crash_5d, sp_calm)
+        self.assertTrue(res_iso5["idiosyncratic_shock"])
+        self.assertLessEqual(res_iso5["ret_5d_pct"], -8.0)
+        self.assertLessEqual(res_iso5["rel_5d_pct"], -6.0)
+        self.assertIn("5거래일", res_iso5["summary"])
+
+        # Stock drops -13.0% over 10 trading days (100 -> 87), only -5.4% in last 5 days (92 -> 87), while S&P is calm
+        stock_crash_10d = pd.DataFrame(
+            {"Close": np.concatenate([np.full(10, 100.0), np.linspace(98.5, 92.0, 5), np.array([91.0, 90.0, 89.0, 88.0, 87.0])])},
+            index=dates,
+        )
+        res_iso10 = stock_engine.compute_idiosyncratic_shock(stock_crash_10d, sp_calm)
+        self.assertTrue(res_iso10["idiosyncratic_shock"])
+        self.assertLessEqual(res_iso10["ret_10d_pct"], -12.0)
+        self.assertLessEqual(res_iso10["rel_10d_pct"], -9.0)
+        self.assertIn("10거래일", res_iso10["summary"])
+
+        # Market-wide selloff: Stock -9.0% in 5D & -10.5% in 10D, S&P 500 -6.0% in 5D & -7.5% in 10D (rel = -3.0%p > -6.0%p)
+        sp_selloff = pd.DataFrame(
+            {"Close": np.concatenate([np.full(10, 6000.0), np.linspace(5960, 5898, 5), np.array([5820, 5740, 5660, 5600, 5544])])},
+            index=dates,
+        )
+        stock_with_mkt = pd.DataFrame(
+            {"Close": np.concatenate([np.full(10, 100.0), np.linspace(99.5, 98.35, 5), np.array([96.5, 94.5, 92.5, 91.0, 89.5])])},
+            index=dates,
+        )
+        res_mkt = stock_engine.compute_idiosyncratic_shock(stock_with_mkt, sp_selloff)
+        self.assertFalse(res_mkt["idiosyncratic_shock"])
+        self.assertEqual(res_mkt["summary"], "")
+
+    def test_22_top5_sector_concentration_and_diversified_toggle(self) -> None:
+        hold_lbl = config.ACTION_SIGNAL_LABELS["HOLD"]
+        top5_lbl = config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]
+        warn_lbl = config.ACTION_SIGNAL_LABELS["WARNING"]
+
+        mock_scored = pd.DataFrame(
+            [
+                {"Ticker": "TECH1", "Sector": "Technology", "Fundamental_Score": 69.0, "Total_Score": 77.0, "Is_Earnings_Warning": False, "Action_Signal": top5_lbl},
+                {"Ticker": "TECH2", "Sector": "Technology", "Fundamental_Score": 67.5, "Total_Score": 75.0, "Is_Earnings_Warning": False, "Action_Signal": top5_lbl},
+                {"Ticker": "TECH3", "Sector": "Technology", "Fundamental_Score": 66.0, "Total_Score": 73.5, "Is_Earnings_Warning": False, "Action_Signal": top5_lbl},
+                {"Ticker": "TECH4", "Sector": "Technology", "Fundamental_Score": 64.5, "Total_Score": 72.0, "Is_Earnings_Warning": False, "Action_Signal": top5_lbl},
+                {"Ticker": "HLTH1", "Sector": "Healthcare", "Fundamental_Score": 63.0, "Total_Score": 71.0, "Is_Earnings_Warning": False, "Action_Signal": top5_lbl},
+                {"Ticker": "TRAP1", "Sector": "Consumer Defensive", "Fundamental_Score": 62.5, "Total_Score": 70.5, "Is_Earnings_Warning": True, "Action_Signal": warn_lbl},
+                {"Ticker": "HLTH2", "Sector": "Healthcare", "Fundamental_Score": 61.0, "Total_Score": 69.0, "Is_Earnings_Warning": False, "Action_Signal": hold_lbl},
+                {"Ticker": "HLTH3", "Sector": "Healthcare", "Fundamental_Score": 60.0, "Total_Score": 68.0, "Is_Earnings_Warning": False, "Action_Signal": hold_lbl},
+                {"Ticker": "FIN1", "Sector": "Financial", "Fundamental_Score": 58.5, "Total_Score": 66.5, "Is_Earnings_Warning": False, "Action_Signal": hold_lbl},
+                {"Ticker": "IND1", "Sector": "Industrials", "Fundamental_Score": 54.0, "Total_Score": 62.0, "Is_Earnings_Warning": False, "Action_Signal": hold_lbl},
+            ]
+        )
+
+        raw_top5 = scorer.select_top_watchlist_stocks(mock_scored, top_n=5, diversify_sectors=False)
+        self.assertEqual(raw_top5["Ticker"].tolist(), ["TECH1", "TECH2", "TECH3", "TECH4", "HLTH1"])
+        conc_raw = scorer.detect_sector_concentration(raw_top5)
+        self.assertTrue(conc_raw["is_concentrated"])
+        self.assertEqual(conc_raw["badge_text"], "섹터 편중 알림 · Technology 4/5종목")
+
+        div_top5 = scorer.select_top_watchlist_stocks(mock_scored, top_n=5, diversify_sectors=True, max_per_sector=2)
+        self.assertEqual(div_top5["Ticker"].tolist(), ["TECH1", "TECH2", "HLTH1", "HLTH2", "FIN1"])
+        self.assertNotIn("TRAP1", div_top5["Ticker"].tolist())
+        self.assertLessEqual(int(div_top5["Sector"].value_counts().max()), 2)
+        self.assertFalse(scorer.detect_sector_concentration(div_top5)["is_concentrated"])
+
+    def test_23_ai_analyst_v7_contrarian_prompt_and_phase3_fields(self) -> None:
+        self.assertEqual(ai_analyst.AI_CACHE_PREFIX, "ai_report:v7:")
+        self.assertEqual(ai_analyst.get_ai_report_cache_key("msft"), "ai_report:v7:MSFT")
+
+        sample_stock = {
+            "Ticker": "NKE",
+            "Company": "NIKE, Inc.",
+            "Sector": "Consumer Cyclical",
+            "Industry": "Footwear & Accessories",
+            "Track": "Standard",
+            "Total_Score": 64.2,
+            "Quality_Score": 28.0,
+            "Valuation_Score": 24.2,
+            "Timing_Score": 12.0,
+            "Action_Signal": config.ACTION_SIGNAL_LABELS["STRONG_BUY"],
+            "Close": 72.5,
+            "YTD_Return_Pct": -24.5,
+            "High_52W_Drawdown_Pct": -36.0,
+            "Target_SMA200": 84.0,
+            "SMA_200_diff_pct": -13.7,
+            "Target_BB40_Lower": 74.0,
+            "BB40_pct_b": -0.05,
+            "Current_PER": 19.5,
+            "Fwd_PER": 20.1,
+            "Fwd_PEG": 3.2,
+            "PER_5Y_Median": 31.0,
+            "PER_1Y_Median": 21.0,
+            "PER_5Y_Discount_Pct": 37.1,
+            "PER_1Y_Discount_Pct": 7.1,
+            "Valuation_Regime": "DERATING_CAUTION",
+            "Valuation_Regime_Label": "성장 둔화 · 멀티플 재조정 주의",
+            "Valuation_Regime_Reason": "예상 EPS 성장률 둔화 및 1년 중앙값 PER 하락으로 5Y 배점 60% 상한 적용",
+            "Idiosyncratic_Shock": True,
+            "Idiosyncratic_Shock_Summary": "5거래일 -10.4% (S&P 500 대비 -9.1%p)",
+        }
+        mock_est = {
+            "available": True,
+            "verdict_30d": {"delta_price_pct": -12.0, "delta_eps_display": "-1.2%", "label": "추정치 견조 · 주가 눌림"},
+            "verdict_90d": {"delta_price_pct": -18.0, "delta_eps_display": "-2.0%", "label": "주가 · 추정치 완만한 조정"},
+            "revisions_summary": {"up30": 4, "down30": 5, "tot30": 9, "down_ratio_pct_str": "56%"},
+            "consensus_target": {
+                "can_estimate_price": True,
+                "raw_per_5y_median": 31.0,
+                "periods": [
+                    {"period": "FY1", "period_key": "0y", "eps_usd": 3.50},
+                    {"period": "FY2", "period_key": "+1y", "eps_usd": 3.90},
+                ],
+            },
+        }
+        prompt = ai_analyst._build_analyst_prompt(sample_stock, [], estimate_revision=mock_est)
+
+        self.assertIn("뉴스의 부정적 어조를 그대로 따라가 기계적인 '관망/보류' 결론을 내리지 말 것", prompt)
+        self.assertIn("[비관 근거:", prompt)
+        self.assertIn("[역발상·선반영 근거:", prompt)
+        self.assertIn("성장 둔화 · 멀티플 재조정 주의", prompt)
+        self.assertIn("보수적 참고 예상 주가 (최근 1년 중앙 PER 21.0x 적용 시", prompt)
+        self.assertIn("단독 급락 · 악재 확인 우선", prompt)
+        self.assertNotIn("DERATING_CAUTION", prompt)
+        self.assertNotIn("Idiosyncratic_Shock", prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

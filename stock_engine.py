@@ -1031,6 +1031,142 @@ def _yoy_growth_pct(curr: float, prev: float) -> float:
     return float((curr / prev - 1.0) * 100.0)
 
 
+def _extract_clean_close_series(price_df: pd.DataFrame | None) -> pd.Series:
+    """Extract a sorted, tz-naive, deduplicated numeric Close series from an OHLCV DataFrame."""
+    if price_df is None or price_df.empty or "Close" not in price_df.columns:
+        return pd.Series(dtype=float)
+
+    df = price_df.copy()
+    if not isinstance(df.index, pd.DatetimeIndex):
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+            df = df.dropna(subset=["Date"]).set_index("Date")
+        else:
+            df.index = pd.to_datetime(df.index, errors="coerce")
+    df = df[~df.index.isna()]
+    if df.empty:
+        return pd.Series(dtype=float)
+    if df.index.tz is not None:
+        df.index = df.index.tz_localize(None)
+    df = df.sort_index(ascending=True)
+    df = df[~df.index.duplicated(keep="last")]
+    return pd.to_numeric(df["Close"], errors="coerce").dropna()
+
+
+def compute_idiosyncratic_shock(
+    price_df: pd.DataFrame | None,
+    sp500_price_df: pd.DataFrame | None,
+) -> dict[str, Any]:
+    """Detect isolated short-term stock crashes vs S&P 500 (`^GSPC`) with zero extra API calls.
+
+    Triggers `idiosyncratic_shock = True` when:
+      - (stock 5D return <= -8.0% AND stock 5D return - S&P 500 5D return <= -6.0%p) OR
+      - (stock 10D return <= -12.0% AND stock 10D return - S&P 500 10D return <= -9.0%p)
+    """
+    out: dict[str, Any] = {
+        "ret_5d_pct": np.nan,
+        "ret_10d_pct": np.nan,
+        "sp500_ret_5d_pct": np.nan,
+        "sp500_ret_10d_pct": np.nan,
+        "rel_5d_pct": np.nan,
+        "rel_10d_pct": np.nan,
+        "idiosyncratic_shock": False,
+        "summary": "",
+    }
+    s_close = _extract_clean_close_series(price_df)
+    if len(s_close) < 6:
+        return out
+
+    curr_s = float(s_close.iloc[-1])
+    last_dt = s_close.index[-1]
+    if curr_s <= 0:
+        return out
+
+    base_s5 = float(s_close.iloc[-6])
+    if base_s5 > 0:
+        out["ret_5d_pct"] = (curr_s / base_s5 - 1.0) * 100.0
+    if len(s_close) >= 11:
+        base_s10 = float(s_close.iloc[-11])
+        if base_s10 > 0:
+            out["ret_10d_pct"] = (curr_s / base_s10 - 1.0) * 100.0
+
+    sp_close_all = _extract_clean_close_series(sp500_price_df)
+    if not sp_close_all.empty:
+        sp_close = sp_close_all[sp_close_all.index <= last_dt]
+        if len(sp_close) >= 6 and float(sp_close.iloc[-1]) > 0:
+            curr_sp = float(sp_close.iloc[-1])
+            base_sp5 = float(sp_close.iloc[-6])
+            if base_sp5 > 0:
+                out["sp500_ret_5d_pct"] = (curr_sp / base_sp5 - 1.0) * 100.0
+            if len(sp_close) >= 11:
+                base_sp10 = float(sp_close.iloc[-11])
+                if base_sp10 > 0:
+                    out["sp500_ret_10d_pct"] = (curr_sp / base_sp10 - 1.0) * 100.0
+
+    if pd.notna(out["ret_5d_pct"]) and pd.notna(out["sp500_ret_5d_pct"]):
+        out["rel_5d_pct"] = float(out["ret_5d_pct"] - out["sp500_ret_5d_pct"])
+    if pd.notna(out["ret_10d_pct"]) and pd.notna(out["sp500_ret_10d_pct"]):
+        out["rel_10d_pct"] = float(out["ret_10d_pct"] - out["sp500_ret_10d_pct"])
+
+    trig_5d = bool(
+        pd.notna(out["ret_5d_pct"])
+        and pd.notna(out["rel_5d_pct"])
+        and float(out["ret_5d_pct"]) <= -8.0
+        and float(out["rel_5d_pct"]) <= -6.0
+    )
+    trig_10d = bool(
+        pd.notna(out["ret_10d_pct"])
+        and pd.notna(out["rel_10d_pct"])
+        and float(out["ret_10d_pct"]) <= -12.0
+        and float(out["rel_10d_pct"]) <= -9.0
+    )
+
+    if trig_5d or trig_10d:
+        out["idiosyncratic_shock"] = True
+        parts_txt: list[str] = []
+        if trig_5d:
+            parts_txt.append(f"5거래일 {float(out['ret_5d_pct']):+.1f}% (S&P 500 대비 {float(out['rel_5d_pct']):+.1f}%p)")
+        if trig_10d:
+            parts_txt.append(f"10거래일 {float(out['ret_10d_pct']):+.1f}% (S&P 500 대비 {float(out['rel_10d_pct']):+.1f}%p)")
+        out["summary"] = " · ".join(parts_txt)
+
+    return out
+
+
+def _compute_ttm_cagr_pct(series: pd.Series | None, min_q_span: int = 8, target_q_span: int = 16) -> float:
+    """Compute 3~5Y annualized TTM growth rate (%) across `min_q_span..target_q_span` quarters."""
+    if series is None or series.empty:
+        return np.nan
+    s = pd.to_numeric(series, errors="coerce").reset_index(drop=True)
+    n = len(s)
+    if n <= min_q_span:
+        return np.nan
+    curr_val = s.iloc[-1]
+    if pd.isna(curr_val) or float(curr_val) <= 0.0:
+        return np.nan
+
+    last_pos = n - 1
+    candidates: list[tuple[int, int, float]] = []
+    for idx in range(0, last_pos - min_q_span + 1):
+        v = s.iloc[idx]
+        if pd.notna(v) and float(v) > 0.0:
+            q_span = last_pos - idx
+            in_pref = 0 if (12 <= q_span <= 16) else 1
+            candidates.append((in_pref, abs(q_span - target_q_span), idx))
+
+    if not candidates:
+        return np.nan
+    candidates.sort(key=lambda t: (t[0], t[1]))
+    chosen_idx = candidates[0][2]
+    q_span = last_pos - chosen_idx
+    base_val = float(s.iloc[chosen_idx])
+    years = float(q_span) / 4.0
+    if years <= 0.0 or base_val <= 0.0:
+        return np.nan
+    cagr_pct = ((float(curr_val) / base_val) ** (1.0 / years) - 1.0) * 100.0
+    return float(max(-80.0, min(250.0, cagr_pct)))
+
+
 def _compute_price_return_stats(price_df: pd.DataFrame | None) -> dict[str, float]:
     """Compute 52W High, 52W drawdown %, YTD %, and 1Y return % from daily OHLCV DataFrame."""
     out = {
@@ -1096,6 +1232,7 @@ def build_ticker_analytics(
     price_df: pd.DataFrame,
     q_fin_df: pd.DataFrame,
     sp500_ret_1y_pct: float = np.nan,
+    sp500_price_df: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     """Combine Finviz snapshot, 5Y daily technicals, and 5Y quarterly fundamentals into TTM & valuation bands."""
     sym = normalize_ticker(ticker)
@@ -1103,8 +1240,9 @@ def build_ticker_analytics(
     industry = str(snap_row.get("Industry", "Unknown"))
     fin_track = is_financial_track(sym, sector, industry)
 
-    # Latest Price, Technicals & Relative Returns
+    # Latest Price, Technicals, Relative Returns & Idiosyncratic Crash Lag Check
     p_stats = _compute_price_return_stats(price_df)
+    idio_info = compute_idiosyncratic_shock(price_df, sp500_price_df)
     if price_df is not None and not price_df.empty:
         last_p = price_df.iloc[-1]
         close_price = float(last_p["Close"])
@@ -1138,6 +1276,8 @@ def build_ticker_analytics(
     ttm_gm_pct = ttm_om_pct = ttm_nm_pct = np.nan
     rev_yoy = ni_yoy = ebitda_yoy = fcf_yoy = np.nan
     gm_yoy_diff = om_yoy_diff = nm_yoy_diff = np.nan
+    hist_rev_cagr = hist_eps_cagr = hist_growth_cagr = np.nan
+    om_5y_mean = nm_5y_mean = np.nan
     shares_3y_chg = np.nan
     latest_net_debt = latest_equity = np.nan
     ttm_eps = latest_bps = np.nan
@@ -1217,6 +1357,22 @@ def build_ticker_analytics(
                 om_yoy_diff = float(ttm_om_pct - prev_y["ttm_op_margin_pct"])
             if pd.notna(ttm_nm_pct) and pd.notna(prev_y["ttm_net_margin_pct"]):
                 nm_yoy_diff = float(ttm_nm_pct - prev_y["ttm_net_margin_pct"])
+
+        # Multi-year (3~5Y) historical TTM growth trend & 5Y average margins for Valuation_Regime calibration
+        hist_rev_cagr = _compute_ttm_cagr_pct(qf["ttm_revenue"])
+        hist_eps_cagr = _compute_ttm_cagr_pct(qf["ttm_eps"])
+        if pd.isna(hist_eps_cagr):
+            hist_eps_cagr = _compute_ttm_cagr_pct(qf["ttm_net_income"])
+        valid_cagrs = [float(v) for v in (hist_rev_cagr, hist_eps_cagr) if pd.notna(v)]
+        if valid_cagrs:
+            hist_growth_cagr = max(valid_cagrs)
+
+        om_hist_clean = pd.to_numeric(qf["ttm_op_margin_pct"], errors="coerce").dropna()
+        if not om_hist_clean.empty:
+            om_5y_mean = float(om_hist_clean.mean())
+        nm_hist_clean = pd.to_numeric(qf["ttm_net_margin_pct"], errors="coerce").dropna()
+        if not nm_hist_clean.empty:
+            nm_5y_mean = float(nm_hist_clean.mean())
 
         # 3-Year share count net change % (12 quarters back, or earliest >= 6 quarters back)
         valid_sh = qf.dropna(subset=["shares_aligned"])
@@ -1341,6 +1497,14 @@ def build_ticker_analytics(
         "Return_1Y_Pct": round(ret_1y, 2) if pd.notna(ret_1y) else np.nan,
         "SP500_Return_1Y_Pct": round(sp_ret_1y, 2) if pd.notna(sp_ret_1y) else np.nan,
         "VS_SP500_1Y_Pct": round(vs_sp500_1y, 2) if pd.notna(vs_sp500_1y) else np.nan,
+        "Return_5D_Pct": round(float(idio_info["ret_5d_pct"]), 2) if pd.notna(idio_info["ret_5d_pct"]) else np.nan,
+        "Return_10D_Pct": round(float(idio_info["ret_10d_pct"]), 2) if pd.notna(idio_info["ret_10d_pct"]) else np.nan,
+        "SP500_Return_5D_Pct": round(float(idio_info["sp500_ret_5d_pct"]), 2) if pd.notna(idio_info["sp500_ret_5d_pct"]) else np.nan,
+        "SP500_Return_10D_Pct": round(float(idio_info["sp500_ret_10d_pct"]), 2) if pd.notna(idio_info["sp500_ret_10d_pct"]) else np.nan,
+        "Rel_SP500_5D_Pct": round(float(idio_info["rel_5d_pct"]), 2) if pd.notna(idio_info["rel_5d_pct"]) else np.nan,
+        "Rel_SP500_10D_Pct": round(float(idio_info["rel_10d_pct"]), 2) if pd.notna(idio_info["rel_10d_pct"]) else np.nan,
+        "Idiosyncratic_Shock": bool(idio_info["idiosyncratic_shock"]),
+        "Idiosyncratic_Shock_Summary": str(idio_info["summary"]),
         # Technicals
         "SMA_200": round(sma_200, 2) if pd.notna(sma_200) else np.nan,
         "SMA_200_diff_pct": round(sma_200_diff, 2) if pd.notna(sma_200_diff) else np.nan,
@@ -1374,6 +1538,11 @@ def build_ticker_analytics(
         "GM_YoY_Diff_Pct": round(gm_yoy_diff, 2) if pd.notna(gm_yoy_diff) else np.nan,
         "OM_YoY_Diff_Pct": round(om_yoy_diff, 2) if pd.notna(om_yoy_diff) else np.nan,
         "NM_YoY_Diff_Pct": round(nm_yoy_diff, 2) if pd.notna(nm_yoy_diff) else np.nan,
+        "Hist_Rev_CAGR_Pct": round(hist_rev_cagr, 2) if pd.notna(hist_rev_cagr) else np.nan,
+        "Hist_EPS_CAGR_Pct": round(hist_eps_cagr, 2) if pd.notna(hist_eps_cagr) else np.nan,
+        "Hist_Growth_CAGR_Pct": round(hist_growth_cagr, 2) if pd.notna(hist_growth_cagr) else np.nan,
+        "OM_5Y_Mean_Pct": round(om_5y_mean, 2) if pd.notna(om_5y_mean) else np.nan,
+        "NM_5Y_Mean_Pct": round(nm_5y_mean, 2) if pd.notna(nm_5y_mean) else np.nan,
         "Shares_3Y_Change_Pct": round(shares_3y_chg, 2) if pd.notna(shares_3y_chg) else np.nan,
         "EPS_Next_Y_Pct": snap_row.get("EPS_Next_Y_Pct", np.nan),
         "EPS_Next_5Y_Pct": eps_next_5y,
@@ -2823,6 +2992,7 @@ def _assemble_estimate_revision_payload(
         "skip_reason": skip_reason,
         "periods": fy_target_periods,
     }
+    consensus_target["conservative_1y"] = compute_conservative_1y_target(consensus_target, row_dict)
 
     # Choose primary EPS horizon for divergence: `+1y` (내년 FY2) default, fallback to `0y` (올해 FY1)
     t_1y = trend_usd.get("+1y") or {}
@@ -2970,6 +3140,82 @@ def _assemble_estimate_revision_payload(
         },
         "upgrades_downgrades": raw_bundle.get("upgrades_downgrades") or [],
     }
+
+
+def compute_conservative_1y_target(
+    cons_data: dict[str, Any] | None,
+    stock_row: dict[str, Any] | pd.Series | None,
+) -> dict[str, Any]:
+    """Compute conservative implied FY1/FY2 target prices using 1Y Median PER when multiple compression is present.
+
+    Displayed when `PER_1Y_Median` is >=15% lower than `PER_5Y_Median` OR `Valuation_Regime == 'DERATING_CAUTION'`.
+    """
+    empty_res: dict[str, Any] = {
+        "show": False,
+        "triggered": False,
+        "per_1y_median": None,
+        "per_5y_median": None,
+        "multiple_1y_applied": None,
+        "per_1y_gap_vs_5y_pct": None,
+        "fy1_price": None,
+        "fy2_price": None,
+        "summary_text": "",
+    }
+    if stock_row is None:
+        return empty_res
+
+    r_dict = stock_row.to_dict() if isinstance(stock_row, pd.Series) else dict(stock_row)
+    per_1y = _clean_opt_float(r_dict.get("PER_1Y_Median"))
+    per_5y = _clean_opt_float(r_dict.get("PER_5Y_Median"))
+    if per_5y is None and isinstance(cons_data, dict):
+        per_5y = _clean_opt_float(cons_data.get("raw_per_5y_median"))
+    if per_1y is None or per_1y <= 0.0:
+        return empty_res
+
+    val_regime = str(r_dict.get("Valuation_Regime") or "").strip().upper()
+    gap_pct = ((per_1y / per_5y - 1.0) * 100.0) if (per_5y is not None and per_5y > 0.0) else None
+    is_15pct_lower = bool(gap_pct is not None and gap_pct <= -15.0 + 1e-9)
+    triggered = bool(is_15pct_lower or val_regime == "DERATING_CAUTION")
+    mult_1y = round(min(float(per_1y), CONSENSUS_PER_CAP), 2)
+
+    out = dict(empty_res)
+    out["triggered"] = triggered
+    out["per_1y_median"] = round(float(per_1y), 2)
+    out["per_5y_median"] = round(float(per_5y), 2) if per_5y is not None else None
+    out["multiple_1y_applied"] = mult_1y
+    out["per_1y_gap_vs_5y_pct"] = round(float(gap_pct), 1) if gap_pct is not None else None
+
+    if not triggered or not isinstance(cons_data, dict) or not cons_data.get("can_estimate_price"):
+        return out
+
+    fy1_price: float | None = None
+    fy2_price: float | None = None
+    for p_item in cons_data.get("periods") or []:
+        if not isinstance(p_item, dict):
+            continue
+        p_code = str(p_item.get("period") or "")
+        p_key = str(p_item.get("period_key") or "")
+        eps_u = _clean_opt_float(p_item.get("eps_usd"))
+        if eps_u is None or eps_u <= 0.0:
+            continue
+        est_p = round(mult_1y * round(float(eps_u), 2), 2)
+        if p_code == "FY1" or p_key == "0y":
+            fy1_price = est_p
+        elif p_code == "FY2" or p_key == "+1y":
+            fy2_price = est_p
+
+    if fy1_price is None and fy2_price is None:
+        return out
+
+    fy1_txt = f"${fy1_price:,.2f}" if fy1_price is not None else "산출 생략"
+    fy2_txt = f"${fy2_price:,.2f}" if fy2_price is not None else "산출 생략"
+    out["show"] = True
+    out["fy1_price"] = fy1_price
+    out["fy2_price"] = fy2_price
+    out["summary_text"] = (
+        f"보수적 참고 예상 주가 (최근 1년 중앙 PER {mult_1y:.1f}x 적용 시: 올해 {fy1_txt} / 내년 {fy2_txt})"
+    )
+    return out
 
 
 def get_estimate_revision_data(
@@ -3392,7 +3638,8 @@ def build_universe_dataset(
     tickers = [normalize_ticker(t) for t in universe_df["Ticker"].tolist()]
     fetch_syms = list(dict.fromkeys(tickers + ["^GSPC"]))
     price_map = fetch_batch_prices(fetch_syms, force_refresh=force_refresh, cache=cache_mgr)
-    sp500_stats = _compute_price_return_stats(price_map.get("^GSPC", pd.DataFrame()))
+    sp500_df = price_map.get("^GSPC", pd.DataFrame())
+    sp500_stats = _compute_price_return_stats(sp500_df)
     sp500_ret_1y_pct = sp500_stats["return_1y_pct"]
 
     # Fetch 5Y quarterly financials concurrently (4 workers stays politely within SEC 10 req/s rate limit)
@@ -3427,6 +3674,7 @@ def build_universe_dataset(
             price_df=price_map.get(sym, pd.DataFrame()),
             q_fin_df=fin_map.get(sym, pd.DataFrame()),
             sp500_ret_1y_pct=sp500_ret_1y_pct,
+            sp500_price_df=sp500_df,
         )
         rows.append(bundle["metrics"])
         histories[sym] = {
