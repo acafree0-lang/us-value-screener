@@ -1306,6 +1306,187 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertNotIn("DERATING_CAUTION", prompt)
         self.assertNotIn("Idiosyncratic_Shock", prompt)
 
+    def test_24_all_modules_config_imports_exist_in_config(self) -> None:
+        """Verify 100% of symbols imported via `from config import (...)` across all modules exist in `config.py`."""
+        target_files = [
+            "macro_engine.py",
+            "stock_engine.py",
+            "scorer.py",
+            "ai_analyst.py",
+            "watchlist_store.py",
+            "universe.py",
+            "db_cache.py",
+            "app.py",
+        ]
+        config_exports = set(dir(config))
+        missing: list[tuple[str, str]] = []
+
+        for fname in target_files:
+            fpath = ROOT / fname
+            tree = ast.parse(fpath.read_text(encoding="utf-8"), filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ImportFrom) and node.module == "config":
+                    for alias in node.names:
+                        if alias.name not in config_exports:
+                            missing.append((fname, alias.name))
+
+        self.assertEqual(missing, [], f"Missing `from config import` symbols: {missing}")
+
+    def test_25_dependency_ordered_mtime_hot_reload_recovers_stale_config(self) -> None:
+        """Verify `sync_project_modules_on_change` reloads `config` first on mtime change and skips normal UI reruns."""
+        import importlib
+        import sys
+        import types
+        from unittest.mock import patch
+
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+
+        # 1) Verify AST ordering in app.py: `sync_project_modules_on_change()` runs BEFORE any local `from <mod> import`
+        local_mod_set = {
+            "config",
+            "db_cache",
+            "ui_styles",
+            "universe",
+            "watchlist_store",
+            "macro_engine",
+            "stock_engine",
+            "scorer",
+            "charts",
+            "ai_analyst",
+        }
+        guard_call_line: int | None = None
+        first_local_import_line: int | None = None
+        reload_calls_outside_guard: list[int] = []
+
+        for node in tree.body:
+            if (
+                isinstance(node, ast.Expr)
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Name)
+                and node.value.func.id == "sync_project_modules_on_change"
+            ):
+                guard_call_line = node.lineno
+            elif isinstance(node, ast.ImportFrom) and node.module in local_mod_set:
+                if first_local_import_line is None or node.lineno < first_local_import_line:
+                    first_local_import_line = node.lineno
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name in local_mod_set:
+                        if first_local_import_line is None or node.lineno < first_local_import_line:
+                            first_local_import_line = node.lineno
+
+            if not (isinstance(node, ast.FunctionDef) and node.name == "sync_project_modules_on_change"):
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "reload"
+                    ):
+                        reload_calls_outside_guard.append(sub.lineno)
+
+        self.assertIsNotNone(guard_call_line)
+        self.assertIsNotNone(first_local_import_line)
+        assert guard_call_line is not None and first_local_import_line is not None
+        self.assertLess(
+            guard_call_line,
+            first_local_import_line,
+            "Hot-reload guard must execute before any `from <local_module> import ...` statement",
+        )
+        self.assertEqual(reload_calls_outside_guard, [], "No ad-hoc `importlib.reload` calls should exist outside the guard")
+
+        # Extract `HOT_RELOAD_DEPENDENCY_ORDER`, `_HOT_RELOAD_STATE_MOD_KEY`, and `sync_project_modules_on_change`
+        extracted_nodes = [
+            node
+            for node in tree.body
+            if (
+                (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in ("HOT_RELOAD_DEPENDENCY_ORDER", "_HOT_RELOAD_STATE_MOD_KEY"))
+                or (isinstance(node, ast.FunctionDef) and node.name == "sync_project_modules_on_change")
+            )
+        ]
+        ns: dict[str, object] = {
+            "importlib": importlib,
+            "os": os,
+            "sys": sys,
+            "types": types,
+            "Path": pathlib.Path,
+            "Any": object,
+            "__file__": str(ROOT / "app.py"),
+        }
+        exec(compile(ast.Module(body=extracted_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
+        dep_order = ns["HOT_RELOAD_DEPENDENCY_ORDER"]
+        state_key = str(ns["_HOT_RELOAD_STATE_MOD_KEY"])
+        sync_fn = ns["sync_project_modules_on_change"]
+        assert callable(sync_fn)
+
+        self.assertEqual(
+            dep_order,
+            (
+                "config",
+                "db_cache",
+                "ui_styles",
+                "universe",
+                "watchlist_store",
+                "macro_engine",
+                "stock_engine",
+                "scorer",
+                "charts",
+                "ai_analyst",
+            ),
+        )
+
+        prev_state_mod = sys.modules.get(state_key)
+        try:
+            # 2) Seed baseline snapshot at t=1000.0; verify normal UI clicks (unchanged mtimes) perform 0 reloads
+            sys.modules.pop(state_key, None)
+            with patch("os.path.getmtime", return_value=1000.0):
+                initial_reloaded = sync_fn(base_dir=ROOT)
+                self.assertEqual(initial_reloaded[0], "config")
+                rerun_reloaded = sync_fn(base_dir=ROOT)
+                self.assertEqual(rerun_reloaded, [], "Unchanged `.py` mtimes must trigger 0 reloads on UI reruns")
+
+            # 3) Simulate stale `config` in `sys.modules` missing newer constants (exact Streamlit Cloud bug)
+            cfg_mod = sys.modules["config"]
+            removed_attrs = (
+                "BOTTOM_SCOUT_CONFIRMED_SCALE",
+                "MACRO_SCALE_YELLOW_MILD",
+                "HY_SPREAD_HEALING_MIN",
+                "NFCI_GREEN_MAX",
+                "SKEW_PARTIAL_CAP_SCALE",
+            )
+            for attr in removed_attrs:
+                self.assertTrue(hasattr(cfg_mod, attr))
+                delattr(cfg_mod, attr)
+                self.assertFalse(hasattr(cfg_mod, attr))
+
+            # Reloading `macro_engine` directly BEFORE `config` would crash with ImportError
+            with self.assertRaises(ImportError):
+                importlib.reload(sys.modules["macro_engine"])
+
+            # 4) Passing through `sync_project_modules_on_change` on file mtime update reloads `config` FIRST and recovers cleanly
+            with patch("os.path.getmtime", return_value=2000.0):
+                recovered_order = sync_fn(base_dir=ROOT)
+
+            self.assertEqual(recovered_order[0], "config")
+            self.assertLess(recovered_order.index("config"), recovered_order.index("db_cache"))
+            self.assertLess(recovered_order.index("db_cache"), recovered_order.index("macro_engine"))
+            self.assertLess(recovered_order.index("macro_engine"), recovered_order.index("scorer"))
+            self.assertLess(recovered_order.index("scorer"), recovered_order.index("ai_analyst"))
+
+            for attr in removed_attrs:
+                self.assertTrue(hasattr(sys.modules["config"], attr), f"`config.{attr}` was not restored")
+                self.assertTrue(hasattr(sys.modules["macro_engine"], attr), f"`macro_engine.{attr}` was not rebound")
+
+            # Subsequent UI rerun at t=2000.0 does 0 reloads again
+            with patch("os.path.getmtime", return_value=2000.0):
+                self.assertEqual(sync_fn(base_dir=ROOT), [])
+        finally:
+            if prev_state_mod is not None:
+                sys.modules[state_key] = prev_state_mod
+            else:
+                sys.modules.pop(state_key, None)
+                sync_fn(base_dir=ROOT)
+
 
 if __name__ == "__main__":
     unittest.main()

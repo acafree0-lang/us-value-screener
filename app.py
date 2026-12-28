@@ -4,76 +4,84 @@ from __future__ import annotations
 
 import importlib
 import inspect
+import os
+import sys
+import types
+from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 
-import config as _config_mod
-import macro_engine as _macro_mod
-import ai_analyst as _ai_mod
-import stock_engine as _stock_mod
-import scorer as _scorer_mod
-import watchlist_store as _wl_mod
-import ui_styles as _ui_styles_mod
-import charts as _charts_mod
-
-# Streamlit Cloud hot-deploy guard: reload updated modules if an older version is still cached in sys.modules
-if (
-    not hasattr(_config_mod, "RSI_PERIOD")
-    or not hasattr(_config_mod, "get_github_repo")
-    or not hasattr(_config_mod, "normalize_github_repo")
-    or not hasattr(_config_mod, "get_family_profiles")
-    or getattr(_config_mod, "GEMINI_MODEL_NAME", "") != "gemini-4-neon"
-    or "타점" in getattr(_config_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
-):
-    _config_mod = importlib.reload(_config_mod)
-if (
-    not hasattr(_wl_mod, "toggle_watchlist_cb")
-    or not hasattr(_wl_mod, "init_watchlist_session")
-    or not hasattr(_wl_mod, "resolve_watchlist_paths")
-):
-    _wl_mod = importlib.reload(_wl_mod)
-if (
-    getattr(_macro_mod, "MACRO_CACHE_KEY", "") != "macro:official_3tier_v6"
-    or not hasattr(_macro_mod, "resolve_tier_header_badges")
-):
-    _macro_mod = importlib.reload(_macro_mod)
-if (
-    getattr(_ai_mod, "AI_CACHE_PREFIX", "") != "ai_report:v7:"
-    or not hasattr(_ai_mod, "get_ai_report_cache_key")
-):
-    _ai_mod = importlib.reload(_ai_mod)
-if (
-    not hasattr(_stock_mod, "build_short_term_timing_summary")
-    or not hasattr(_stock_mod, "fetch_consensus_estimates")
-    or not hasattr(_stock_mod, "build_financial_statement_tables")
-    or not hasattr(_stock_mod, "get_estimate_revision_data")
-    or not hasattr(_stock_mod, "compute_idiosyncratic_shock")
-    or not hasattr(_stock_mod, "compute_conservative_1y_target")
-    or getattr(_stock_mod, "ESTIMATE_REV_CACHE_PREFIX", "") != "estimates:rev_v2:"
-):
-    _stock_mod = importlib.reload(_stock_mod)
-if (
-    not hasattr(_scorer_mod, "classify_bento_bucket")
-    or not hasattr(_scorer_mod, "build_score_breakdown")
-    or not hasattr(_scorer_mod, "generate_rule_based_commentary")
-    or not hasattr(_scorer_mod, "evaluate_valuation_regime")
-    or not hasattr(_scorer_mod, "select_top_watchlist_stocks")
-    or not hasattr(_scorer_mod, "detect_sector_concentration")
-    or "rev_data" not in _scorer_mod.generate_rule_based_commentary.__code__.co_varnames
-    or "scale_q" not in _scorer_mod.build_score_breakdown.__code__.co_varnames
-    or "타점" in getattr(_scorer_mod, "ACTION_SIGNAL_LABELS", {}).get("STRONG_BUY", "")
-):
-    _scorer_mod = importlib.reload(_scorer_mod)
-
-from ai_analyst import (
-    analyze_stock_with_gemini,
-    fetch_ticker_news,
-    get_cached_ai_report,
-    get_gemini_status_summary,
+# ---------------------------------------------------------------------------
+# Dependency-Ordered Conditional Hot-Reload Guard (Streamlit Cloud git-pull safe)
+# ---------------------------------------------------------------------------
+# Reloads loaded local modules in strict 5-tier topological order ONLY when:
+#   1) any tracked local `.py` file's `os.path.getmtime` changed on disk (e.g. `git pull`), OR
+#   2) a warm Python process already had local modules cached in `sys.modules` prior to the
+#      initial mtime snapshot registration (one-time upgrade transition from older commits).
+# Normal UI clicks/reruns perform 0 `importlib.reload()` calls.
+HOT_RELOAD_DEPENDENCY_ORDER: tuple[str, ...] = (
+    "config",           # 1) Root configuration & constants (MUST reload first)
+    "db_cache",         # 2) Cache & UI styles
+    "ui_styles",
+    "universe",         # 3) Universe & Watchlist store
+    "watchlist_store",
+    "macro_engine",     # 4) Macro & Stock data engines
+    "stock_engine",
+    "scorer",           # 5) Scorer, Charts & AI analyst (`scorer` before `ai_analyst`)
+    "charts",
+    "ai_analyst",
 )
+_HOT_RELOAD_STATE_MOD_KEY: str = "_us_value_screener_hot_reload_state"
+
+
+def sync_project_modules_on_change(
+    base_dir: Path | None = None,
+    mtime_getter: Any = None,
+) -> list[str]:
+    """Reload `sys.modules` project modules in strict dependency order only when `.py` mtimes change."""
+    root = base_dir if base_dir is not None else Path(__file__).resolve().parent
+    get_mtime = mtime_getter if callable(mtime_getter) else os.path.getmtime
+
+    current_mtimes: dict[str, float] = {}
+    for mod_name in (*HOT_RELOAD_DEPENDENCY_ORDER, "app"):
+        fpath = root / f"{mod_name}.py"
+        try:
+            current_mtimes[mod_name] = float(get_mtime(fpath))
+        except OSError:
+            current_mtimes[mod_name] = -1.0
+
+    state_mod = sys.modules.get(_HOT_RELOAD_STATE_MOD_KEY)
+    prev_mtimes: dict[str, float] | None = (
+        getattr(state_mod, "mtimes", None) if isinstance(state_mod, types.ModuleType) else None
+    )
+
+    preloaded = [m for m in HOT_RELOAD_DEPENDENCY_ORDER if isinstance(sys.modules.get(m), types.ModuleType)]
+    if prev_mtimes is None:
+        # Cold start (`preloaded == []`) -> 0 reloads; warm process upgrade (`preloaded != []`) -> 1 ordered sync
+        needs_reload = len(preloaded) > 0
+    else:
+        needs_reload = any(current_mtimes.get(k) != prev_mtimes.get(k) for k in current_mtimes)
+
+    reloaded: list[str] = []
+    if needs_reload:
+        for mod_name in HOT_RELOAD_DEPENDENCY_ORDER:
+            mod_obj = sys.modules.get(mod_name)
+            if isinstance(mod_obj, types.ModuleType):
+                importlib.reload(mod_obj)
+                reloaded.append(mod_name)
+
+    if not isinstance(state_mod, types.ModuleType):
+        state_mod = types.ModuleType(_HOT_RELOAD_STATE_MOD_KEY)
+        sys.modules[_HOT_RELOAD_STATE_MOD_KEY] = state_mod
+    state_mod.mtimes = dict(current_mtimes)  # type: ignore[attr-defined]
+    return reloaded
+
+
+sync_project_modules_on_change()
+
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
@@ -82,42 +90,6 @@ from config import (
     sanitize_profile_id,
 )
 from db_cache import clear_all_cache, clear_daily_caches, default_cache
-from macro_engine import resolve_tier_header_badges
-from scorer import (
-    build_score_breakdown,
-    classify_bento_bucket,
-    detect_sector_concentration,
-    evaluate_valuation_regime,
-    generate_rule_based_commentary,
-    score_universe,
-    select_top_watchlist_stocks,
-)
-from stock_engine import (
-    build_financial_statement_tables,
-    build_short_term_timing_summary,
-    build_universe_dataset,
-    compute_conservative_1y_target,
-    fetch_consensus_estimates,
-    get_estimate_revision_data,
-)
-from universe import build_universe, parse_custom_tickers
-if (
-    not hasattr(_ui_styles_mod, "CUSTOM_CSS")
-    or not hasattr(_ui_styles_mod, "_tip_html")
-    or not hasattr(_ui_styles_mod, "render_status_badge_html")
-):
-    _ui_styles_mod = importlib.reload(_ui_styles_mod)
-if not hasattr(_charts_mod, "np") or not hasattr(_charts_mod, "build_price_vs_estimate_90d_chart"):
-    _charts_mod = importlib.reload(_charts_mod)
-
-from charts import (
-    build_consensus_target_chart,
-    build_earnings_trend_chart,
-    build_financial_metric_bar_chart,
-    build_price_vs_estimate_90d_chart,
-    build_technical_entry_chart,
-    build_valuation_band_chart,
-)
 from ui_styles import (
     CUSTOM_CSS,
     _compact_html,
@@ -128,12 +100,45 @@ from ui_styles import (
     render_status_badge_html,
     strip_leading_status_emoji,
 )
+from universe import build_universe, parse_custom_tickers
 from watchlist_store import (
     get_watchlist_meta,
     init_watchlist_session,
     normalize_watchlist_tickers,
     set_watchlist_session,
     toggle_watchlist_cb,
+)
+from macro_engine import get_macro_dashboard, resolve_tier_header_badges
+from stock_engine import (
+    build_financial_statement_tables,
+    build_short_term_timing_summary,
+    build_universe_dataset,
+    compute_conservative_1y_target,
+    fetch_consensus_estimates,
+    get_estimate_revision_data,
+)
+from scorer import (
+    build_score_breakdown,
+    classify_bento_bucket,
+    detect_sector_concentration,
+    evaluate_valuation_regime,
+    generate_rule_based_commentary,
+    score_universe,
+    select_top_watchlist_stocks,
+)
+from charts import (
+    build_consensus_target_chart,
+    build_earnings_trend_chart,
+    build_financial_metric_bar_chart,
+    build_price_vs_estimate_90d_chart,
+    build_technical_entry_chart,
+    build_valuation_band_chart,
+)
+from ai_analyst import (
+    analyze_stock_with_gemini,
+    fetch_ticker_news,
+    get_cached_ai_report,
+    get_gemini_status_summary,
 )
 
 # ---------------------------------------------------------------------------
@@ -460,11 +465,9 @@ merged_extra_tickers = sorted(set(manual_custom_tickers) | set(extra_wl_for_univ
 merged_extra_str = ",".join(merged_extra_tickers)
 
 with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터를 분석 중입니다..."):
-    macro_dash = _macro_mod.get_macro_dashboard(force_refresh=hard_refresh_now)
+    macro_dash = get_macro_dashboard(force_refresh=hard_refresh_now)
     if not isinstance(macro_dash, dict) or "macro_status" not in macro_dash:
-        _config_mod = importlib.reload(_config_mod)
-        _macro_mod = importlib.reload(_macro_mod)
-        macro_dash = _macro_mod.get_macro_dashboard(force_refresh=True)
+        macro_dash = get_macro_dashboard(force_refresh=True)
     metrics_df, histories_map = load_core_screener_data(
         custom_tickers_str=merged_extra_str,
         force_flag=st.session_state["_force_counter"],
