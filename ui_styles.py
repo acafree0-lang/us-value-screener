@@ -1518,10 +1518,45 @@ CUSTOM_CSS = """
         border-bottom: 1px solid rgba(148, 163, 184, 0.22);
     }
     .ai-sec-title {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
         font-size: 1.08rem;
         font-weight: 850;
         color: var(--text-color);
         letter-spacing: -0.015em;
+    }
+
+    /* View 3: Bold Filter Widget Titles & High-Contrast Table Guide Bar */
+    .st-key-vm_filter_bar [data-testid="stWidgetLabel"],
+    .st-key-vm_filter_bar [data-testid="stWidgetLabel"] p,
+    .st-key-vm_filter_bar label p {
+        font-size: 13.5px !important;
+        font-weight: 700 !important;
+        color: #1E293B !important;
+        color: light-dark(#1E293B, #F1F5F9) !important;
+        opacity: 1 !important;
+        letter-spacing: -0.01em;
+    }
+    .vm-table-guide {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.5;
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0);
+        background: #F8FAFC;
+        background: light-dark(#F8FAFC, rgba(148, 163, 184, 0.10));
+        border: 1px solid rgba(148, 163, 184, 0.32);
+        border-left: 3.5px solid #2563EB;
+        border-radius: 9px;
+        padding: 7px 12px;
+        margin: 4px 0 8px 0;
+        word-break: keep-all;
+    }
+    .vm-table-guide b {
+        font-weight: 800;
+        color: #0F172A;
+        color: light-dark(#0F172A, #FFFFFF);
     }
     .ai-model-pill {
         display: inline-block;
@@ -1623,9 +1658,13 @@ CUSTOM_CSS = """
         grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 8px;
         margin-top: 11px;
+        align-items: stretch;
         overflow: visible !important;
     }
     .pick-metric-cell {
+        display: flex;
+        flex-direction: column;
+        justify-content: flex-start;
         background: rgba(148, 163, 184, 0.08);
         background: light-dark(rgba(248, 250, 252, 0.88), rgba(148, 163, 184, 0.08));
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -1650,26 +1689,26 @@ CUSTOM_CSS = """
         line-height: 1.3;
         margin-bottom: 3px;
     }
-    .pick-m-val-row {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: baseline;
-        gap: 6px;
-        font-size: 14px;
-        line-height: 1.5;
-    }
     .pick-m-val {
+        display: block;
         font-size: 15px;
         font-weight: 800;
+        line-height: 1.35;
         color: #0F172A;
         color: light-dark(#0F172A, #F8FAFC);
         white-space: nowrap;
     }
     .pick-m-sub {
-        font-size: 13px;
+        display: block;
+        font-size: 12.5px;
         font-weight: 600;
+        line-height: 1.42;
+        margin-top: 2px;
         color: #334155;
         color: light-dark(#334155, #CBD5E1);
+        word-break: keep-all;
+    }
+    .nw-tok {
         white-space: nowrap;
     }
     .target-box {
@@ -1875,6 +1914,12 @@ CUSTOM_CSS = """
     }
 
     /* Stock Detail View (01 ~ 06) Fintech Components */
+    .det-title-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 8px;
+    }
     .det-ticker {
         font-size: 1.48rem;
         font-weight: 850;
@@ -1883,27 +1928,59 @@ CUSTOM_CSS = """
         letter-spacing: -0.025em;
     }
     .det-company {
-        font-size: 0.87rem;
+        font-size: 0.90rem;
         font-weight: 600;
-        color: var(--text-color);
-        opacity: 0.82;
-        margin-top: 2px;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
     }
     .det-meta-badges {
         display: flex;
         flex-wrap: wrap;
-        gap: 5px;
-        margin-top: 6px;
+        align-items: center;
+        gap: 6px;
+        margin-top: 7px;
     }
     .det-tag {
-        display: inline-block;
-        padding: 2px 8px;
+        display: inline-flex;
+        align-items: center;
+        white-space: nowrap;
+        padding: 2px 9px;
         border-radius: 999px;
         font-size: 0.72rem;
         font-weight: 700;
-        color: var(--text-color);
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
         background: rgba(148, 163, 184, 0.15);
         border: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .det-budget-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 11px;
+        border-radius: 8px;
+        font-size: 12.5px;
+        font-weight: 700;
+        line-height: 1.42;
+        margin-top: 8px;
+        color: #1E3A8A;
+        color: light-dark(#1E3A8A, #DBEAFE);
+        background: rgba(59, 130, 246, 0.11);
+        border: 1px solid rgba(59, 130, 246, 0.34);
+        word-break: keep-all;
+        font-variant-numeric: tabular-nums;
+    }
+    .det-budget-lock {
+        color: #991B1B;
+        color: light-dark(#991B1B, #FCA5A5);
+        background: rgba(239, 68, 68, 0.12);
+        border-color: rgba(239, 68, 68, 0.40);
+    }
+    .det-budget-warn {
+        color: #9A3412;
+        color: light-dark(#9A3412, #FDBA74);
+        background: rgba(249, 115, 22, 0.13);
+        border-color: rgba(249, 115, 22, 0.42);
     }
     .det-score-big {
         font-size: 1.56rem;
@@ -1913,12 +1990,14 @@ CUSTOM_CSS = """
         text-align: right;
     }
     .det-score-sub {
-        font-size: 0.76rem;
+        font-size: 12px;
         font-weight: 600;
-        color: var(--text-color);
-        opacity: 0.78;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
+        opacity: 1;
         text-align: right;
-        margin-top: 3px;
+        margin-top: 4px;
+        line-height: 1.42;
     }
     .snap-grid-4 {
         display: grid;
@@ -1972,6 +2051,7 @@ CUSTOM_CSS = """
     }
     .txt-pos { color: #059669 !important; color: light-dark(#059669, #10b981) !important; opacity: 1 !important; }
     .txt-neg { color: #dc2626 !important; color: light-dark(#dc2626, #f43f5e) !important; opacity: 1 !important; }
+    .txt-warn { color: #B45309 !important; color: light-dark(#B45309, #FBBF24) !important; opacity: 1 !important; }
 
     /* 5-Stage Horizontal Position Gauge */
     .pos-gauge-wrap {
@@ -2044,32 +2124,54 @@ CUSTOM_CSS = """
         margin-bottom: 3px;
     }
 
-    /* Right Panel: Why This Score (3 Cat Bars + 9-Item Breakdown List) */
+    /* Right Panel: Why This Score (3 Equal-Height 2-Row Cat Cards + 9-Item Breakdown List) */
     .cat-bar-grid {
         display: grid;
         grid-template-columns: repeat(3, minmax(0, 1fr));
         gap: 6px;
         margin-bottom: 11px;
+        align-items: stretch;
     }
     .cat-bar-card {
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
         background: rgba(148, 163, 184, 0.08);
         border: 1px solid rgba(148, 163, 184, 0.20);
         border-radius: 10px;
-        padding: 7px 8px;
+        padding: 8px 9px;
         min-width: 0;
+        overflow: hidden;
         box-sizing: border-box;
     }
-    .cat-bar-top {
+    .cat-bar-lbl {
+        display: block;
+        font-size: 12px;
+        font-weight: 700;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
+        white-space: nowrap;
+        line-height: 1.3;
+    }
+    .cat-bar-val-row {
         display: flex;
         flex-wrap: wrap;
+        align-items: center;
         justify-content: space-between;
-        align-items: baseline;
-        gap: 2px;
-        font-size: 0.70rem;
-        font-weight: 700;
-        color: var(--text-color);
-        margin-bottom: 4px;
-        word-break: keep-all;
+        gap: 4px 6px;
+        margin-top: 5px;
+    }
+    .cat-bar-pts {
+        font-size: 13px;
+        font-weight: 800;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+    }
+    .cat-bar-val-row .bd-track {
+        flex: 1 1 24px;
+        min-width: 24px;
     }
     .bd-track {
         display: block;
@@ -2099,9 +2201,9 @@ CUSTOM_CSS = """
     }
     .bd-row {
         display: grid;
-        grid-template-columns: minmax(0, 1.10fr) minmax(0, 1.20fr) 74px;
+        grid-template-columns: minmax(118px, max-content) minmax(0, 1fr) 70px;
         align-items: center;
-        gap: 6px;
+        gap: 8px;
         width: 100%;
         min-width: 0;
         box-sizing: border-box;
@@ -2123,8 +2225,6 @@ CUSTOM_CSS = """
         color: var(--text-color);
         min-width: 0;
         white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
     }
     .bd-raw {
         display: block;
@@ -2141,8 +2241,8 @@ CUSTOM_CSS = """
         flex-direction: column;
         gap: 3px;
         align-items: flex-end;
-        width: 74px;
-        min-width: 74px;
+        width: 70px;
+        min-width: 70px;
         box-sizing: border-box;
     }
     .bd-pts-txt {
@@ -2167,6 +2267,7 @@ CUSTOM_CSS = """
         gap: 10px;
     }
     .val-hero-good { background: rgba(16, 185, 129, 0.11); border-color: rgba(16, 185, 129, 0.38); }
+    .val-hero-warn { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.42); }
     .val-hero-bad { background: rgba(244, 63, 94, 0.10); border-color: rgba(244, 63, 94, 0.36); }
     .val-hero-pair {
         font-size: 1.24rem;
@@ -2448,8 +2549,7 @@ CUSTOM_CSS = """
         .rev-kpi-grid {
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }
-        .mq-grid-3,
-        .cat-bar-grid {
+        .mq-grid-3 {
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }
         .pos-gauge-bar {

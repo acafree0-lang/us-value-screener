@@ -481,6 +481,20 @@ SIGNAL_THRESHOLDS: dict[str, float] = {
     "watchlist_top_n": 5,
 }
 
+# Valuation Baseline Caps (prevents inflated post-turnaround 5Y medians from creating optical discount illusions)
+VALUATION_BASELINE_CAP_STD_PER: float = 45.0
+VALUATION_BASELINE_CAP_STD_EV_EBITDA: float = 35.0
+VALUATION_BASELINE_CAP_STD_PFCF: float = 45.0
+VALUATION_BASELINE_CAP_FIN_PER: float = 25.0
+VALUATION_BASELINE_CAP_FIN_PBR: float = 3.5
+
+# Extreme High-Multiple Guard Thresholds (prevents hyper-multiple stocks like PLTR 146x PER from entering Top 5)
+EXTREME_VAL_CURR_PER_MIN: float = 80.0
+EXTREME_VAL_FWD_PER_MIN: float = 45.0
+EXTREME_VAL_EV_EBITDA_MIN: float = 60.0
+EXTREME_VAL_HOT_BB_MIN: float = 0.85
+EXTREME_VAL_HOT_SMA200_DIFF_MIN: float = 25.0
+
 ACTION_SIGNAL_LABELS: dict[str, str] = {
     "WARNING": "⚠️ 실적 하향 주의",
     "STRONG_BUY": "🟢 강력 분할매수 (목표 매수가 도달)",

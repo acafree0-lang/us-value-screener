@@ -1703,9 +1703,9 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertNotIn("AI 하락 원인 & 리스크 진단", app_src)
         self.assertNotIn("QUALITY &amp; VALUE STOCK SELECTION", app_src)
         self.assertNotIn("5년 평균 PER 비교", app_src)
-        self.assertIn('f"🤖 {sym} AI 심층 진단"', app_src)
-        # Ensure View 2 (`02 종목 상세`) top recommended budget display is preserved
-        self.assertIn("1·2단계 기준 목표 매수가 도달 시 권장 예산", app_src)
+        self.assertIn('f"🤖\\u00a0 {sym} AI 심층 진단"', app_src)
+        # Ensure View 2 (`02 종목 상세`) top recommended budget display is preserved without duplicate (%)
+        self.assertIn("목표 매수가 도달 시 권장 예산 · 평소 예산의", app_src)
 
         tree = ast.parse(app_src, filename="app.py")
         wanted_assigns = {
@@ -1721,6 +1721,7 @@ class TestAuditRegressions(unittest.TestCase):
             "_build_indicator_card_html",
             "_render_stage5_pill_html",
             "_render_idiosyncratic_shock_badge_html",
+            "_format_valuation_discount_status",
             "_build_stock_card_metrics_html",
         }
         body_nodes = []
@@ -1744,6 +1745,10 @@ class TestAuditRegressions(unittest.TestCase):
             "render_dot_html": ui_styles.render_dot_html,
             "render_status_badge_html": ui_styles.render_status_badge_html,
             "strip_leading_status_emoji": ui_styles.strip_leading_status_emoji,
+            "VALUATION_BASELINE_CAP_STD_PER": config.VALUATION_BASELINE_CAP_STD_PER,
+            "VALUATION_BASELINE_CAP_STD_EV_EBITDA": config.VALUATION_BASELINE_CAP_STD_EV_EBITDA,
+            "VALUATION_BASELINE_CAP_FIN_PER": config.VALUATION_BASELINE_CAP_FIN_PER,
+            "VALUATION_BASELINE_CAP_FIN_PBR": config.VALUATION_BASELINE_CAP_FIN_PBR,
         }
         exec(compile(ast.Module(body=body_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
 
@@ -1810,11 +1815,22 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertIn("Technology", mu_hdr)
         self.assertIn("S&amp;P 500·NDX100", mu_hdr)
         self.assertIn("전체 2위", mu_hdr)
+        self.assertIn('style="white-space: nowrap;"', mu_hdr)
         self.assertNotIn("일반기업 평가", mu_hdr)
         self.assertNotIn("Top 5", mu_hdr)
         self.assertNotIn("권장", mu_hdr + mu_body)
 
-        for lbl in ("현재 주가", "차트 위치", "5년 중앙 PER", "보조 가치지표", "EV/EBITDA 14.11x", "목표 매수가"):
+        for lbl in (
+            "현재 주가",
+            "차트 위치",
+            "볼린저(%B) 0.37",
+            "5년 중앙 PER",
+            "할인 +72.3%",
+            "보조 가치지표",
+            "EV/EBITDA 14.11x",
+            "할인 +70.2%",
+            "목표 매수가",
+        ):
             self.assertIn(lbl, mu_body)
         for dec_emoji in ("💰", "💵", "📉", "📊", "🏢", "💹", "🎯"):
             self.assertNotIn(dec_emoji, mu_hdr + mu_body)
@@ -1834,6 +1850,218 @@ class TestAuditRegressions(unittest.TestCase):
         _, jpm_body = build_stock_fn(jpm_row)
         self.assertIn("5년 중앙 PBR", jpm_body)
         self.assertIn("PER 15.16x", jpm_body)
+
+    def test_28_pltr_baseline_cap_nvda_retention_and_view3_defaults_pinned(self) -> None:
+        """Verify PLTR-like ultra-high-multiple baseline cap (0 pts + OVERVALUED_HOT), NVDA full marks, and View 3 defaults/pinned."""
+        import streamlit as st
+
+        base_quality = {
+            "Sector": "Technology",
+            "Industry": "Software - Infrastructure",
+            "Index_Tag": "BOTH",
+            "Gross_Margin_Pct": 80.5,
+            "Oper_Margin_Pct": 38.0,
+            "Profit_Margin_Pct": 30.0,
+            "ROIC_Pct": 26.0,
+            "ROE_Pct": 32.0,
+            "Rev_YoY_Pct": 28.0,
+            "GM_YoY_Diff_Pct": 1.4,
+            "OM_YoY_Diff_Pct": 4.2,
+            "TTM_FCF_B": 14.5,
+            "EBITDA_YoY_Pct": 34.0,
+            "FCF_YoY_Pct": 36.0,
+            "EPS_Next_5Y_Pct": 25.0,
+            "EPS_Next_Y_Pct": 24.0,
+            "LT_Debt_Eq": 0.12,
+            "Debt_Eq": 0.15,
+            "Quick_Ratio": 3.4,
+            "Net_Debt_B": -18.0,
+            "Shares_3Y_Change_Pct": -1.0,
+        }
+
+        # 1) PLTR-like ultra-high-multiple stock with optical 5Y discount (+44.9% PER, +57.7% EV/EBITDA) and BB %B 0.99
+        pltr_hot = dict(
+            base_quality,
+            Ticker="PLTR_HOT",
+            Company="Palantir-Like Corp",
+            Close=82.50,
+            Display_YTD_Pct=340.0,
+            Current_PER=146.03,
+            Fwd_PER=92.0,
+            Fwd_PEG=3.68,
+            PER_5Y_Median=264.90,
+            PER_1Y_Median=180.00,
+            PER_5Y_Discount_Pct=44.87,
+            PER_1Y_Discount_Pct=18.87,
+            Current_EV_EBITDA=158.61,
+            EV_EBITDA_5Y_Median=375.30,
+            EV_EBITDA_5Y_Discount_Pct=57.74,
+            Current_PFCF=125.00,
+            PFCF_5Y_Median=220.00,
+            PFCF_5Y_Discount_Pct=43.18,
+            SMA_200=63.50,
+            SMA_200_diff_pct=29.92,
+            BB40_lower=58.00,
+            BB40_upper=82.75,
+            BB40_pct_b=0.99,
+        )
+
+        # Neutral/pullback chart variant of ultra-high-multiple stock -> must classify as NEUTRAL_HOLD (never Top 5 / QUALITY_WATCH)
+        pltr_cool = dict(
+            pltr_hot,
+            Ticker="PLTR_COOL",
+            Close=66.00,
+            SMA_200=63.50,
+            SMA_200_diff_pct=3.94,
+            BB40_lower=58.00,
+            BB40_upper=80.00,
+            BB40_pct_b=0.36,
+        )
+
+        # 2) NVDA-like genuinely undervalued stock (`Current_PER 15.16x`, `5Y Median 54.72x` > 45x cap)
+        nvda_val = dict(
+            base_quality,
+            Ticker="NVDA_VAL",
+            Company="NVIDIA-Like Corp",
+            Industry="Semiconductors",
+            Close=141.83,
+            Display_YTD_Pct=-23.9,
+            Current_PER=15.16,
+            Fwd_PER=14.10,
+            Fwd_PEG=0.72,
+            PER_5Y_Median=54.72,
+            PER_1Y_Median=48.00,
+            PER_5Y_Discount_Pct=72.30,
+            PER_1Y_Discount_Pct=68.42,
+            Current_EV_EBITDA=14.11,
+            EV_EBITDA_5Y_Median=47.44,
+            EV_EBITDA_5Y_Discount_Pct=70.26,
+            Current_PFCF=18.20,
+            PFCF_5Y_Median=52.00,
+            PFCF_5Y_Discount_Pct=65.00,
+            SMA_200=198.10,
+            SMA_200_diff_pct=-28.40,
+            BB40_lower=132.40,
+            BB40_upper=157.80,
+            BB40_pct_b=0.37,
+        )
+
+        scored = scorer.score_universe(pd.DataFrame([pltr_hot, pltr_cool, nvda_val]))
+        rmap = {r["Ticker"]: r for _, r in scored.iterrows()}
+
+        r_pltr = rmap["PLTR_HOT"]
+        r_pltr_cool = rmap["PLTR_COOL"]
+        r_nvda = rmap["NVDA_VAL"]
+
+        # Raw historical medians must remain intact
+        self.assertAlmostEqual(float(r_pltr["PER_5Y_Median"]), 264.90, places=2)
+        self.assertAlmostEqual(float(r_pltr["EV_EBITDA_5Y_Median"]), 375.30, places=2)
+
+        # Effective discounts with 45x PER / 35x EV/EBITDA cap turn strongly negative for PLTR -> 0 historical discount pts
+        self.assertLess(float(r_pltr["Effective_PER_5Y_Discount_Pct"]), -200.0)
+        self.assertLess(float(r_pltr["Effective_PER_1Y_Discount_Pct"]), -200.0)
+        self.assertLess(float(r_pltr["Effective_EV_EBITDA_5Y_Discount_Pct"]), -300.0)
+        val_parts_pltr = r_pltr["Score_Details"]["valuation"]
+        self.assertEqual(val_parts_pltr["per_5y_discount"], 0.0)
+        self.assertEqual(val_parts_pltr["per_1y_discount"], 0.0)
+        self.assertEqual(val_parts_pltr["ev_ebitda_5y_discount"], 0.0)
+        self.assertEqual(val_parts_pltr["pfcf_and_bonus"], 0.0)
+
+        # PLTR_HOT must classify as OVERVALUED_HOT and never enter WATCHLIST_TOP5; PLTR_COOL must be NEUTRAL_HOLD
+        self.assertTrue(bool(r_pltr["Is_Extreme_Multiple"]))
+        self.assertEqual(r_pltr["Bento_Bucket"], "OVERVALUED_HOT")
+        self.assertNotEqual(r_pltr["Action_Signal"], config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+        self.assertTrue(bool(r_pltr_cool["Is_Extreme_Multiple"]))
+        self.assertEqual(r_pltr_cool["Bento_Bucket"], "NEUTRAL_HOLD")
+        self.assertNotEqual(r_pltr_cool["Action_Signal"], config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+
+        top_raw = scorer.select_top_watchlist_stocks(scored, top_n=5, diversify_sectors=False)
+        top_div = scorer.select_top_watchlist_stocks(scored, top_n=5, diversify_sectors=True)
+        self.assertNotIn("PLTR_HOT", top_raw["Ticker"].tolist())
+        self.assertNotIn("PLTR_COOL", top_raw["Ticker"].tolist())
+        self.assertNotIn("PLTR_HOT", top_div["Ticker"].tolist())
+        self.assertIn("NVDA_VAL", top_raw["Ticker"].tolist())
+
+        # NVDA_VAL effective discount under 45x/35x cap is still +66.31% / +59.69% -> full historical discount marks retained
+        self.assertAlmostEqual(float(r_nvda["Effective_PER_5Y_Discount_Pct"]), (45.0 - 15.16) / 45.0 * 100.0, places=2)
+        self.assertAlmostEqual(float(r_nvda["Effective_EV_EBITDA_5Y_Discount_Pct"]), (35.0 - 14.11) / 35.0 * 100.0, places=2)
+        val_parts_nvda = r_nvda["Score_Details"]["valuation"]
+        self.assertAlmostEqual(val_parts_nvda["per_5y_discount"], 8.0, places=2)
+        self.assertAlmostEqual(val_parts_nvda["per_1y_discount"], 4.0, places=2)
+        self.assertAlmostEqual(val_parts_nvda["ev_ebitda_5y_discount"], 10.0, places=2)
+        self.assertEqual(r_nvda["Action_Signal"], config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"])
+        self.assertEqual(r_nvda["Bento_Bucket"], "QUALITY_WATCH")
+
+        # 3) Verify card HTML optical discount guard + View 3 default board mode & pinned `종목` column config
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        wanted_assigns = {
+            "_STAGE5_BADGE_MAP",
+            "_IDIOSYNCRATIC_SHOCK_TIP_TEXT",
+            "_CARD_INDEX_LABEL_MAP",
+            "VIEW3_DEFAULT_BOARD_MODE",
+            "VIEW3_BOARD_MODES",
+        }
+        wanted_funcs = {
+            "_fmt_num",
+            "_fmt_signed_pct",
+            "_render_stage5_pill_html",
+            "_render_idiosyncratic_shock_badge_html",
+            "_format_valuation_discount_status",
+            "_build_stock_card_metrics_html",
+            "build_view3_column_configs",
+        }
+        body_nodes = [
+            node
+            for node in tree.body
+            if (
+                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted_assigns for t in node.targets))
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_assigns)
+                or (isinstance(node, ast.FunctionDef) and node.name in wanted_funcs)
+            )
+        ]
+        ns: dict[str, object] = {
+            "Any": object,
+            "pd": pd,
+            "st": st,
+            "classify_bento_bucket": scorer.classify_bento_bucket,
+            "_compact_html": ui_styles._compact_html,
+            "_esc_tip": ui_styles._esc_tip,
+            "_tip_html": ui_styles._tip_html,
+            "render_dot_html": ui_styles.render_dot_html,
+            "render_status_badge_html": ui_styles.render_status_badge_html,
+            "strip_leading_status_emoji": ui_styles.strip_leading_status_emoji,
+            "VALUATION_BASELINE_CAP_STD_PER": config.VALUATION_BASELINE_CAP_STD_PER,
+            "VALUATION_BASELINE_CAP_STD_EV_EBITDA": config.VALUATION_BASELINE_CAP_STD_EV_EBITDA,
+            "VALUATION_BASELINE_CAP_FIN_PER": config.VALUATION_BASELINE_CAP_FIN_PER,
+            "VALUATION_BASELINE_CAP_FIN_PBR": config.VALUATION_BASELINE_CAP_FIN_PBR,
+        }
+        exec(compile(ast.Module(body=body_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
+
+        build_stock_fn = ns["_build_stock_card_metrics_html"]
+        build_col_cfg_fn = ns["build_view3_column_configs"]
+        assert callable(build_stock_fn) and callable(build_col_cfg_fn)
+
+        pltr_hdr, pltr_body = build_stock_fn(r_pltr)
+        self.assertIn("고평가 · 과열 주의", pltr_hdr)
+        self.assertIn("5Y 중앙 264.90x", pltr_body)
+        self.assertIn("평가상한(45x) 초과 · 고밸류", pltr_body)
+        self.assertIn("평가상한(35x) 초과 · 고밸류", pltr_body)
+        self.assertNotIn("할인 +44.9%", pltr_body)
+        self.assertNotIn("할인 +57.7%", pltr_body)
+
+        _, nvda_body = build_stock_fn(r_nvda)
+        self.assertIn("할인 +72.3%", nvda_body)
+        self.assertIn("할인 +70.3%", nvda_body)
+
+        self.assertEqual(ns["VIEW3_DEFAULT_BOARD_MODE"], "종합 점수 보드")
+        self.assertEqual(ns["VIEW3_BOARD_MODES"][0], "종합 점수 보드")
+        sb_col_cfg, vm_col_cfg = build_col_cfg_fn("40", "40", "20")
+        self.assertTrue(sb_col_cfg["종목"].get("pinned"), "Scoreboard `종목` column must be pinned=True")
+        self.assertTrue(vm_col_cfg["종목"].get("pinned"), "Valuation/Margin `종목` column must be pinned=True")
+        self.assertEqual(vm_col_cfg["시가총액"]["type_config"]["format"], "$%,.1fB")
+        self.assertIn(".st-key-vm_filter_bar", ui_styles.CUSTOM_CSS)
+        self.assertIn(".vm-table-guide", ui_styles.CUSTOM_CSS)
 
 
 if __name__ == "__main__":

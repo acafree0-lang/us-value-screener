@@ -85,6 +85,10 @@ sync_project_modules_on_change()
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
+    VALUATION_BASELINE_CAP_FIN_PBR,
+    VALUATION_BASELINE_CAP_FIN_PER,
+    VALUATION_BASELINE_CAP_STD_EV_EBITDA,
+    VALUATION_BASELINE_CAP_STD_PER,
     get_family_profiles,
     resolve_profile,
     sanitize_profile_id,
@@ -167,7 +171,7 @@ def load_core_screener_data(
     custom_tickers_str: str,
     force_flag: int,
     full_force: bool = False,
-    schema_ver: str = "phase3_v1",
+    schema_ver: str = "phase3_v2",
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
     """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
     _ = (force_flag, schema_ver)
@@ -1068,6 +1072,27 @@ _CARD_INDEX_LABEL_MAP: dict[str, str] = {
 }
 
 
+def _format_valuation_discount_status(
+    curr_mult: Any,
+    raw_disc_pct: Any,
+    baseline_cap: float,
+) -> tuple[str, str, bool]:
+    """Return `(status_text, css_class, exceeded_cap)` replacing optical discounts when `curr_mult > baseline_cap`."""
+    c_num = pd.to_numeric(pd.Series([curr_mult]), errors="coerce").iloc[0]
+    cap_f = float(baseline_cap)
+    if pd.notna(c_num) and float(c_num) > cap_f:
+        cap_str = f"{cap_f:g}x"
+        return f"평가상한({cap_str}) 초과 · 고밸류", "txt-warn", True
+
+    d_num = pd.to_numeric(pd.Series([raw_disc_pct]), errors="coerce").iloc[0]
+    d_cls = (
+        "txt-pos"
+        if (pd.notna(d_num) and float(d_num) >= 10.0)
+        else ("txt-neg" if (pd.notna(d_num) and float(d_num) <= -15.0) else "")
+    )
+    return f"할인 {_fmt_signed_pct(raw_disc_pct)}", d_cls, False
+
+
 def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str, str]:
     """Return `(header_left_html, metrics_and_target_html)` for a STEP 03 stock card."""
     sym = str(row["Ticker"])
@@ -1088,7 +1113,7 @@ def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str
     sector_disp = str(row.get("Sector", "") or "-")
     rank_val = row.get("Rank")
     rank_seg = (
-        f' · <span class="pick-meta-seg">전체 {int(rank_val)}위</span>'
+        f' · <span class="pick-meta-seg" style="white-space: nowrap;">전체 {int(rank_val)}위</span>'
         if (rank_val is not None and pd.notna(rank_val))
         else ""
     )
@@ -1102,7 +1127,7 @@ def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str
             </div>
             <div class="pick-badge-row">{stage5_pill_html}{idio_pill_html}</div>
             <div class="pick-meta">
-                <span class="pick-meta-seg">{_esc_tip(sector_disp)}</span> · <span class="pick-meta-seg">{_esc_tip(idx_disp)}</span>{rank_seg}
+                <span class="pick-meta-seg" style="white-space: nowrap;">{_esc_tip(sector_disp)}</span> · <span class="pick-meta-seg" style="white-space: nowrap;">{_esc_tip(idx_disp)}</span>{rank_seg}
             </div>
         </div>
         """
@@ -1116,79 +1141,76 @@ def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str
     if is_fin:
         pri_lbl_html = _tip_html(
             "5년 중앙 PBR",
-            "금융주는 자본 적정성 특성상 자기자본 대비 주가 배수(PBR)를 5년 중앙값과 비교합니다. 양수(+) 할인은 저평가를 뜻합니다.",
+            "금융주는 자본 적정성 특성상 자기자본 대비 주가 배수(PBR)를 5년 중앙값(평가 기준 상한 3.5x)과 비교합니다.",
             align="left",
         )
         pri_curr_txt = _fmt_num(row.get("Current_PBR"), suffix="x")
         pri_med_txt = _fmt_num(row.get("PBR_5Y_Median"), suffix="x")
-        pri_disc_val = row.get("PBR_5Y_Discount_Pct")
+        pri_disc_txt, pri_disc_cls, _ = _format_valuation_discount_status(
+            row.get("Current_PBR"),
+            row.get("PBR_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_FIN_PBR,
+        )
         sec_lbl_html = _tip_html(
             "보조 가치지표",
-            "최근 12개월 순이익 대비 주가 배수(PER)를 과거 5년 중앙값과 비교한 보조 밸류에이션 지표입니다.",
+            "최근 12개월 순이익 대비 주가 배수(PER)를 과거 5년 중앙값(평가 기준 상한 25x)과 비교한 보조 밸류에이션 지표입니다.",
             align="right",
         )
         sec_curr_txt = f"PER {_fmt_num(row.get('Current_PER'), suffix='x')}"
         sec_med_txt = _fmt_num(row.get("PER_5Y_Median"), suffix="x")
-        sec_disc_val = row.get("PER_5Y_Discount_Pct")
+        sec_disc_txt, sec_disc_cls, _ = _format_valuation_discount_status(
+            row.get("Current_PER"),
+            row.get("PER_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_FIN_PER,
+        )
     else:
         pri_lbl_html = _tip_html(
             "5년 중앙 PER",
-            "양수(+) 할인율은 최근 5년 중앙 PER보다 저렴함을, 음수(-)는 평소보다 비싼 할증 구간임을 뜻합니다.",
+            "양수(+) 할인율은 최근 5년 중앙 PER(평가 기준 상한 45x)보다 저렴함을, 상한 초과 시 고밸류 구간임을 뜻합니다.",
             align="left",
         )
         pri_curr_txt = _fmt_num(row.get("Current_PER"), suffix="x")
         pri_med_txt = _fmt_num(row.get("PER_5Y_Median"), suffix="x")
-        pri_disc_val = row.get("PER_5Y_Discount_Pct")
+        pri_disc_txt, pri_disc_cls, _ = _format_valuation_discount_status(
+            row.get("Current_PER"),
+            row.get("PER_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_STD_PER,
+        )
         sec_lbl_html = _tip_html(
             "보조 가치지표",
-            "기업가치 대비 현금영업이익 배수(EV/EBITDA)로, 일회성 순이익 왜곡 없이 실제 현금창출력을 5년 중앙값과 비교합니다.",
+            "기업가치 대비 현금영업이익 배수(EV/EBITDA)를 5년 중앙값(평가 기준 상한 35x)과 비교합니다.",
             align="right",
         )
         sec_curr_txt = f"EV/EBITDA {_fmt_num(row.get('Current_EV_EBITDA'), suffix='x')}"
         sec_med_txt = _fmt_num(row.get("EV_EBITDA_5Y_Median"), suffix="x")
-        sec_disc_val = row.get("EV_EBITDA_5Y_Discount_Pct")
-
-    pri_disc_cls = (
-        "txt-pos"
-        if (pd.notna(pri_disc_val) and float(pri_disc_val) >= 10.0)
-        else ("txt-neg" if (pd.notna(pri_disc_val) and float(pri_disc_val) <= -15.0) else "")
-    )
-    sec_disc_cls = (
-        "txt-pos"
-        if (pd.notna(sec_disc_val) and float(sec_disc_val) >= 10.0)
-        else ("txt-neg" if (pd.notna(sec_disc_val) and float(sec_disc_val) <= -15.0) else "")
-    )
+        sec_disc_txt, sec_disc_cls, _ = _format_valuation_discount_status(
+            row.get("Current_EV_EBITDA"),
+            row.get("EV_EBITDA_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_STD_EV_EBITDA,
+        )
 
     metrics_and_target_html = _compact_html(
         f"""
         <div class="pick-metric-grid">
             <div class="pick-metric-cell">
                 <span class="pick-m-lbl">현재 주가</span>
-                <div class="pick-m-val-row">
-                    <span class="pick-m-val">{_fmt_num(row.get('Close'), prefix='$')}</span>
-                    <span class="pick-m-sub {ytd_cls}">YTD {_fmt_signed_pct(ytd_raw)}</span>
-                </div>
+                <span class="pick-m-val">{_fmt_num(row.get('Close'), prefix='$')}</span>
+                <span class="pick-m-sub {ytd_cls}">YTD {_fmt_signed_pct(ytd_raw)}</span>
             </div>
             <div class="pick-metric-cell">
                 <span class="pick-m-lbl">차트 위치</span>
-                <div class="pick-m-val-row">
-                    <span class="pick-m-val">200일선 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))}</span>
-                    <span class="pick-m-sub">· BB(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</span>
-                </div>
+                <span class="pick-m-val">200일선 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))}</span>
+                <span class="pick-m-sub">볼린저(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</span>
             </div>
             <div class="pick-metric-cell">
                 <span class="pick-m-lbl">{pri_lbl_html}</span>
-                <div class="pick-m-val-row">
-                    <span class="pick-m-val">{pri_curr_txt}</span>
-                    <span class="pick-m-sub">5Y 중앙 {pri_med_txt} · <b class="{pri_disc_cls}">할인 {_fmt_signed_pct(pri_disc_val)}</b></span>
-                </div>
+                <span class="pick-m-val">{pri_curr_txt}</span>
+                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {pri_med_txt}</span> · <b class="{pri_disc_cls} nw-tok">{_esc_tip(pri_disc_txt)}</b></span>
             </div>
             <div class="pick-metric-cell">
                 <span class="pick-m-lbl">{sec_lbl_html}</span>
-                <div class="pick-m-val-row">
-                    <span class="pick-m-val">{sec_curr_txt}</span>
-                    <span class="pick-m-sub">5Y 중앙 {sec_med_txt} · <b class="{sec_disc_cls}">할인 {_fmt_signed_pct(sec_disc_val)}</b></span>
-                </div>
+                <span class="pick-m-val">{sec_curr_txt}</span>
+                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {sec_med_txt}</span> · <b class="{sec_disc_cls} nw-tok">{_esc_tip(sec_disc_txt)}</b></span>
             </div>
         </div>
         <div class="target-box">
@@ -1262,7 +1284,7 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             )
         with btn_ai_col:
             run_ai = st.button(
-                f"🤖 {sym} AI 심층 진단",
+                f"🤖\u00a0 {sym} AI 심층 진단",
                 key=f"ai_btn_{section_prefix}_{sym}",
                 width="stretch",
             )
@@ -1293,6 +1315,67 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             cache_tag = "24h 캐시" if rep.get("from_cache") else "신규 생성"
             with st.expander(f"📄 {sym} Gemini AI 정성 진단 리포트 ({rep.get('model_used') or 'N/A'} · {cache_tag})", expanded=True):
                 st.markdown(rep["markdown"])
+
+
+VIEW3_DEFAULT_BOARD_MODE: str = "종합 점수 보드"
+VIEW3_BOARD_MODES: tuple[str, str] = ("종합 점수 보드", "섹터별 밸류·마진 비교")
+
+
+def build_view3_column_configs(
+    q_max_s: str = "40",
+    v_max_s: str = "40",
+    t_max_s: str = "20",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Build `(sb_col_cfg, vm_col_cfg)` for View 3 tables with left-pinned `종목` and comma-formatted numbers."""
+    vm_col_cfg: dict[str, Any] = {
+        "종목": st.column_config.TextColumn("종목", pinned=True, help="미국 증시 티커 심볼 (표 좌측 체크박스 클릭 시 02 종목 상세 이동)"),
+        "섹터/트랙": st.column_config.TextColumn("섹터/트랙", help="산업 섹터 및 평가 트랙(일반기업 / 순수 금융주)"),
+        "현재가": st.column_config.NumberColumn("현재가", format="$%,.2f", help="최근 일봉 종가 (USD)"),
+        "시가총액": st.column_config.NumberColumn("시가총액", format="$%,.1fB", help="시가총액 (십억 달러, B 단위)"),
+        "52주 고점 대비(%)": st.column_config.NumberColumn("52주 고점 대비(%)", format="%+.1f%%", help="최근 252거래일 최고가 대비 현재 주가 등락률"),
+        "YTD(%)": st.column_config.NumberColumn("YTD(%)", format="%+.1f%%", help="올해 연초 대비 수익률"),
+        "PER": st.column_config.NumberColumn("PER", format="%.1fx", help="최근 12개월(TTM) 실적 기준 PER"),
+        "Forward PER": st.column_config.NumberColumn("Forward PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 PER"),
+        "5Y PER 괴리율(%)": st.column_config.NumberColumn("5Y PER 괴리율(%)", format="%+.1f%%", help="음수(-) = 5년 중앙값 대비 저평가(할인), 양수(+) = 고평가(할증); 단 PER>45x & Fwd PER>35x 초고밸류는 저평가 제외"),
+        "EV/EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
+        "P/FCF": st.column_config.NumberColumn("P/FCF", format="%.1fx", help="시가총액 대비 잉여현금흐름(FCF) 배수"),
+        "Gross Margin(%)": st.column_config.NumberColumn("Gross Margin(%)", format="%.1f%%", help="매출총이익률 (일반기업 건전성 기준 ≥ 40%)"),
+        "Operating Margin(%)": st.column_config.NumberColumn("Operating Margin(%)", format="%.1f%%", help="영업이익률 (일반기업 건전성 기준 ≥ 20%)"),
+        "Profit Margin(%)": st.column_config.NumberColumn("Profit Margin(%)", format="%.1f%%", help="순이익률 (일반기업 기준 ≥ 10%, 금융주는 ROE·Profit 기준 적용)"),
+    }
+    sb_col_cfg: dict[str, Any] = {
+        "Rank": st.column_config.NumberColumn("순위", format="%d", help="전체 유니버스 내 종합 점수 순위"),
+        "종목": st.column_config.TextColumn("종목", pinned=True, help="미국 증시 종목 코드 (표 좌측 체크박스 클릭 시 02 종목 상세 이동)"),
+        "Company": st.column_config.TextColumn("기업명", help="회사명"),
+        "Index_Tag": st.column_config.TextColumn("지수", help="소속 지수 (BOTH/SP500/NDX100/CUSTOM)"),
+        "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
+        "Track": st.column_config.TextColumn("트랙", help="평가 방식 (Standard 일반기업 / Financial 금융주)"),
+        "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널"),
+        "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수 (우량도 + 저평가 + 매수가근접 합계)"),
+        "Quality_Score": st.column_config.NumberColumn(f"우량({q_max_s})", format="%.1f", help=f"우량도 및 실적 추세 환산 점수 ({q_max_s}점 만점)"),
+        "Valuation_Score": st.column_config.NumberColumn(f"저평가({v_max_s})", format="%.1f", help=f"역사적 밸류에이션 할인 환산 점수 ({v_max_s}점 만점)"),
+        "Timing_Score": st.column_config.NumberColumn(f"매수가근접({t_max_s})", format="%.1f", help=f"목표 매수가(200일선·볼린저 하단) 근접도 환산 점수 ({t_max_s}점 만점)"),
+        "Close": st.column_config.NumberColumn("현재가", format="$%,.2f", help="최근 종가 (USD)"),
+        "Target_SMA200": st.column_config.NumberColumn("200일선", format="$%,.2f", help="200일 이동평균선 목표 매수가"),
+        "Target_BB40_Lower": st.column_config.NumberColumn("BB(40,2)하단", format="$%,.2f", help="볼린저밴드(40,2) 하단 목표 매수가"),
+        "SMA_200_diff_pct": st.column_config.NumberColumn("200일선 이격", format="%+.1f%%", help="200일선 대비 현재가 이격률 (음수 = 200일선 하회)"),
+        "BB40_pct_b": st.column_config.NumberColumn("%B(40,2)", format="%.2f", help="볼린저밴드(40,2) 내 주가 위치 (0 이하 하단 이탈)"),
+        "Current_PER": st.column_config.NumberColumn("PER", format="%.1fx", help="현재 TTM PER"),
+        "PER_5Y_Median": st.column_config.NumberColumn("5Y PER 중앙", format="%.1fx", help="최근 5년 PER 중앙값"),
+        "PER_5Y_Discount_Pct": st.column_config.NumberColumn("5Y PER 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 할인율 (양수 + = 저평가, 음수 - = 할증)"),
+        "Current_EV_EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="현재 기업가치 대비 EBITDA 배수"),
+        "EV_EBITDA_5Y_Median": st.column_config.NumberColumn("5Y EV/EBITDA", format="%.1fx", help="최근 5년 EV/EBITDA 중앙값"),
+        "EV_EBITDA_5Y_Discount_Pct": st.column_config.NumberColumn("5Y EV 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 EV/EBITDA 할인율 (양수 + = 저평가)"),
+        "Current_PBR": st.column_config.NumberColumn("PBR", format="%.2fx", help="현재 주가순자산비율 (금융주 핵심 지표)"),
+        "PBR_5Y_Median": st.column_config.NumberColumn("5Y PBR 중앙", format="%.2fx", help="최근 5년 PBR 중앙값"),
+        "Fwd_PER": st.column_config.NumberColumn("Fwd PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 PER"),
+        "Fwd_PEG": st.column_config.NumberColumn("Fwd PEG", format="%.2f", help="선행 PER / 예상 이익성장률 (1.5 이하 저평가)"),
+        "ROE_Pct": st.column_config.NumberColumn("ROE(%)", format="%.1f%%", help="자기자본이익률"),
+        "ROIC_Pct": st.column_config.NumberColumn("ROIC(%)", format="%.1f%%", help="투하자본이익률"),
+        "Oper_Margin_Pct": st.column_config.NumberColumn("영업이익률(%)", format="%.1f%%", help="매출 대비 영업이익 비율"),
+        "Rev_YoY_Pct": st.column_config.NumberColumn("매출 YoY(%)", format="%+.1f%%", help="TTM 매출액 전년 동기 대비 성장률"),
+    }
+    return sb_col_cfg, vm_col_cfg
 
 
 # ===========================================================================
@@ -1563,23 +1646,25 @@ if active_view == "시그널 보드":
                 hide_index=True,
             )
 
-
 # ===========================================================================
 # VIEW 3: 밸류·마진 비교 (종합 점수 보드 | 섹터별 밸류·마진 비교 전환)
 # ===========================================================================
 elif active_view == "밸류·마진 비교":
-    top_ctrl1, top_ctrl_wl, top_ctrl2 = st.columns([1.85, 1.05, 1.0], vertical_alignment="center")
+    if "board_mode_switch" in st.session_state and st.session_state["board_mode_switch"] not in VIEW3_BOARD_MODES:
+        del st.session_state["board_mode_switch"]
+
+    top_ctrl1, top_ctrl_wl, top_ctrl2 = st.columns([1.75, 1.25, 1.0], vertical_alignment="center")
     with top_ctrl1:
         board_mode = st.segmented_control(
             "보기 모드",
-            options=["종합 점수 보드", "섹터별 밸류·마진 비교"],
-            default="섹터별 밸류·마진 비교",
+            options=list(VIEW3_BOARD_MODES),
+            default=VIEW3_DEFAULT_BOARD_MODE,
             key="board_mode_switch",
             required=True,
             label_visibility="collapsed",
         )
     if not board_mode:
-        board_mode = "섹터별 밸류·마진 비교"
+        board_mode = VIEW3_DEFAULT_BOARD_MODE
     with top_ctrl_wl:
         only_watchlist_mode = st.toggle(
             f"⭐ 관심종목만 보기 ({len(persistent_watchlist)})",
@@ -1588,7 +1673,6 @@ elif active_view == "밸류·마진 비교":
             help="활성화하면 등록된 ★ 관심종목만 필터링하여 비교합니다.",
         )
 
-    f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.3, 2.1, 1.2])
     all_sectors = sorted(scored_df["Sector"].dropna().unique().tolist())
     all_signals = [
         ACTION_SIGNAL_LABELS["STRONG_BUY"],
@@ -1608,38 +1692,40 @@ elif active_view == "밸류·마진 비교":
             s for s in (st.session_state.get("vm_signal_multiselect") or []) if s in set(present_signals)
         ]
 
-    with f_col1:
-        sel_sectors = st.multiselect(
-            "섹터 필터",
-            options=all_sectors,
-            default=[],
-            key="vm_sector_multiselect",
-            placeholder="전체",
-            help="비워두면 전체 섹터가 표시되며, 원하는 섹터를 1개 이상 선택해 좁혀볼 수 있습니다.",
-            **_MS_WRAP_KW,
-        )
-    with f_col2:
-        idx_filter_opts = ["전체"]
-        if persistent_watchlist:
-            idx_filter_opts.append("★ 관심종목")
-        if user_watchlist:
-            idx_filter_opts.append("🔍 수동 분석 티커")
-        idx_filter_opts.extend(["BOTH", "SP500", "NDX100", "CUSTOM"])
-        sel_index = st.selectbox("소속 지수 필터", options=idx_filter_opts)
-    with f_col3:
-        sel_signals = st.multiselect(
-            "투자 신호 필터",
-            options=present_signals,
-            default=[],
-            key="vm_signal_multiselect",
-            format_func=_display_signal,
-            placeholder="전체",
-            help="비워두면 전체 투자 신호가 표시되며, 특정 신호만 선택해 필터링할 수 있습니다.",
-            **_MS_WRAP_KW,
-        )
-    with f_col4:
-        track_label_map = {"전체": "전체", "Standard": "일반기업 평가", "Financial": "금융주 평가"}
-        sel_track = st.selectbox("평가 기준", options=["전체", "Standard", "Financial"], format_func=lambda k: track_label_map.get(k, k))
+    with st.container(key="vm_filter_bar"):
+        f_col1, f_col2, f_col3, f_col4 = st.columns([2.2, 1.3, 2.1, 1.2])
+        with f_col1:
+            sel_sectors = st.multiselect(
+                "섹터 필터",
+                options=all_sectors,
+                default=[],
+                key="vm_sector_multiselect",
+                placeholder="전체",
+                help="비워두면 전체 섹터가 표시되며, 원하는 섹터를 1개 이상 선택해 좁혀볼 수 있습니다.",
+                **_MS_WRAP_KW,
+            )
+        with f_col2:
+            idx_filter_opts = ["전체"]
+            if persistent_watchlist:
+                idx_filter_opts.append("★ 관심종목")
+            if user_watchlist:
+                idx_filter_opts.append("🔍 수동 분석 티커")
+            idx_filter_opts.extend(["BOTH", "SP500", "NDX100", "CUSTOM"])
+            sel_index = st.selectbox("소속 지수 필터", options=idx_filter_opts)
+        with f_col3:
+            sel_signals = st.multiselect(
+                "투자 신호 필터",
+                options=present_signals,
+                default=[],
+                key="vm_signal_multiselect",
+                format_func=_display_signal,
+                placeholder="전체",
+                help="비워두면 전체 투자 신호가 표시되며, 특정 신호만 선택해 필터링할 수 있습니다.",
+                **_MS_WRAP_KW,
+            )
+        with f_col4:
+            track_label_map = {"전체": "전체", "Standard": "일반기업 평가", "Financial": "금융주 평가"}
+            sel_track = st.selectbox("평가 기준", options=["전체", "Standard", "Financial"], format_func=lambda k: track_label_map.get(k, k))
 
     filtered_df = apply_view3_filters(
         df=scored_df,
@@ -1694,9 +1780,18 @@ elif active_view == "밸류·마진 비교":
             if isinstance(last_tok, tuple) and last_tok[0] == mode_tag:
                 st.session_state.pop("_last_board_sel", None)
 
+    _sb_q_max = _fmt_max_pts(scored_df["Quality_Max"].iloc[0] if (not scored_df.empty and "Quality_Max" in scored_df.columns) else 40.0, 40.0)
+    _sb_v_max = _fmt_max_pts(scored_df["Valuation_Max"].iloc[0] if (not scored_df.empty and "Valuation_Max" in scored_df.columns) else 40.0, 40.0)
+    _sb_t_max = _fmt_max_pts(scored_df["Timing_Max"].iloc[0] if (not scored_df.empty and "Timing_Max" in scored_df.columns) else 20.0, 20.0)
+    sb_col_cfg, vm_col_cfg = build_view3_column_configs(_sb_q_max, _sb_v_max, _sb_t_max)
+
     if board_mode == "섹터별 밸류·마진 비교":
-        st.caption(
-            "마진·괴리율 셀 건전성 색상 (Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 괴리율 음수 = 역사적 저평가, 순수 금융주는 ROE·Profit 기준 적용)"
+        _render_html(
+            '<div class="vm-table-guide">'
+            '<b>표 좌측 체크박스(행) 클릭 시 02 종목 상세로 이동</b> &nbsp;·&nbsp; '
+            '색상 범례: 초록(Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 괴리율 음수 실질 저평가, 금융주는 ROE·Profit 기준) · '
+            '코랄(마진 부진 / 5Y PER 할증 +15% 이상)'
+            '</div>'
         )
         vm_df = filtered_df.copy().reset_index(drop=True)
         vm_display = pd.DataFrame(
@@ -1735,12 +1830,20 @@ elif active_view == "밸류·마진 비교":
             emerald = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
             coral = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
 
-            # 5Y PER 괴리율(%): negative = cheaper than 5Y median (emerald), >= +15% premium (coral)
+            # 5Y PER 괴리율(%): negative = cheaper than 5Y median (emerald), EXCEPT high-multiple illusion (PER > 45x & Fwd PER > 35x)
             if "5Y PER 괴리율(%)" in cols:
                 v = pd.to_numeric(row_vals["5Y PER 괴리율(%)"], errors="coerce")
+                curr_pe_cell = pd.to_numeric(row_vals.get("PER"), errors="coerce")
+                fwd_pe_cell = pd.to_numeric(row_vals.get("Forward PER"), errors="coerce")
+                is_high_mult_illusion = bool(
+                    pd.notna(curr_pe_cell)
+                    and float(curr_pe_cell) > 45.0
+                    and pd.notna(fwd_pe_cell)
+                    and float(fwd_pe_cell) > 35.0
+                )
                 i = cols.index("5Y PER 괴리율(%)")
                 if pd.notna(v):
-                    if float(v) < 0.0:
+                    if float(v) < 0.0 and not is_high_mult_illusion:
                         styles[i] = emerald
                     elif float(v) >= 15.0:
                         styles[i] = coral
@@ -1771,22 +1874,6 @@ elif active_view == "밸류·마진 비교":
             return styles
 
         vm_styled = vm_display.style.apply(_style_vm_row, axis=1)
-        vm_col_cfg = {
-            "종목": st.column_config.TextColumn("종목", help="미국 증시 티커 심볼 (행 클릭 시 종목 상세 이동)"),
-            "섹터/트랙": st.column_config.TextColumn("섹터/트랙", help="산업 섹터 및 평가 트랙(일반기업 / 순수 금융주)"),
-            "현재가": st.column_config.NumberColumn("현재가", format="$%.2f", help="최근 일봉 종가 (USD)"),
-            "시가총액": st.column_config.NumberColumn("시가총액", format="$%.1fB", help="시가총액 (십억 달러, B 단위)"),
-            "52주 고점 대비(%)": st.column_config.NumberColumn("52주 고점 대비(%)", format="%+.1f%%", help="최근 252거래일 최고가 대비 현재 주가 등락률"),
-            "YTD(%)": st.column_config.NumberColumn("YTD(%)", format="%+.1f%%", help="올해 연초 대비 수익률"),
-            "PER": st.column_config.NumberColumn("PER", format="%.1fx", help="최근 12개월(TTM) 실적 기준 주가수익비율"),
-            "Forward PER": st.column_config.NumberColumn("Forward PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 주가수익비율"),
-            "5Y PER 괴리율(%)": st.column_config.NumberColumn("5Y PER 괴리율(%)", format="%+.1f%%", help="음수(-) = 5년 중앙값 대비 저평가(할인), 양수(+) = 고평가(할증)"),
-            "EV/EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (일반기업 핵심 지표)"),
-            "P/FCF": st.column_config.NumberColumn("P/FCF", format="%.1fx", help="시가총액 대비 잉여현금흐름(FCF) 배수"),
-            "Gross Margin(%)": st.column_config.NumberColumn("Gross Margin(%)", format="%.1f%%", help="매출총이익률 (일반기업 건전성 기준 ≥ 40%)"),
-            "Operating Margin(%)": st.column_config.NumberColumn("Operating Margin(%)", format="%.1f%%", help="영업이익률 (일반기업 건전성 기준 ≥ 20%)"),
-            "Profit Margin(%)": st.column_config.NumberColumn("Profit Margin(%)", format="%.1f%%", help="순이익률 (일반기업 기준 ≥ 10%, 금융주는 ROE·Profit 기준 적용)"),
-        }
         vm_ev = st.dataframe(
             vm_styled,
             column_config=vm_col_cfg,
@@ -1799,7 +1886,13 @@ elif active_view == "밸류·마진 비교":
         )
         _handle_board_row_selection(vm_ev, vm_df, "vm")
     else:
-        st.caption("행을 클릭하면 해당 종목의 `종목 상세` 화면으로 이동합니다. 열 제목에 마우스를 올리면 상세 설명이 표시됩니다.")
+        _render_html(
+            '<div class="vm-table-guide">'
+            '<b>표 좌측 체크박스(행) 클릭 시 02 종목 상세로 이동</b> &nbsp;·&nbsp; '
+            '색상 범례: 초록(총점 80+ / 강력 분할매수 / 실질 할인 +15% 이상) · '
+            '파랑(상시 Top 5 / 200일선 하회) · 코랄(총점 45 미만 / 주의 / 할증 -15% 이하)'
+            '</div>'
+        )
         sb_src_df = filtered_df.copy().reset_index(drop=True)
         board_cols = [
             "Rank",
@@ -1838,6 +1931,7 @@ elif active_view == "밸류·마진 비교":
             view_df["Ticker"] = view_df["Ticker"].astype(str).map(
                 lambda t: f"★ {t}" if t in persistent_wl_set else t
             )
+            view_df = view_df.rename(columns={"Ticker": "종목"})
         if "Action_Signal" in view_df.columns:
             view_df["Action_Signal"] = view_df["Action_Signal"].map(_display_signal)
 
@@ -1863,15 +1957,32 @@ elif active_view == "밸류·마진 비교":
                 return "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
             return ""
 
-        def _style_discount(val: Any) -> str:
-            if pd.isna(val):
-                return ""
-            v = float(val)
-            if v >= 15:
-                return "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
-            if v <= -15:
-                return "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
-            return ""
+        def _style_sb_discounts(row_vals: pd.Series) -> list[str]:
+            styles = [""] * len(row_vals)
+            cols = list(row_vals.index)
+            is_fin_r = str(row_vals.get("Track", "")) == "Financial"
+            pe_cap_r = VALUATION_BASELINE_CAP_FIN_PER if is_fin_r else VALUATION_BASELINE_CAP_STD_PER
+            curr_pe_r = pd.to_numeric(row_vals.get("Current_PER"), errors="coerce")
+            curr_ev_r = pd.to_numeric(row_vals.get("Current_EV_EBITDA"), errors="coerce")
+
+            if "PER_5Y_Discount_Pct" in cols:
+                v = pd.to_numeric(row_vals["PER_5Y_Discount_Pct"], errors="coerce")
+                i = cols.index("PER_5Y_Discount_Pct")
+                if pd.notna(v):
+                    if float(v) >= 15.0 and not (pd.notna(curr_pe_r) and float(curr_pe_r) > pe_cap_r):
+                        styles[i] = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
+                    elif float(v) <= -15.0:
+                        styles[i] = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+
+            if "EV_EBITDA_5Y_Discount_Pct" in cols:
+                v = pd.to_numeric(row_vals["EV_EBITDA_5Y_Discount_Pct"], errors="coerce")
+                i = cols.index("EV_EBITDA_5Y_Discount_Pct")
+                if pd.notna(v):
+                    if float(v) >= 15.0 and not (pd.notna(curr_ev_r) and float(curr_ev_r) > VALUATION_BASELINE_CAP_STD_EV_EBITDA):
+                        styles[i] = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
+                    elif float(v) <= -15.0:
+                        styles[i] = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+            return styles
 
         def _style_sma_diff(val: Any) -> str:
             if pd.isna(val):
@@ -1881,44 +1992,9 @@ elif active_view == "밸류·마진 비교":
         styled_board = (
             view_df.style.map(_style_signal, subset=["Action_Signal"])
             .map(_style_total_score, subset=["Total_Score"])
-            .map(_style_discount, subset=[c for c in ["PER_5Y_Discount_Pct", "EV_EBITDA_5Y_Discount_Pct"] if c in view_df.columns])
+            .apply(_style_sb_discounts, axis=1)
             .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
         )
-        _sb_q_max = _fmt_max_pts(scored_df["Quality_Max"].iloc[0] if (not scored_df.empty and "Quality_Max" in scored_df.columns) else 40.0, 40.0)
-        _sb_v_max = _fmt_max_pts(scored_df["Valuation_Max"].iloc[0] if (not scored_df.empty and "Valuation_Max" in scored_df.columns) else 40.0, 40.0)
-        _sb_t_max = _fmt_max_pts(scored_df["Timing_Max"].iloc[0] if (not scored_df.empty and "Timing_Max" in scored_df.columns) else 20.0, 20.0)
-        sb_col_cfg = {
-            "Rank": st.column_config.NumberColumn("순위", format="%d", help="전체 유니버스 내 종합 점수 순위"),
-            "Ticker": st.column_config.TextColumn("티커", help="미국 증시 종목 코드 (행 클릭 시 상세 이동)"),
-            "Company": st.column_config.TextColumn("기업명", help="회사명"),
-            "Index_Tag": st.column_config.TextColumn("지수", help="소속 지수 (BOTH/SP500/NDX100/CUSTOM)"),
-            "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
-            "Track": st.column_config.TextColumn("트랙", help="평가 방식 (Standard 일반기업 / Financial 금융주)"),
-            "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널"),
-            "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수 (우량도 + 저평가 + 매수가근접 합계)"),
-            "Quality_Score": st.column_config.NumberColumn(f"우량({_sb_q_max})", format="%.1f", help=f"우량도 및 실적 추세 환산 점수 ({_sb_q_max}점 만점)"),
-            "Valuation_Score": st.column_config.NumberColumn(f"저평가({_sb_v_max})", format="%.1f", help=f"역사적 밸류에이션 할인 환산 점수 ({_sb_v_max}점 만점)"),
-            "Timing_Score": st.column_config.NumberColumn(f"매수가근접({_sb_t_max})", format="%.1f", help=f"목표 매수가(200일선·볼린저 하단) 근접도 환산 점수 ({_sb_t_max}점 만점)"),
-            "Close": st.column_config.NumberColumn("현재가", format="$%.2f", help="최근 종가 (USD)"),
-            "Target_SMA200": st.column_config.NumberColumn("200일선", format="$%.2f", help="200일 이동평균선 목표 매수가"),
-            "Target_BB40_Lower": st.column_config.NumberColumn("BB(40,2)하단", format="$%.2f", help="볼린저밴드(40,2) 하단 목표 매수가"),
-            "SMA_200_diff_pct": st.column_config.NumberColumn("200일선 이격", format="%+.1f%%", help="200일선 대비 현재가 이격률 (음수 = 200일선 하회)"),
-            "BB40_pct_b": st.column_config.NumberColumn("%B(40,2)", format="%.2f", help="볼린저밴드(40,2) 내 주가 위치 (0 이하 하단 이탈)"),
-            "Current_PER": st.column_config.NumberColumn("PER", format="%.1fx", help="현재 TTM 주가수익비율"),
-            "PER_5Y_Median": st.column_config.NumberColumn("5Y PER 중앙", format="%.1fx", help="최근 5년 PER 중앙값"),
-            "PER_5Y_Discount_Pct": st.column_config.NumberColumn("5Y PER 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 할인율 (양수 + = 저평가, 음수 - = 할증)"),
-            "Current_EV_EBITDA": st.column_config.NumberColumn("EV/EBITDA", format="%.1fx", help="현재 기업가치 대비 EBITDA 배수"),
-            "EV_EBITDA_5Y_Median": st.column_config.NumberColumn("5Y EV/EBITDA", format="%.1fx", help="최근 5년 EV/EBITDA 중앙값"),
-            "EV_EBITDA_5Y_Discount_Pct": st.column_config.NumberColumn("5Y EV 할인(%)", format="%+.1f%%", help="5년 중앙값 대비 EV/EBITDA 할인율 (양수 + = 저평가)"),
-            "Current_PBR": st.column_config.NumberColumn("PBR", format="%.2fx", help="현재 주가순자산비율 (금융주 핵심 지표)"),
-            "PBR_5Y_Median": st.column_config.NumberColumn("5Y PBR 중앙", format="%.2fx", help="최근 5년 PBR 중앙값"),
-            "Fwd_PER": st.column_config.NumberColumn("Fwd PER", format="%.1fx", help="향후 12개월 예상 실적 기준 선행 PER"),
-            "Fwd_PEG": st.column_config.NumberColumn("Fwd PEG", format="%.2f", help="선행 PER / 예상 이익성장률 (1.5 이하 저평가)"),
-            "ROE_Pct": st.column_config.NumberColumn("ROE(%)", format="%.1f%%", help="자기자본이익률"),
-            "ROIC_Pct": st.column_config.NumberColumn("ROIC(%)", format="%.1f%%", help="투하자본이익률"),
-            "Oper_Margin_Pct": st.column_config.NumberColumn("영업이익률(%)", format="%.1f%%", help="매출 대비 영업이익 비율"),
-            "Rev_YoY_Pct": st.column_config.NumberColumn("매출 YoY(%)", format="%+.1f%%", help="TTM 매출액 전년 동기 대비 성장률"),
-        }
         sb_ev = st.dataframe(
             styled_board,
             column_config=sb_col_cfg,
@@ -2011,13 +2087,14 @@ else:
         fallback_t = st.session_state.get("selected_ticker")
         st.session_state["deep_dive_ticker_select"] = fallback_t if fallback_t in set(ticker_options) else ticker_options[0]
 
-    option_labels = {
-        r["Ticker"]: (
-            f"{'★ ' if r['Ticker'] in persistent_wl_set else ('🔍 ' if r['Ticker'] in user_watchlist_set else '')}"
-            f"{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 | {_display_signal(r['Action_Signal'])})"
+    option_labels: dict[str, str] = {}
+    for _, r in scored_df.iterrows():
+        _b_code = str(r.get("Bento_Bucket") or classify_bento_bucket(r))
+        _b_lbl_clean, _ = strip_leading_status_emoji(_STAGE5_BADGE_MAP.get(_b_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])[0])
+        _star_pfx = "★ " if r["Ticker"] in persistent_wl_set else ""
+        option_labels[r["Ticker"]] = (
+            f"{_star_pfx}{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 · {_b_lbl_clean})"
         )
-        for _, r in scored_df.iterrows()
-    }
 
     is_expand_all = bool(st.session_state.get("detail_expand_all", False))
     exp_nonce = int(st.session_state.get("_detail_exp_nonce", 0))
@@ -2053,7 +2130,7 @@ else:
     sel_hist = histories_map.get(selected_ticker, {})
     sel_track = str(sel_row["Track"])
     is_fin_sel = sel_track == "Financial"
-    track_kr = "순수 금융 트랙" if is_fin_sel else "일반 기업 트랙"
+    track_kr = "금융 트랙" if is_fin_sel else "일반 트랙"
     active_bucket = str(sel_row.get("Bento_Bucket") or classify_bento_bucket(sel_row))
     st5_lbl_sel, st5_cls_sel, st5_tone_sel, _ = _STAGE5_BADGE_MAP.get(active_bucket, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
     sel_q_max = float(sel_row.get("Quality_Max", 40.0) if pd.notna(sel_row.get("Quality_Max")) else 40.0)
@@ -2105,9 +2182,14 @@ else:
         f"{st5_lbl_sel} · 현재가 {_fmt_num(sel_row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(ytd_v)}){zw_suffix}"
     )
     if is_fin_sel:
+        _exp2_pbr_txt, _, _ = _format_valuation_discount_status(
+            sel_row.get("Current_PBR"),
+            sel_row.get("PBR_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_FIN_PBR,
+        )
         exp2_title = (
             f"02 가치·퀄리티  ｜  PBR {_fmt_num(sel_row.get('Current_PBR'), suffix='x', decimals=2)} "
-            f"(5Y 할인율 {_fmt_signed_pct(sel_row.get('PBR_5Y_Discount_Pct'))}) · "
+            f"(5Y {_exp2_pbr_txt}) · "
             f"PER {_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} · "
             f"우량도 {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s}점{zw_suffix}"
         )
@@ -2118,9 +2200,14 @@ else:
             f"(YoY {_fmt_signed_pct(sel_row.get('NI_YoY_Pct'))}){zw_suffix}"
         )
     else:
+        _exp2_per_txt, _, _ = _format_valuation_discount_status(
+            sel_row.get("Current_PER"),
+            sel_row.get("PER_5Y_Discount_Pct"),
+            VALUATION_BASELINE_CAP_STD_PER,
+        )
         exp2_title = (
             f"02 가치·퀄리티  ｜  현재 PER {_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)} "
-            f"(5Y 할인율 {_fmt_signed_pct(sel_row.get('PER_5Y_Discount_Pct'))}) · "
+            f"(5Y {_exp2_per_txt}) · "
             f"우량도 {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s}점{zw_suffix}"
         )
         exp4_title = (
@@ -2189,10 +2276,12 @@ else:
                 block=True,
                 bottom=True,
             )
+            sel_idx_raw = str(sel_row.get("Index_Tag", "") or "").strip()
+            sel_idx_ko = _CARD_INDEX_LABEL_MAP.get(sel_idx_raw, sel_idx_raw or "-")
             tile_mcap = _tip_html(
                 f'<span class="snap-tile"><span class="snap-lbl">시가총액</span>'
                 f'<span class="snap-val uv-num">{_fmt_mcap_smart(sel_row.get("Market_Cap_B"))}</span>'
-                f'<span class="snap-sub">{_esc_tip(sel_row.get("Index_Tag", "-"))} · #{int(sel_row["Rank"])}위</span></span>',
+                f'<span class="snap-sub"><span class="nw-tok">{_esc_tip(sel_idx_ko)}</span> · <span class="nw-tok">전체 {int(sel_row["Rank"])}위</span></span></span>',
                 "현재 시가총액과 소속 지수(S&amp;P 500/Nasdaq-100) 및 스크리너 내 종합 순위입니다.",
                 align="center",
                 block=True,
@@ -2230,21 +2319,29 @@ else:
                 gauge_segs_html += _tip_html(seg_inner, f"<b>{g_lbl}</b><br/>{g_tip}", align=g_align, block=True)
 
             if is_buy_locked:
-                det_alloc_pill = '<div class="lock-pill">🔒 1·2단계 거시 경보 — 권장 매수 금액: 신규 매수 보류 (0%)</div>'
+                det_alloc_pill = (
+                    f'<div class="det-budget-pill det-budget-lock">'
+                    f'{render_dot_html("RED", size="sm")}<span>신규 매수 중단 구간 · 권장 예산 평소 예산의 0%</span>'
+                    f'</div>'
+                )
             elif is_overheated_lock:
                 det_alloc_pill = (
-                    f'<div class="lock-pill" style="background:rgba(249,115,22,0.16);border-color:#F97316;">'
-                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>1·2단계 단기 과열(RSI 75+) — 권장 매수 금액: 신규 매수 보류 (0%)</span></span>'
+                    f'<div class="det-budget-pill det-budget-warn">'
+                    f'{render_dot_html("ORANGE", size="sm")}<span>단기 과열(RSI 75+) · 권장 예산 평소 예산의 0%</span>'
                     f'</div>'
                 )
             elif is_skew_partial:
                 det_alloc_pill = (
-                    f'<div class="lock-pill" style="background:rgba(249,115,22,0.14);border-color:#F97316;">'
-                    f'<span class="uv-dot-inline">{render_dot_html("ORANGE", size="sm")}<span>1·2단계 옵션 SKEW 경계 — 목표 매수가 도달 시 권장 예산: 평소 예산의 {scale_pct_int}%</span></span>'
+                    f'<div class="det-budget-pill det-budget-warn">'
+                    f'{render_dot_html("ORANGE", size="sm")}<span>옵션 SKEW 경계 · 목표 매수가 도달 시 권장 예산 · 평소 예산의 {scale_pct_int}%</span>'
                     f'</div>'
                 )
             else:
-                det_alloc_pill = f'<div class="scale-pill" style="background:rgba(148,163,184,0.14);border-color:rgba(148,163,184,0.34);">💰 1·2단계 기준 목표 매수가 도달 시 권장 예산: {_esc_tip(scale_label)} ({scale_pct_int}%)</div>'
+                det_alloc_pill = (
+                    f'<div class="det-budget-pill">'
+                    f'목표 매수가 도달 시 권장 예산 · 평소 예산의 {scale_pct_int}%'
+                    f'</div>'
+                )
 
             auto_comment = generate_rule_based_commentary(sel_row, rev_data=sel_rev_data)
             comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"
@@ -2252,7 +2349,7 @@ else:
             det_star_state = "on" if sel_is_starred else "off"
 
             sel_top5_tag = (
-                '<span class="det-tag">👀 상시 저평가 우량 Top 5 선정</span>'
+                '<span class="det-tag">저평가 우량 Top 5</span>'
                 if sel_row.get("Action_Signal") == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]
                 else ""
             )
@@ -2265,18 +2362,20 @@ else:
             )
 
             with st.container(key=f"det_summary_card_{selected_ticker}"):
-                dh_info_col, dh_right_col = st.columns([1.32, 1.08], vertical_alignment="top")
+                dh_info_col, dh_right_col = st.columns([1.24, 1.16], gap="small", vertical_alignment="top")
                 with dh_info_col:
                     _render_html(
                         f"""
                         <div>
-                            <div class="det-ticker">{_esc_tip(selected_ticker)}</div>
-                            <div class="det-company">{_esc_tip(sel_row.get('Company', selected_ticker))}</div>
+                            <div class="det-title-row">
+                                <span class="det-ticker">{_esc_tip(selected_ticker)}</span>
+                                <span class="det-company">{_esc_tip(sel_row.get('Company', selected_ticker))}</span>
+                            </div>
                             <div class="det-meta-badges">
-                                <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
-                                <span class="det-tag">{track_kr}</span>
                                 {_render_stage5_pill_html(st5_lbl_sel, st5_cls_sel, st5_tone_sel, margin_zero=True)}
                                 {sel_idio_badge_html}
+                                <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
+                                <span class="det-tag">{track_kr}</span>
                                 {sel_top5_tag}
                             </div>
                             {det_alloc_pill}
@@ -2302,7 +2401,9 @@ else:
                         <div style="margin-top:5px;">
                             <div class="det-score-big uv-num">{float(sel_row['Total_Score']):.1f} <span style="font-size:0.88rem;opacity:0.70;">/ 100점</span></div>
                             {det_weight_pill_html}
-                            <div class="det-score-sub uv-num">종합 #{int(sel_row['Rank'])}위 · Q {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s} · V {float(sel_row['Valuation_Score']):.1f}/{sel_v_max_s} · T {float(sel_row['Timing_Score']):.1f}/{sel_t_max_s}</div>
+                            <div class="det-score-sub uv-num">
+                                <span class="nw-tok">우량 {float(sel_row['Quality_Score']):.1f}/{sel_q_max_s}</span> · <span class="nw-tok">저평가 {float(sel_row['Valuation_Score']):.1f}/{sel_v_max_s}</span> · <span class="nw-tok">매수가 근접 {float(sel_row['Timing_Score']):.1f}/{sel_t_max_s}</span>
+                            </div>
                         </div>
                         """
                     )
@@ -2376,16 +2477,25 @@ else:
                     {sel_regime_banner_html}
                     <div class="cat-bar-grid">
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>우량도</span><span class="uv-num">{q_val:.1f}/{sel_q_max_s}</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{q_bar_w:.1f}%;"></div></div>
+                            <span class="cat-bar-lbl">우량도</span>
+                            <div class="cat-bar-val-row">
+                                <span class="cat-bar-pts uv-num">{q_val:.1f}/{sel_q_max_s}</span>
+                                <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{q_bar_w:.1f}%;"></div></div>
+                            </div>
                         </div>
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>저평가도</span><span class="uv-num">{v_val:.1f}/{sel_v_max_s}</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{v_bar_w:.1f}%;"></div></div>
+                            <span class="cat-bar-lbl">저평가도</span>
+                            <div class="cat-bar-val-row">
+                                <span class="cat-bar-pts uv-num">{v_val:.1f}/{sel_v_max_s}</span>
+                                <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{v_bar_w:.1f}%;"></div></div>
+                            </div>
                         </div>
                         <div class="cat-bar-card">
-                            <div class="cat-bar-top"><span>목표가 근접도</span><span class="uv-num">{t_val:.1f}/{sel_t_max_s}</span></div>
-                            <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{t_bar_w:.1f}%;"></div></div>
+                            <span class="cat-bar-lbl">목표가 근접도</span>
+                            <div class="cat-bar-val-row">
+                                <span class="cat-bar-pts uv-num">{t_val:.1f}/{sel_t_max_s}</span>
+                                <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{t_bar_w:.1f}%;"></div></div>
+                            </div>
                         </div>
                     </div>
                     <div class="bd-list">{bd_rows_html}</div>
@@ -2431,31 +2541,46 @@ else:
             peg_v = sel_row.get("Fwd_PEG")
 
             if is_fin_sel:
-                hero_cls = "val-hero-good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10.0) else "")
+                pbr_over_cap = pd.notna(pbr_curr_v) and float(pbr_curr_v) > VALUATION_BASELINE_CAP_FIN_PBR
+                hero_cls = (
+                    "val-hero-warn"
+                    if pbr_over_cap
+                    else ("val-hero-good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10.0) else ""))
+                )
                 hero_top_lbl = "금융주 핵심 · 현재 PBR vs 5년 중앙값 PBR"
                 hero_pair = f"{_fmt_num(pbr_curr_v, suffix='x')} vs {_fmt_num(pbr_5y_v, suffix='x')}"
-                hero_badge_txt = f"5Y PBR 할인율 {_fmt_signed_pct(pbr_disc_v)}"
+                hero_badge_txt = f"평가상한({VALUATION_BASELINE_CAP_FIN_PBR:g}x) 초과 · 고밸류" if pbr_over_cap else f"5Y PBR 할인율 {_fmt_signed_pct(pbr_disc_v)}"
+                pbr_tile_disp = f"상한({VALUATION_BASELINE_CAP_FIN_PBR:g}x) 초과" if pbr_over_cap else _fmt_signed_pct(pbr_disc_v)
+                pbr_tile_tone = "warn" if pbr_over_cap else ("good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5) else ("bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10) else ""))
                 val_tiles = [
-                    _mq_tile("현재 PBR", _fmt_num(pbr_curr_v, suffix="x"), "현재 주가순자산비율(금융주 핵심 멀티플)", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) > 0) else "", "left", bottom=True),
-                    _mq_tile("5Y 중앙값 PBR", _fmt_num(pbr_5y_v, suffix="x"), "최근 5년 PBR 중앙값 기준선", "", "center", bottom=True),
+                    _mq_tile("현재 PBR", _fmt_num(pbr_curr_v, suffix="x"), "현재 주가순자산비율(금융주 핵심 멀티플)", "warn" if pbr_over_cap else ("good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) > 0) else ""), "left", bottom=True),
+                    _mq_tile("5Y 중앙값 PBR", _fmt_num(pbr_5y_v, suffix="x"), "최근 5년 PBR 중앙값 기준선 (채점 기준 상한 3.5x)", "", "center", bottom=True),
                     _mq_tile("1Y 중앙값 PBR", _fmt_num(sel_row.get("PBR_1Y_Median"), suffix="x"), "최근 1년 PBR 중앙값 기준선", "", "center", bottom=True),
-                    _mq_tile("5Y PBR 할인율", _fmt_signed_pct(pbr_disc_v), "양수(+)는 5년 평균보다 저렴한 할인 구간", "good" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) >= 5) else ("bad" if (pd.notna(pbr_disc_v) and float(pbr_disc_v) <= -10) else ""), "right", bottom=True),
+                    _mq_tile("5Y PBR 할인율", pbr_tile_disp, "양수(+)는 5년 중앙값(상한 3.5x) 대비 할인 구간", pbr_tile_tone, "right", bottom=True),
                     _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 실적 기준 PER", "", "left"),
                     _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 실적 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_curr_v) and float(fwd_pe_v) < float(per_curr_v)) else "", "center"),
-                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 PER 중앙값 (예상 주가 기준 멀티플)", "", "center"),
+                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 PER 중앙값 (채점 기준 상한 25x)", "", "center"),
                     _mq_tile("배당수익률", _fmt_num(sel_row.get("Dividend_Pct"), suffix="%", decimals=2), "현재 주가 대비 연간 예상 배당수익률", "good" if (pd.notna(sel_row.get("Dividend_Pct")) and float(sel_row.get("Dividend_Pct")) >= 2.0) else "", "right"),
                 ]
             else:
-                hero_cls = "val-hero-good" if (pd.notna(per_disc_v) and float(per_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(per_disc_v) and float(per_disc_v) <= -15.0) else "")
+                per_over_cap = pd.notna(per_curr_v) and float(per_curr_v) > VALUATION_BASELINE_CAP_STD_PER
+                ev_over_cap = pd.notna(ev_curr_v) and float(ev_curr_v) > VALUATION_BASELINE_CAP_STD_EV_EBITDA
+                fwd_below_cap = pd.notna(fwd_pe_v) and float(fwd_pe_v) <= VALUATION_BASELINE_CAP_STD_PER
+                hero_cls = (
+                    "val-hero-warn"
+                    if per_over_cap
+                    else ("val-hero-good" if (pd.notna(per_disc_v) and float(per_disc_v) >= 5.0) else ("val-hero-bad" if (pd.notna(per_disc_v) and float(per_disc_v) <= -15.0) else ""))
+                )
                 hero_top_lbl = "현재 Forward PER vs 5년 중앙값 PER"
                 hero_pair = f"{_fmt_num(fwd_pe_v, suffix='x', decimals=1)} vs {_fmt_num(per_5y_v, suffix='x', decimals=1)}"
-                hero_badge_txt = f"5Y PER 할인율 {_fmt_signed_pct(per_disc_v)}"
+                hero_badge_txt = f"평가상한({VALUATION_BASELINE_CAP_STD_PER:g}x) 초과 · 고밸류" if per_over_cap else f"5Y PER 할인율 {_fmt_signed_pct(per_disc_v)}"
+                ev_tile_tone = "warn" if ev_over_cap else ("good" if (pd.notna(ev_disc_v) and float(ev_disc_v) >= 5) else ("bad" if (pd.notna(ev_disc_v) and float(ev_disc_v) <= -15) else ""))
                 val_tiles = [
-                    _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 순이익 기준 PER", "", "left", bottom=True),
-                    _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 이익 기준 선행 PER", "good" if (pd.notna(fwd_pe_v) and pd.notna(per_5y_v) and float(fwd_pe_v) < float(per_5y_v)) else "", "center", bottom=True),
-                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 TTM PER 중앙값 (장기 적정 배수 기준)", "", "center", bottom=True),
+                    _mq_tile("Trailing PER", _fmt_num(per_curr_v, suffix="x", decimals=1), "최근 12개월(TTM) 순이익 기준 PER", "warn" if per_over_cap else "", "left", bottom=True),
+                    _mq_tile("Forward PER", _fmt_num(fwd_pe_v, suffix="x", decimals=1), "향후 12개월 예상 이익 기준 선행 PER", "good" if (fwd_below_cap and pd.notna(per_5y_v) and float(fwd_pe_v) < float(per_5y_v)) else "", "center", bottom=True),
+                    _mq_tile("5Y 중앙값 PER", _fmt_num(per_5y_v, suffix="x", decimals=1), "최근 5년 TTM PER 중앙값 (채점 평가 기준 상한 45x)", "", "center", bottom=True),
                     _mq_tile("1Y 중앙값 PER", _fmt_num(sel_row.get("PER_1Y_Median"), suffix="x", decimals=1), "최근 1년 TTM PER 중앙값", "", "right", bottom=True),
-                    _mq_tile("EV/EBITDA", _fmt_num(ev_curr_v, suffix="x", decimals=1), "기업가치(EV) 대비 현금영업이익(EBITDA) 배수", "good" if (pd.notna(ev_disc_v) and float(ev_disc_v) >= 5) else ("bad" if (pd.notna(ev_disc_v) and float(ev_disc_v) <= -15) else ""), "left"),
+                    _mq_tile("EV/EBITDA", _fmt_num(ev_curr_v, suffix="x", decimals=1), "기업가치(EV) 대비 현금영업이익(EBITDA) 배수 (채점 기준 상한 35x)", ev_tile_tone, "left"),
                     _mq_tile("5Y EV/EBITDA 중앙", _fmt_num(ev_5y_v, suffix="x", decimals=1), "최근 5년 EV/EBITDA 중앙값", "", "center"),
                     _mq_tile("P/FCF", _fmt_num(pfcf_v, suffix="x", decimals=1), "시가총액 대비 잉여현금흐름(FCF) 배수", "good" if (pd.notna(pfcf_v) and 0 < float(pfcf_v) <= 22.0) else "", "center"),
                     _mq_tile("PEG", _fmt_num(peg_v, decimals=2), "선행 PER / 향후 5년 EPS 성장률 (1.5 이하 우수)", "good" if (pd.notna(peg_v) and 0 < float(peg_v) <= 1.5) else ("bad" if (pd.notna(peg_v) and float(peg_v) > 2.8) else ""), "right"),
@@ -2627,25 +2752,38 @@ else:
         st.plotly_chart(fig_earnings, width="stretch", config={"responsive": True}, key=f"chart_earn_{selected_ticker}")
 
         per_disc_5y = sel_row.get("PER_5Y_Discount_Pct")
+        eff_per_disc_5y = sel_row.get("Effective_PER_5Y_Discount_Pct", per_disc_5y)
+        _s2_pe_cap = VALUATION_BASELINE_CAP_FIN_PER if sel_track == "Financial" else VALUATION_BASELINE_CAP_STD_PER
+        _s2_pe_txt, _, _s2_pe_over = _format_valuation_discount_status(sel_row.get("Current_PER"), per_disc_5y, _s2_pe_cap)
         if sel_track == "Financial":
             sec_mult_name = "PBR"
             sec_curr_str = _fmt_num(sel_row.get("Current_PBR"), suffix="x")
             sec_5y_str = _fmt_num(sel_row.get("PBR_5Y_Median"), suffix="x")
             sec_disc_5y = sel_row.get("PBR_5Y_Discount_Pct")
+            eff_sec_disc_5y = sel_row.get("Effective_PBR_5Y_Discount_Pct", sec_disc_5y)
+            _s2_sec_txt, _, _s2_sec_over = _format_valuation_discount_status(
+                sel_row.get("Current_PBR"), sec_disc_5y, VALUATION_BASELINE_CAP_FIN_PBR
+            )
         else:
             sec_mult_name = "EV/EBITDA"
             sec_curr_str = _fmt_num(sel_row.get("Current_EV_EBITDA"), suffix="x", decimals=1)
             sec_5y_str = _fmt_num(sel_row.get("EV_EBITDA_5Y_Median"), suffix="x", decimals=1)
             sec_disc_5y = sel_row.get("EV_EBITDA_5Y_Discount_Pct")
+            eff_sec_disc_5y = sel_row.get("Effective_EV_EBITDA_5Y_Discount_Pct", sec_disc_5y)
+            _s2_sec_txt, _, _s2_sec_over = _format_valuation_discount_status(
+                sel_row.get("Current_EV_EBITDA"), sec_disc_5y, VALUATION_BASELINE_CAP_STD_EV_EBITDA
+            )
 
-        p_d = float(per_disc_5y) if pd.notna(per_disc_5y) else np.nan
-        s_d = float(sec_disc_5y) if pd.notna(sec_disc_5y) else np.nan
-        if pd.notna(p_d) and pd.notna(s_d) and p_d >= 10.0 and s_d >= 10.0:
+        p_d = float(eff_per_disc_5y) if pd.notna(eff_per_disc_5y) else np.nan
+        s_d = float(eff_sec_disc_5y) if pd.notna(eff_sec_disc_5y) else np.nan
+        if _s2_pe_over and _s2_sec_over:
+            s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 평가상한 초과 고밸류 구간:</b> 과거 5년 중앙값보다 낮더라도 현재 PER과 {sec_mult_name} 모두 절대 평가 기준 상한을 초과한 고멀티플 구간이므로 목표 매수가 대기가 유리합니다.'
+        elif pd.notna(p_d) and pd.notna(s_d) and p_d >= 10.0 and s_d >= 10.0:
             s2_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(빨간 파선) 아래로 충분히 내려온 역사적 할인 구간입니다.'
         elif (pd.notna(p_d) and p_d > 0) or (pd.notna(s_d) and s_d > 0):
-            s2_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 5년 장기 중앙값 아래에 위치해 밸류에이션 부담이 완화된 상태입니다.'
+            s2_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 평가 기준선 아래에 위치해 밸류에이션 부담이 완화된 상태입니다.'
         elif (pd.notna(p_d) and p_d <= -15.0) and (pd.notna(s_d) and s_d <= -15.0):
-            s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 5년 중앙값보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다.'
+            s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 기준선보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다.'
         else:
             s2_verdict = f'{render_dot_html("NEUTRAL", size="sm")} <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다.'
 
@@ -2662,14 +2800,14 @@ else:
                     🧭 <b>상황별 해석:</b>
                     <b>[저평가 구간]</b> 배수 실선이 <b>빨간 파선(5년 중앙값) 아래</b>에 있을수록 과거 평균 대비 싸게 거래되는 할인 구간입니다(할인율 <b>+</b>).
                     특히 일회성 비용으로 PER만 일시 상승했더라도 <b>{sec_mult_name}가 5년 중앙값 아래</b>라면 실질 현금창출력 기준 저평가 상태입니다.
-                    <b>[고평가 구간]</b> 배수 선이 빨간 파선보다 크게 위에 있으면(할인율 <b>-</b>) 실적 둔화 시 배수 축소(디레이팅) 변동성에 유의해야 합니다.
+                    <b>[고평가 구간]</b> 배수 선이 빨간 파선보다 크게 위에 있거나 평가 기준 상한(PER 45x · EV/EBITDA 35x)을 초과하면 실적 둔화 시 배수 축소(디레이팅) 변동성에 유의해야 합니다.
                 </div>
                 <div class="chart-guide-status">
                     📊 <b>{selected_ticker} 실측 수치:</b>
                     현재 PER <b>{_fmt_num(sel_row.get('Current_PER'), suffix='x', decimals=1)}</b>
-                    (5Y 중앙 <b>{_fmt_num(sel_row.get('PER_5Y_Median'), suffix='x', decimals=1)}</b>, 할인율 <b>{_fmt_signed_pct(per_disc_5y)}</b>) ·
+                    (5Y 중앙 <b>{_fmt_num(sel_row.get('PER_5Y_Median'), suffix='x', decimals=1)}</b>, <b>{_esc_tip(_s2_pe_txt)}</b>) ·
                     현재 {sec_mult_name} <b>{sec_curr_str}</b>
-                    (5Y 중앙 <b>{sec_5y_str}</b>, 할인율 <b>{_fmt_signed_pct(sec_disc_5y)}</b>) ·
+                    (5Y 중앙 <b>{sec_5y_str}</b>, <b>{_esc_tip(_s2_sec_txt)}</b>) ·
                     선행 PER <b>{_fmt_num(sel_row.get('Fwd_PER'), suffix='x', decimals=1)}</b> (Fwd PEG <b>{_fmt_num(sel_row.get('Fwd_PEG'), decimals=2)}</b>)<br/>
                     {s2_verdict}
                 </div>
@@ -3377,7 +3515,7 @@ else:
         _render_html(
             f"""
             <div class="ai-sec-head">
-                <div class="ai-sec-title">🤖 {_esc_tip(selected_ticker)} Gemini AI 심층 진단</div>
+                <div class="ai-sec-title"><span aria-hidden="true">🤖</span><span>{_esc_tip(selected_ticker)} Gemini AI 심층 진단</span></div>
                 {model_pill_html}
             </div>
             """
@@ -3394,7 +3532,7 @@ else:
                 )
             with regen_col:
                 force_deep_ai = st.button(
-                    "🔄 AI 진단 재생성",
+                    "🔄\u00a0 AI 진단 재생성",
                     key=f"deep_ai_force_{selected_ticker}",
                     width="stretch",
                     help="24시간 SQLite 캐시를 무시하고 최신 뉴스·지표·추정치 괴리로 AI 리포트를 다시 생성합니다.",
@@ -3419,7 +3557,7 @@ else:
             run_col, _ai_sp = st.columns([1.85, 1.15])
             with run_col:
                 trigger_deep_ai = st.button(
-                    f"🤖 Gemini AI 심층 진단 실행 ({selected_ticker})",
+                    f"🤖\u00a0 Gemini AI 심층 진단 실행 ({selected_ticker})",
                     type="primary",
                     key=f"deep_ai_run_{selected_ticker}",
                     width="stretch",
