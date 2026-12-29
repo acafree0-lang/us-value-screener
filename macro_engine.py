@@ -1220,7 +1220,7 @@ def evaluate_priority_tree(
         "overheated_submode": overheated_submode,
     }
 
-    return {
+    out_payload: dict[str, Any] = {
         "macro_status": macro_status,
         "macro_caution_tier": macro_caution_tier,
         "macro_base_scale": macro_base_scale,
@@ -1240,6 +1240,295 @@ def evaluate_priority_tree(
         "vix_peaked_out": vix_peaked_out,
         "active_warnings": active_warnings,
         "active_bottom_signals": active_bottom_signals,
+    }
+    briefing = build_strategy_briefing(out_payload)
+    out_payload["strategy_briefing"] = briefing
+    tactical_details["strategy_briefing"] = briefing
+    return out_payload
+
+
+_BRIEFING_PROPER_NAME_MAP: dict[str, str] = {
+    "hy_spread": "High Yield Spread",
+    "move": "MOVE",
+    "term_premium_10y": "10년물 Term Premium",
+    "nfci": "NFCI",
+    "sahm": "Sahm Rule",
+    "inflation_cross": "PPI·CPI",
+    "vix": "VIX",
+    "sp500_drawdown": "S&P 500 고점 대비 하락률",
+    "sp500_rsi14": "S&P 500 RSI",
+    "skew": "SKEW",
+}
+
+
+def _cite_macro_card(key: str, card: dict[str, Any] | None) -> str:
+    """Format an indicator citation with English financial proper noun and live numerical value."""
+    c = card if isinstance(card, dict) else {}
+    label = _BRIEFING_PROPER_NAME_MAP.get(key, str(c.get("name") or key))
+    disp = str(c.get("display_value") or "-").strip()
+    if key == "inflation_cross" and ("PPI" in disp and "CPI" in disp):
+        return f"물가 추세({disp})"
+    if key == "hy_spread" and bool(c.get("is_healing")):
+        return f"{label}({disp}, 20일선 하회 진정)"
+    return f"{label}({disp})"
+
+
+def build_strategy_briefing(macro_result: dict[str, Any]) -> dict[str, str]:
+    """Build narrative market diagnosis plus two-way buy & hold/sell guidance with live indicator citations."""
+    md = macro_result.get("macro_details") or {}
+    td = macro_result.get("tactical_details") or {}
+    t_cards = td.get("cards") if isinstance(td.get("cards"), dict) else td
+
+    macro_status = str(macro_result.get("macro_status", "GREEN")).upper()
+    caution_tier = str(macro_result.get("macro_caution_tier") or td.get("macro_caution_tier") or "NONE").upper()
+    macro_bottom_turn = bool(macro_result.get("macro_bottom_turn", False))
+    tactical_action = str(macro_result.get("tactical_action", "NORMAL_HOLD")).upper()
+    scout_mode = str(macro_result.get("bottom_scout_mode") or td.get("bottom_scout_mode") or "NONE").upper()
+    overheat_mode = str(macro_result.get("overheated_submode") or td.get("overheated_submode") or "NONE").upper()
+    vix_peaked_out = bool(
+        macro_result.get("vix_peaked_out")
+        if macro_result.get("vix_peaked_out") is not None
+        else (t_cards.get("vix") or {}).get("vix_peaked_out", False)
+    )
+
+    try:
+        pos_scale = float(macro_result.get("position_scale", 1.0))
+    except (TypeError, ValueError):
+        pos_scale = 1.0
+    pct_int = int(round(pos_scale * 100))
+
+    ordered_macro_keys = ("hy_spread", "move", "term_premium_10y", "nfci", "sahm", "inflation_cross")
+    macro_reds = [
+        _cite_macro_card(k, md.get(k))
+        for k in ordered_macro_keys
+        if isinstance(md.get(k), dict) and str(md[k].get("risk_level", "GREEN")).upper() == "RED"
+    ]
+    macro_yellows = [
+        _cite_macro_card(k, md.get(k))
+        for k in ordered_macro_keys
+        if isinstance(md.get(k), dict) and str(md[k].get("risk_level", "GREEN")).upper() == "YELLOW"
+    ]
+    macro_bottoms = [
+        _cite_macro_card(k, md.get(k))
+        for k in ordered_macro_keys
+        if isinstance(md.get(k), dict) and bool(md[k].get("is_bottom_signal"))
+    ]
+
+    hy_disp = str((md.get("hy_spread") or {}).get("display_value") or "-")
+    move_disp = str((md.get("move") or {}).get("display_value") or "-")
+    nfci_disp = str((md.get("nfci") or {}).get("display_value") or "-")
+
+    vix_card = t_cards.get("vix") if isinstance(t_cards.get("vix"), dict) else {}
+    dd_card = t_cards.get("sp500_drawdown") if isinstance(t_cards.get("sp500_drawdown"), dict) else {}
+    rsi_card = t_cards.get("sp500_rsi14") if isinstance(t_cards.get("sp500_rsi14"), dict) else {}
+    skew_card = t_cards.get("skew") if isinstance(t_cards.get("skew"), dict) else {}
+
+    vix_disp = str(vix_card.get("display_value") or "-")
+    dd_disp = str(dd_card.get("display_value") or "-")
+    rsi_disp = str(rsi_card.get("display_value") or "-")
+    skew_disp = str(skew_card.get("display_value") or "-")
+
+    vix_val = vix_card.get("value")
+    rsi_val = rsi_card.get("value")
+    vix_num = float(vix_val) if vix_val is not None and not pd.isna(vix_val) else 18.0
+    rsi_num = float(rsi_val) if rsi_val is not None and not pd.isna(rsi_val) else 50.0
+
+    macro_warn_list = [*macro_reds, *macro_yellows]
+    macro_warn_str = " · ".join(macro_warn_list) if macro_warn_list else f"High Yield Spread({hy_disp})"
+    red_str = " · ".join(macro_reds) if macro_reds else macro_warn_str
+    btm_str = " · ".join(macro_bottoms) if macro_bottoms else "주요 채권·거시 지표"
+
+    # 1순위: BOTTOM_SCOUT (대바닥 분할매수 50% / 선행 정찰 30%)
+    if tactical_action == "BOTTOM_SCOUT":
+        rsi_clause = f" 및 S&P 500 RSI({rsi_disp}) 과매도" if rsi_num <= 30.0 else ""
+        if scout_mode == "CONFIRMED_50" or pct_int >= 50:
+            situation_summary = (
+                f"1단계 거시 점검에서 {red_str} 위험 신호가 남아 있으나, {btm_str}에서 고점 통과·완화 전환이 확인되었습니다. "
+                f"2단계 시장 타이밍 역시 S&P 500 고점 대비 하락률({dd_disp})과 VIX({vix_disp}){rsi_clause}로 극단적 투매 국면을 지나고 있습니다. "
+                f"거시 지표 바닥 전환과 시장 과매도가 동시에 충족되어 대바닥 전환 확인 기준인 평소 예산의 50% 분할매수 전략을 제안합니다."
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 50%**이며, 실적 하향 경고가 없고 목표 매수가(200일선·볼린저 하단)에 도달한 우량 저평가 종목부터 우선 편입하세요. "
+                "바닥권 변동성 재확대에 대비해 추격 매수는 자제하고 직전 매수 후 1~2주 간격으로 현금을 나누어 집행하는 것이 안전합니다."
+            )
+        else:
+            early_turn_parts: list[str] = []
+            if vix_peaked_out:
+                early_turn_parts.append(f"VIX({vix_disp}) 피크아웃")
+            if macro_bottoms:
+                early_turn_parts.extend(macro_bottoms[:2])
+            early_turn_str = " · ".join(early_turn_parts) if early_turn_parts else f"VIX({vix_disp})"
+            situation_summary = (
+                f"1단계 거시 지표 중 {red_str} 위험 경보가 유지되고 있어 후행 월간 지표의 본격 전환은 아직 확인 전입니다. "
+                f"다만 S&P 500 고점 대비 하락률({dd_disp})의 깊은 가격 조정과 함께 {early_turn_str} 등 일간 공포·채권 지표의 피크아웃이 선행 포착되었습니다. "
+                f"과매도 극점에서의 선행 기회를 일부 포착하되 거시 불확실성을 방어하기 위해 평소 예산의 30% 한도 선행 정찰 전략을 제안합니다."
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 30%**로 제한하며, 목표 매수가(200일선·볼린저 하단) 아래로 충분히 할인된 최상위 우량주만 소액 분할 진입하세요. "
+                "매수 간격을 1~2주 이상 넓게 유지하고 후행 거시 지표 전환이 확인될 때까지 성급한 비중 확대를 자제하세요."
+            )
+        sell_hold_guidance = (
+            "극단적 공포 구간에서 본업 경쟁력이 견조한 기존 우량주를 패닉 투매하는 것은 자제하고 장기 보유 원칙을 유지하세요. "
+            "다만 기술적 반등 구간을 활용해 실적 하향 주의로 전환된 보유 종목은 비중을 축소하고 핵심 우량주로 압축하는 리밸런싱을 권장합니다."
+        )
+
+    # 2순위: LOCK_DEFENSE (신규 매수 중단 0%)
+    elif tactical_action == "LOCK_DEFENSE":
+        yellow_clause = f"와 {' · '.join(macro_yellows)} 주의 신호" if macro_yellows else ""
+        if macro_bottom_turn:
+            situation_summary = (
+                f"1단계 거시경제 점검에서 {red_str} 위험 경보{yellow_clause}가 발동되어 신용·유동성 또는 경기 둔화 부담이 높은 구간입니다. "
+                f"{btm_str}에서 완화 조짐이 감지되었으나, 현재 S&P 500 고점 대비 하락률({dd_disp}) 및 VIX({vix_disp})가 대바닥 진입 기준에 아직 도달하지 않았습니다. "
+                f"충분한 가격 안전마진이 확보되기 전까지 계좌 방어를 최우선으로 신규 매수 예산 0% 보류 전략을 제안합니다."
+            )
+        else:
+            situation_summary = (
+                f"1단계 거시경제 점검에서 {red_str} 위험 경보{yellow_clause}가 발동되어 채권·신용 불안 또는 경기 둔화 압력이 확대된 상태입니다. "
+                f"현재 2단계 VIX({vix_disp}) 및 S&P 500 고점 대비 하락률({dd_disp})의 단기 등락과 무관하게 거시 위험 국면에서는 성급한 저가 매수보다 현금 방어가 우선이므로 신규 매수 예산 0%를 제안합니다."
+            )
+        buy_guidance = (
+            "권장 매수 예산은 **평소 예산의 0%(신규 매수 보류)**로, 개별 종목이 목표 매수가(200일선·볼린저 하단)에 근접하더라도 신규 현금 투입을 멈추고 관망하세요. "
+            "신용·거시 위험 지표가 고점을 통과해 진정되거나 대바닥 분할매수 신호가 켜질 때까지 관심종목 가격 알림만 유지합니다."
+        )
+        sell_hold_guidance = (
+            "해자와 현금창출력이 검증된 핵심 우량주는 차분히 보유하되, 고평가 · 과열 주의 종목이나 단기 급등 종목은 분할 익절해 방어용 대기 현금을 확보하세요. "
+            "특히 거시 역풍 속에 실적 하향 주의로 전환된 보유 종목은 선제적으로 비중을 축소해 하방 변동성을 낮추세요."
+        )
+
+    # 3순위: BUY_STEP_1 ~ BUY_STEP_4 (분할매수 1~4단계: 100% / 75% / 50%)
+    elif tactical_action.startswith("BUY_STEP_"):
+        try:
+            stage_num = int(tactical_action.split("_")[-1])
+        except (TypeError, ValueError):
+            stage_num = max(1, int(macro_result.get("vix_buy_stage") or 1))
+
+        if macro_status == "GREEN":
+            macro_sentence = (
+                f"1단계 거시경제는 High Yield Spread({hy_disp})·MOVE({move_disp})·NFCI({nfci_disp}) 등 6개 지표가 모두 안정권에 머물러 시스템 위기 가능성이 낮습니다. "
+                f"건전한 거시 여건 속 가격 조정이므로 권장 매수 예산을 평소 예산의 100%로 적용해 적극적인 분할 대응을 제안합니다."
+            )
+        elif caution_tier == "MILD":
+            macro_sentence = (
+                f"1단계 거시 지표 중 {macro_warn_str}에서 완만한 주의 신호가 관찰되나 핵심 신용·금융 여건은 안정 범위를 유지하고 있습니다. "
+                f"가격 조정 기회를 활용하되 경미 주의 요인을 반영하여 권장 매수 예산을 평소 예산의 75%로 조절해 제안합니다."
+            )
+        else:
+            macro_sentence = (
+                f"다만 1단계 거시 점검에서 {macro_warn_str} 복합 주의 신호가 동반되어 금리·밸류에이션 부담을 함께 관리해야 하는 환경입니다. "
+                f"시장 조정 기회를 활용하되 리스크 통제를 위해 권장 매수 예산을 평소 예산의 50%로 축소해 제안합니다."
+            )
+
+        situation_summary = (
+            f"2단계 시장 타이밍에서 VIX({vix_disp})와 S&P 500 고점 대비 하락률({dd_disp}), S&P 500 RSI({rsi_disp})가 조정 구간에 진입하며 분할매수 {stage_num}단계 조건이 충족되었습니다. "
+            f"{macro_sentence}"
+        )
+        cadence_sentence = (
+            "VIX 고점 통과 신호가 포착되었으므로 한 번에 추격 매수하지 말고 직전 매수 후 1~2주 간격을 두어 차분히 비중을 채우세요."
+            if vix_peaked_out
+            else "변동성이 이어질 수 있으므로 단기 반등 시 추격 매수는 자제하고 1~2주 간격으로 나누어 매수 단가를 관리하세요."
+        )
+        buy_guidance = (
+            f"권장 매수 예산은 **평소 예산의 {pct_int}%**이며, 목표 매수가(200일선·볼린저 하단)에 도달한 우량 저평가 종목을 중심으로 선별 분할 진입하세요. "
+            f"{cadence_sentence}"
+        )
+        sell_hold_guidance = (
+            "시장 조정기에 펀더멘털이 견조한 기존 우량주를 흔들려 매도하기보다 장기 보유 원칙을 지키는 것이 유리합니다. "
+            "반면 실적 하향 주의 전환 종목이나 여전히 멀티플 부담이 높은 고평가 · 과열 주의 종목은 비중을 줄여 목표 매수가 도달 우량주 매수 재원으로 활용하세요."
+        )
+
+    # 4순위: OVERHEATED_CAUTION (RSI 75+ 과열 보류 0% / SKEW 경계 30%)
+    elif tactical_action == "OVERHEATED_CAUTION":
+        if overheat_mode == "RSI_LOCK" or pct_int <= 0:
+            macro_ctx_line = (
+                f"1단계 거시 지표(High Yield Spread({hy_disp})·MOVE({move_disp}) 등)는 안정적이나, 단기 급등 피로도에 따른 되돌림 위험이 높아 신규 매수 예산 0% 보류를 제안합니다."
+                if macro_status == "GREEN"
+                else f"1단계 거시 점검의 {macro_warn_str} 주의 신호에 지수 단기 과열까지 겹쳐 있어 고점 추격 위험을 피하고자 신규 매수 예산 0% 보류를 제안합니다."
+            )
+            situation_summary = (
+                f"2단계 시장 타이밍에서 S&P 500 RSI({rsi_disp})가 단기 과열 기준(75.0)을 돌파했고, S&P 500 고점 대비 하락률({dd_disp}) 및 VIX({vix_disp}) 역시 강한 단기 매수 쏠림을 나타내고 있습니다. "
+                f"{macro_ctx_line}"
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 0%(추격 매수 보류)**로, 지수 및 급등 종목에 대한 성급한 추격 매수를 전면 자제하세요. "
+                "관심 우량주가 숨고르기 조정을 거쳐 목표 매수가(200일선·볼린저 하단)로 내려올 때까지 가격 알림을 설정하고 대기합니다."
+            )
+        else:
+            macro_ctx_line = (
+                f"1단계 거시경제(High Yield Spread({hy_disp})·MOVE({move_disp}) 등)는 안정권이지만 저변동성 안도감 뒤의 기습 조정 가능성에 대비해야 합니다."
+                if macro_status == "GREEN"
+                else f"1단계 거시 점검에서도 {macro_warn_str} 주의 신호가 병존하고 있어 저변동성 구간의 변동성 확대 가능성을 경계해야 합니다."
+            )
+            situation_summary = (
+                f"2단계 S&P 500 RSI({rsi_disp})는 과열 기준 미만이나, 낮은 VIX({vix_disp}) 속에서 SKEW({skew_disp})가 150 이상으로 상승해 기관의 하방 헤지 수요가 집중되고 있습니다. "
+                f"{macro_ctx_line} "
+                f"이에 지수 추격은 자제하고 개별 조정을 마친 소외 우량주에 한해 평소 예산의 {pct_int}% 선별 진입을 제안합니다."
+            )
+            buy_guidance = (
+                f"권장 매수 예산은 **평소 예산의 {pct_int}%**로 제한하며, 고점 부근 과열주 추격은 피하고 목표 매수가(200일선·볼린저 하단)에 도달한 소외 우량주만 선별 분할매수하세요. "
+                "기습 변동성 확대 시 추가 분할 여력을 남기도록 1회 진입 규모를 보수적으로 나누어 집행합니다."
+            )
+        sell_hold_guidance = (
+            "적정 밸류에이션 이하의 핵심 우량주는 보유를 유지하되, 고평가 · 과열 주의 등급이나 단기 급등폭이 큰 보유 종목은 분할 익절해 대기 현금을 확보하세요. "
+            "수급이 우호적인 구간을 활용해 실적 하향 주의로 전환된 보유 종목은 선제적으로 비중을 축소하는 것이 바람직합니다."
+        )
+
+    # 5순위: NORMAL_HOLD (정상 100% / 경미 주의 75% / 복합 주의 50%)
+    else:
+        if macro_status == "GREEN":
+            situation_summary = (
+                f"1단계 거시경제 점검에서 High Yield Spread({hy_disp})·MOVE({move_disp})·NFCI({nfci_disp}) 등 6개 지표가 모두 안정 구간에 위치해 신용·유동성·실물 여건이 양호합니다. "
+                f"2단계 시장 타이밍 또한 VIX({vix_disp}), S&P 500 고점 대비 하락률({dd_disp}), S&P 500 RSI({rsi_disp})로 과열이나 공포 쏠림 없는 균형 흐름을 보이고 있습니다. "
+                f"시장 전반의 위험이나 과열 제약이 없는 평시 국면이므로 기본 매수 예산 비율 100%를 유지하며 개별 종목 타점 중심으로 대응합니다."
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 100%**이며, 고점 추격 매수 대신 개별 우량 저평가 종목이 목표 매수가(200일선·볼린저 하단)에 도달했을 때 표준 예산으로 분할 진입하세요. "
+                "목표 매수가 대기 중인 상시 저평가 우량주 Top 5는 가격 알림을 설정해 두고 눌림목 구간에서 차분히 접근합니다."
+            )
+            sell_hold_guidance = (
+                "매출과 이익 성장이 뒷받침되는 기존 우량 보유주는 섣부른 매도 없이 장기 보유를 유지하세요. "
+                "다만 5년 중앙 멀티플 대비 할증이 심한 고평가 · 과열 주의 급등주는 일부 분할 익절로 대기 현금을 비축하고, 실적 하향 주의 전환 종목은 비중을 축소하세요."
+            )
+        elif caution_tier == "MILD":
+            situation_summary = (
+                f"1단계 거시경제 지표 중 {macro_warn_str}가 주의 구간에 진입했으나, High Yield Spread({hy_disp}) 등 나머지 핵심 신용·금융 지표는 안정 범위를 유지하고 있습니다. "
+                f"2단계 시장 타이밍은 VIX({vix_disp}), S&P 500 고점 대비 하락률({dd_disp}), S&P 500 RSI({rsi_disp})로 시장 전반의 급격한 조정이나 단기 과열은 없는 상태입니다. "
+                f"단일·완만한 거시 주의 요인을 반영해 평시보다 한 단계 보수적인 평소 예산의 75% 선별 대응을 제안합니다."
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 75%**이며, 추격 매수를 자제하고 목표 매수가(200일선·볼린저 하단)에 도달한 우량 저평가 종목에 한해 분할 진입하세요. "
+                "남은 현금 여력은 추가 시장 조정이나 거시 주의 지표 완화 시점에 맞추어 여유 있게 배분합니다."
+            )
+            sell_hold_guidance = (
+                "펀더멘털이 견조한 기존 우량 보유주는 보유를 유지하되, 고평가 · 과열 주의 및 단기 급등 종목은 분할 익절해 대기 현금을 확보하세요. "
+                "금리·원가 등 거시 주의 요인 속에 마진과 추정치가 훼손된 실적 하향 주의 보유 종목은 비중 축소를 권장합니다."
+            )
+        else:
+            if 20.0 <= vix_num < 25.0:
+                timing_line = (
+                    f"2단계 VIX({vix_disp})가 20선을 넘었으나 복합 주의 구간에서는 VIX 25 이상 또는 S&P 500 -10% 조정(현재 {dd_disp}) 전까지 시장 전반의 1차 분할매수를 보류합니다."
+                )
+            else:
+                timing_line = (
+                    f"2단계 시장 타이밍은 VIX({vix_disp}), S&P 500 고점 대비 하락률({dd_disp}), S&P 500 RSI({rsi_disp})로 본격적인 시장 투매나 과열 전의 관망 흐름입니다."
+                )
+            situation_summary = (
+                f"1단계 거시경제 점검에서 {macro_warn_str} 신호가 발생해 복합 주의 단계가 가동 중입니다. "
+                f"{timing_line} "
+                f"금리·유동성 또는 물가 측면의 복합 부담을 방어하기 위해 권장 매수 예산을 평소 예산의 50%로 낮추어 보수적 운용을 제안합니다."
+            )
+            buy_guidance = (
+                "권장 매수 예산은 **평소 예산의 50%**로 축소하며, 개별 종목이 목표 매수가(200일선·볼린저 하단)에 확실히 도달했을 때만 절반 규모로 신중히 분할 진입하세요. "
+                "목표가 위에서 거래 중인 종목의 추격 매수는 삼가고 현금 여력을 충분히 남겨 두는 것이 유리합니다."
+            )
+            sell_hold_guidance = (
+                "재무 건전성과 가격 결정력이 검증된 우량 보유주는 보유를 유지하되, 멀티플 부담이 큰 고평가 · 과열 주의 종목은 분할 익절로 현금 비중을 확충하세요. "
+                "복합 거시 주의 국면에서 이익 전망이 꺾인 실적 하향 주의 종목은 우선적으로 비중을 줄여 계좌 변동성을 낮추세요."
+            )
+
+    return {
+        "situation_summary": situation_summary,
+        "buy_guidance": buy_guidance,
+        "sell_hold_guidance": sell_hold_guidance,
     }
 
 
@@ -1347,6 +1636,8 @@ def get_macro_dashboard(
         cached = cache_mgr.get(MACRO_CACHE_KEY, max_age_seconds=TTL_DAILY_DATA)
         if isinstance(cached, dict) and "macro_status" in cached and "tactical_action" in cached:
             out = dict(cached)
+            if not isinstance(out.get("strategy_briefing"), dict) or not out["strategy_briefing"].get("situation_summary"):
+                out["strategy_briefing"] = build_strategy_briefing(out)
             out["from_cache"] = True
             return out
 

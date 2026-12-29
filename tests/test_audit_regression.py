@@ -1487,6 +1487,354 @@ class TestAuditRegressions(unittest.TestCase):
                 sys.modules.pop(state_key, None)
                 sync_fn(base_dir=ROOT)
 
+    def test_26_strategy_briefing_all_5_modes_dynamic_citations_and_bold_budgets(self) -> None:
+        """Verify `build_strategy_briefing` produces dynamic 3-part narrative across all 5 tactical modes."""
+        def _mc(
+            cid: str,
+            grp: str,
+            disp: str,
+            rl: str = "GREEN",
+            btm: bool = False,
+            healing: bool = False,
+        ) -> dict[str, object]:
+            return {
+                "id": cid,
+                "group": grp,
+                "name": cid,
+                "display_value": disp,
+                "risk_level": rl,
+                "display_tone": rl,
+                "is_bottom_signal": btm,
+                "is_healing": healing,
+            }
+
+        def _tc(
+            vix: float = 15.8,
+            dd: float = -1.4,
+            rsi: float = 54.2,
+            skew: float = 134.0,
+            peaked: bool = False,
+        ) -> dict[str, dict[str, object]]:
+            return {
+                "vix": {
+                    "id": "vix",
+                    "group": "T",
+                    "name": "VIX",
+                    "display_value": f"{vix:.2f}",
+                    "value": vix,
+                    "risk_level": "RED" if vix >= 30 else ("YELLOW" if vix >= 20 else "GREEN"),
+                    "display_tone": "BLUE" if vix >= 20 else "GREEN",
+                    "vix_stage": macro_engine._vix_to_stage(vix),
+                    "vix_peaked_out": peaked,
+                    "is_bottom_signal": vix >= 20,
+                },
+                "sp500_drawdown": {
+                    "id": "sp500_drawdown",
+                    "group": "T",
+                    "name": "S&P 500 고점 대비 하락률",
+                    "display_value": f"{dd:+.2f}%",
+                    "value": dd,
+                    "risk_level": "RED" if dd <= -20 else ("YELLOW" if dd <= -5 else "GREEN"),
+                    "display_tone": "BLUE" if dd <= -10 else "GREEN",
+                    "dd_stage": macro_engine._drawdown_to_stage(dd),
+                    "is_bottom_signal": dd <= -10,
+                },
+                "sp500_rsi14": {
+                    "id": "sp500_rsi14",
+                    "group": "T",
+                    "name": "S&P 500 14일 RSI",
+                    "display_value": f"{rsi:.1f}",
+                    "value": rsi,
+                    "risk_level": "ORANGE" if rsi >= 75 else "GREEN",
+                    "display_tone": "ORANGE" if rsi >= 75 else ("BLUE" if rsi <= 30 else "GREEN"),
+                    "is_bottom_signal": rsi <= 30,
+                },
+                "skew": {
+                    "id": "skew",
+                    "group": "T",
+                    "name": "SKEW",
+                    "display_value": f"{skew:.2f}",
+                    "value": skew,
+                    "risk_level": "ORANGE" if (vix < 15 and skew >= 150) else "GREEN",
+                    "display_tone": "ORANGE" if (vix < 15 and skew >= 150) else "GREEN",
+                    "is_bottom_signal": False,
+                },
+            }
+
+        md_green = {
+            "hy_spread": _mc("hy_spread", "A", "2.91%", "GREEN"),
+            "move": _mc("move", "A", "88.40", "GREEN"),
+            "term_premium_10y": _mc("term_premium_10y", "A", "+0.28%", "GREEN"),
+            "nfci": _mc("nfci", "B", "-0.48", "GREEN"),
+            "sahm": _mc("sahm", "B", "+0.12%p", "GREEN"),
+            "inflation_cross": _mc("inflation_cross", "B", "PPI +2.10% / CPI +2.40%", "GREEN"),
+        }
+
+        # 1) NORMAL_HOLD (GREEN 100%, MILD 75%, STRICT 50%)
+        r_norm_g = macro_engine.evaluate_priority_tree(md_green, _tc())
+        b_norm_g = r_norm_g["strategy_briefing"]
+        self.assertEqual(set(b_norm_g.keys()), {"situation_summary", "buy_guidance", "sell_hold_guidance"})
+        self.assertIn("High Yield Spread(2.91%)", b_norm_g["situation_summary"])
+        self.assertIn("VIX(15.80)", b_norm_g["situation_summary"])
+        self.assertIn("**평소 예산의 100%**", b_norm_g["buy_guidance"])
+        self.assertIn("200일선", b_norm_g["buy_guidance"])
+        self.assertIn("고평가 · 과열 주의", b_norm_g["sell_hold_guidance"])
+        self.assertIn("실적 하향 주의", b_norm_g["sell_hold_guidance"])
+
+        md_mild = dict(md_green, inflation_cross=_mc("inflation_cross", "B", "PPI +3.10% / CPI +2.80%", "YELLOW"))
+        b_mild = macro_engine.evaluate_priority_tree(md_mild, _tc())["strategy_briefing"]
+        self.assertIn("PPI +3.10% / CPI +2.80%", b_mild["situation_summary"])
+        self.assertIn("**평소 예산의 75%**", b_mild["buy_guidance"])
+
+        md_strict = dict(md_mild, term_premium_10y=_mc("term_premium_10y", "A", "+1.06%", "RED"))
+        b_strict = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=21.4))["strategy_briefing"]
+        self.assertIn("10년물 Term Premium(+1.06%)", b_strict["situation_summary"])
+        self.assertIn("VIX(21.40)", b_strict["situation_summary"])
+        self.assertIn("**평소 예산의 50%**", b_strict["buy_guidance"])
+
+        # 2) OVERHEATED_CAUTION (RSI_LOCK 0% vs SKEW_PARTIAL 30%)
+        b_rsi = macro_engine.evaluate_priority_tree(md_green, _tc(vix=13.6, dd=-0.3, rsi=76.8, skew=153.0))["strategy_briefing"]
+        self.assertIn("S&P 500 RSI(76.8)", b_rsi["situation_summary"])
+        self.assertIn("**평소 예산의 0%(추격 매수 보류)**", b_rsi["buy_guidance"])
+        self.assertIn("분할 익절", b_rsi["sell_hold_guidance"])
+
+        b_skew = macro_engine.evaluate_priority_tree(md_green, _tc(vix=13.4, dd=-0.8, rsi=58.0, skew=154.5))["strategy_briefing"]
+        self.assertIn("VIX(13.40)", b_skew["situation_summary"])
+        self.assertIn("SKEW(154.50)", b_skew["situation_summary"])
+        self.assertIn("**평소 예산의 30%**", b_skew["buy_guidance"])
+
+        # 3) BUY_STEP (100% / 75% / 50%)
+        b_buy = macro_engine.evaluate_priority_tree(md_mild, _tc(vix=26.5, dd=-11.8, rsi=34.0, peaked=True))["strategy_briefing"]
+        self.assertIn("VIX(26.50)", b_buy["situation_summary"])
+        self.assertIn("-11.80%", b_buy["situation_summary"])
+        self.assertIn("**평소 예산의 75%**", b_buy["buy_guidance"])
+        self.assertIn("1~2주", b_buy["buy_guidance"])
+
+        # 4) LOCK_DEFENSE (0%)
+        md_red = dict(md_green, hy_spread=_mc("hy_spread", "A", "5.85%", "RED"), move=_mc("move", "A", "134.20", "RED"))
+        b_lock = macro_engine.evaluate_priority_tree(md_red, _tc(vix=28.0, dd=-12.5))["strategy_briefing"]
+        self.assertIn("High Yield Spread(5.85%)", b_lock["situation_summary"])
+        self.assertIn("MOVE(134.20)", b_lock["situation_summary"])
+        self.assertIn("**평소 예산의 0%(신규 매수 보류)**", b_lock["buy_guidance"])
+        self.assertIn("실적 하향 주의", b_lock["sell_hold_guidance"])
+
+        # 5) BOTTOM_SCOUT (EARLY_30 30% & CONFIRMED_50 50%)
+        md_early = dict(md_red, move=_mc("move", "A", "118.00", "YELLOW", btm=True))
+        b_early = macro_engine.evaluate_priority_tree(md_early, _tc(vix=36.0, dd=-19.4, rsi=27.5, peaked=True))["strategy_briefing"]
+        self.assertIn("-19.40%", b_early["situation_summary"])
+        self.assertIn("**평소 예산의 30%**", b_early["buy_guidance"])
+        self.assertIn("패닉 투매", b_early["sell_hold_guidance"])
+
+        md_conf = dict(
+            md_early,
+            nfci=_mc("nfci", "B", "+0.11", "YELLOW", btm=True),
+            sahm=_mc("sahm", "B", "+0.46%p", "YELLOW", btm=True),
+        )
+        b_conf = macro_engine.evaluate_priority_tree(md_conf, _tc(vix=36.0, dd=-19.4, rsi=27.5, peaked=True))["strategy_briefing"]
+        self.assertIn("NFCI(+0.11)", b_conf["situation_summary"])
+        self.assertIn("**평소 예산의 50%**", b_conf["buy_guidance"])
+
+        # Verify SQLite cache backfill in get_macro_dashboard when legacy cached entry lacked `strategy_briefing`
+        with tempfile.TemporaryDirectory(prefix="uvs_brief_cache_") as tmp:
+            mgr = db_cache.SQLiteCacheManager(pathlib.Path(tmp) / "macro_legacy.db")
+            legacy_payload = dict(r_norm_g)
+            legacy_payload.pop("strategy_briefing", None)
+            mgr.set(macro_engine.MACRO_CACHE_KEY, legacy_payload, ttl_seconds=3600)
+            loaded = macro_engine.get_macro_dashboard(force_refresh=False, cache=mgr)
+            self.assertTrue(loaded["from_cache"])
+            self.assertIn("strategy_briefing", loaded)
+            self.assertIn("**평소 예산의 100%**", loaded["strategy_briefing"]["buy_guidance"])
+
+    def test_27_signal_board_typography_headers_dot_contrast_and_card_helpers(self) -> None:
+        """Verify 4-tier typography CSS, unified STEP headers, yellow dot border, source tooltip move, and 2x2 stock card."""
+        css = ui_styles.CUSTOM_CSS
+
+        # 1) 4-tier typography & high-contrast yellow dot / slate text tokens
+        for css_token in (
+            ".major-step-header",
+            "border-left: 4px solid #2563EB;",
+            "font-size: 22px !important;",
+            "font-size: 17px !important;",
+            "font-size: 15px !important;",
+            "font-size: 13px !important;",
+            "line-height: 1.65",
+            "#D97706",
+            "1.5px solid #92400E",
+            "#334155",
+            "#1E293B",
+            "#E2E8F0",
+            "#CBD5E1",
+            ".pick-metric-grid",
+        ):
+            self.assertIn(css_token, css, f"Missing expected CSS token: {css_token}")
+
+        # 2) Unified Level-1 major step header & Level-2 STEP 03 subsection header HTML helpers
+        h_step12 = ui_styles.build_major_step_header_html(
+            "STEP 01-02",
+            "거시경제 & 시장 타이밍 환경 진단",
+            right_badge_html="공식 FRED · 표준 시장 지수 반영",
+        )
+        h_step3 = ui_styles.build_major_step_header_html(
+            "STEP 03",
+            "우량 저평가 종목 선별",
+            subtitle_ko="분석 대상 총 45종목 · 강력 분할매수 0종목 · 상시 저평가 우량 Top 5 · 관심종목(본인) 2종목",
+            right_badge_html="목표 매수가 도달 시 권장 예산: 평소 예산의 75%",
+        )
+        for h in (h_step12, h_step3):
+            self.assertIn('class="major-step-header"', h)
+            self.assertIn('class="major-step-badge"', h)
+            self.assertIn('class="major-step-title"', h)
+            self.assertIn('class="major-step-right-pill"', h)
+        self.assertNotIn("QUALITY &amp; VALUE STOCK SELECTION", h_step3)
+        self.assertNotIn("STEP 03 ·", h_step3)
+
+        sub_1 = ui_styles.build_step3_sub_header_html("강력 분할매수 — 목표 매수가 도달 (0종목)", dot_tone="GREEN")
+        sub_2 = ui_styles.build_step3_sub_header_html("상시 저평가 우량주 Top 5 — 목표 매수가 대기", dot_tone="BLUE")
+        sub_3 = ui_styles.build_step3_sub_header_html("관심종목 · 본인 (2종목)", dot_tone="YELLOW")
+        for sh in (sub_1, sub_2, sub_3):
+            self.assertIn('class="step3-sub-header"', sh)
+            self.assertIn('class="step3-sub-title"', sh)
+
+        bold_fmt = ui_styles.format_inline_bold_html("권장 예산 **평소 예산의 75%** <script>")
+        self.assertEqual(bold_fmt, "권장 예산 <b>평소 예산의 75%</b> &lt;script&gt;")
+
+        # 3) Extract pure HTML card helpers from app.py via AST (zero top-level Streamlit execution)
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        self.assertNotIn("AI 하락 원인 & 리스크 진단", app_src)
+        self.assertNotIn("QUALITY &amp; VALUE STOCK SELECTION", app_src)
+        self.assertNotIn("5년 평균 PER 비교", app_src)
+        self.assertIn('f"🤖 {sym} AI 심층 진단"', app_src)
+        # Ensure View 2 (`02 종목 상세`) top recommended budget display is preserved
+        self.assertIn("1·2단계 기준 목표 매수가 도달 시 권장 예산", app_src)
+
+        tree = ast.parse(app_src, filename="app.py")
+        wanted_assigns = {
+            "INDICATOR_THRESHOLDS_TIP",
+            "tone_css_map",
+            "_STAGE5_BADGE_MAP",
+            "_IDIOSYNCRATIC_SHOCK_TIP_TEXT",
+            "_CARD_INDEX_LABEL_MAP",
+        }
+        wanted_funcs = {
+            "_fmt_num",
+            "_fmt_signed_pct",
+            "_build_indicator_card_html",
+            "_render_stage5_pill_html",
+            "_render_idiosyncratic_shock_badge_html",
+            "_build_stock_card_metrics_html",
+        }
+        body_nodes = []
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id in wanted_assigns for t in node.targets
+            ):
+                body_nodes.append(node)
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_assigns:
+                body_nodes.append(node)
+            elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
+                body_nodes.append(node)
+
+        ns: dict[str, object] = {
+            "Any": object,
+            "pd": pd,
+            "classify_bento_bucket": scorer.classify_bento_bucket,
+            "_compact_html": ui_styles._compact_html,
+            "_esc_tip": ui_styles._esc_tip,
+            "_tip_html": ui_styles._tip_html,
+            "render_dot_html": ui_styles.render_dot_html,
+            "render_status_badge_html": ui_styles.render_status_badge_html,
+            "strip_leading_status_emoji": ui_styles.strip_leading_status_emoji,
+        }
+        exec(compile(ast.Module(body=body_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
+
+        build_ind_fn = ns["_build_indicator_card_html"]
+        build_stock_fn = ns["_build_stock_card_metrics_html"]
+        assert callable(build_ind_fn) and callable(build_stock_fn)
+
+        # Verify indicator card moves raw source code out of `.macro-sub-muted` into `.uv-tooltip`
+        sample_ind = {
+            "id": "inflation_cross",
+            "group": "B",
+            "frequency": "[월간]",
+            "name": "PPI vs CPI 추세",
+            "source": "FRED: PPIFIS / CPIAUCSL",
+            "as_of": "2026-11-01",
+            "display_value": "PPI +2.90% / CPI +2.70%",
+            "delta_text": "PPI ▲ +0.20%p",
+            "risk_level": "YELLOW",
+            "display_tone": "YELLOW",
+            "status_label": "🟡 주의",
+            "interpretation": "PPI가 CPI를 상회 (+0.20%p) — 기업 원가 부담 주의",
+            "is_bottom_signal": False,
+        }
+        ind_html = str(build_ind_fn(sample_ind))
+        self.assertTrue(ind_html.startswith('<div class="uv-tip'))
+        card_part, tooltip_part = ind_html.split('class="uv-tooltip">', 1)
+        self.assertNotIn("FRED: PPIFIS / CPIAUCSL", card_part)
+        self.assertIn("기준일 2026-11-01", card_part)
+        self.assertIn("FRED: PPIFIS / CPIAUCSL", tooltip_part)
+        # Ensure tildes are escaped as &#126; so GFM never produces unintended <del> strikethrough
+        self.assertIn("&#126;", ui_styles._esc_tip("0.5~1.0%"))
+        self.assertNotIn("~", ui_styles._esc_tip("0.5~1.0%"))
+
+        # Verify multi-badge Standard stock card (`MU`) & Financial stock card (`JPM`)
+        mu_row = {
+            "Ticker": "MU",
+            "Company": "Micron Technology, Inc.",
+            "Sector": "Technology",
+            "Index_Tag": "BOTH",
+            "Track": "Standard",
+            "Rank": 2,
+            "Bento_Bucket": "QUALITY_WATCH",
+            "Idiosyncratic_Shock": True,
+            "Idiosyncratic_Shock_Summary": "5거래일 -9.4% (S&P 500 대비 -8.2%p)",
+            "Close": 141.83,
+            "Display_YTD_Pct": 166.3,
+            "SMA_200_diff_pct": -28.4,
+            "BB40_pct_b": 0.37,
+            "Current_PER": 15.16,
+            "PER_5Y_Median": 54.72,
+            "PER_5Y_Discount_Pct": 72.3,
+            "Current_EV_EBITDA": 14.11,
+            "EV_EBITDA_5Y_Median": 47.44,
+            "EV_EBITDA_5Y_Discount_Pct": 70.2,
+            "Target_SMA200": 198.10,
+            "Target_BB40_Lower": 132.40,
+            "Mechanical_Buy_Trigger": 132.40,
+            "Distance_To_Trigger_Pct": -6.6,
+        }
+        mu_hdr, mu_body = build_stock_fn(mu_row)
+        self.assertIn('class="pick-badge-row"', mu_hdr)
+        self.assertIn("목표가 대기", mu_hdr)
+        self.assertIn("단독 급락 · 악재 확인 우선", mu_hdr)
+        self.assertIn("Technology", mu_hdr)
+        self.assertIn("S&amp;P 500·NDX100", mu_hdr)
+        self.assertIn("전체 2위", mu_hdr)
+        self.assertNotIn("일반기업 평가", mu_hdr)
+        self.assertNotIn("Top 5", mu_hdr)
+        self.assertNotIn("권장", mu_hdr + mu_body)
+
+        for lbl in ("현재 주가", "차트 위치", "5년 중앙 PER", "보조 가치지표", "EV/EBITDA 14.11x", "목표 매수가"):
+            self.assertIn(lbl, mu_body)
+        for dec_emoji in ("💰", "💵", "📉", "📊", "🏢", "💹", "🎯"):
+            self.assertNotIn(dec_emoji, mu_hdr + mu_body)
+
+        jpm_row = dict(
+            mu_row,
+            Ticker="JPM",
+            Company="JPMorgan Chase & Co.",
+            Sector="Financial",
+            Index_Tag="SP500",
+            Track="Financial",
+            Idiosyncratic_Shock=False,
+            Current_PBR=1.95,
+            PBR_5Y_Median=1.72,
+            PBR_5Y_Discount_Pct=-13.4,
+        )
+        _, jpm_body = build_stock_fn(jpm_row)
+        self.assertIn("5년 중앙 PBR", jpm_body)
+        self.assertIn("PER 15.16x", jpm_body)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import streamlit as st
@@ -33,7 +34,10 @@ CUSTOM_CSS = """
     .macro-val,
     .pick-score,
     .pick-grid,
+    .pick-metric-grid,
     .target-box,
+    .major-step-sub,
+    .major-step-right-pill,
     .st-mini-val,
     .strip-val,
     [data-testid="stMetricValue"],
@@ -132,6 +136,15 @@ CUSTOM_CSS = """
     [data-testid="stMultiSelect"] [data-baseweb="tag"] {
         flex: 0 0 auto !important;
         max-width: calc(100% - 6px) !important;
+    }
+
+    /* Elevate hovered Streamlit element container so tooltips never hide behind sibling banners/cards */
+    [data-testid="stElementContainer"]:has(.uv-tip:hover),
+    [data-testid="stElementContainer"]:has(.uv-tip:focus-within),
+    .element-container:has(.uv-tip:hover),
+    .element-container:has(.uv-tip:focus-within) {
+        position: relative;
+        z-index: 999 !important;
     }
 
     /* Global Black Hover Tooltip (.uv-tooltip) */
@@ -364,14 +377,127 @@ CUSTOM_CSS = """
         line-height: 1.42;
     }
 
-    /* Unified Stage Headers & Light/Dark High-Contrast Status Pills (Tier 1 & Tier 2) */
+    /* Level-1 (22px/800) Unified Major Step Header: STEP 01-02 & STEP 03 */
+    .major-step-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px 16px;
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        border-left: 4px solid #2563EB;
+        background: linear-gradient(90deg, rgba(37, 99, 235, 0.08) 0%, rgba(241, 245, 249, 0.80) 100%);
+        background: light-dark(
+            linear-gradient(90deg, rgba(37, 99, 235, 0.08) 0%, rgba(241, 245, 249, 0.86) 100%),
+            linear-gradient(90deg, rgba(37, 99, 235, 0.16) 0%, rgba(30, 41, 59, 0.62) 100%)
+        );
+        border-radius: 13px;
+        padding: 14px 18px;
+        margin: 0 0 12px 0;
+        color: var(--text-color);
+        box-sizing: border-box;
+    }
+    .major-step-main {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        min-width: 0;
+    }
+    .major-step-title-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
+    }
+    .major-step-badge {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-family: "Plus Jakarta Sans", "Pretendard Variable", sans-serif;
+        font-size: 12px;
+        font-weight: 800;
+        letter-spacing: 0.04em;
+        line-height: 1.25;
+        white-space: nowrap;
+        background: #DBEAFE;
+        background: light-dark(#DBEAFE, rgba(37, 99, 235, 0.28));
+        color: #1D4ED8;
+        color: light-dark(#1D4ED8, #93C5FD);
+        border: 1px solid #93C5FD;
+        border: 1px solid light-dark(#93C5FD, rgba(96, 165, 250, 0.45));
+    }
+    .major-step-title {
+        font-size: 22px !important;
+        font-weight: 800 !important;
+        line-height: 1.28 !important;
+        letter-spacing: -0.02em;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC) !important;
+        margin: 0 !important;
+        word-break: keep-all;
+    }
+    .major-step-sub {
+        font-size: 13.5px;
+        font-weight: 600;
+        line-height: 1.45;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
+        margin-top: 2px;
+        word-break: keep-all;
+    }
+    .major-step-right-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 13px;
+        border-radius: 999px;
+        font-size: 13px;
+        font-weight: 700;
+        line-height: 1.35;
+        white-space: nowrap;
+        background: rgba(37, 99, 235, 0.10);
+        background: light-dark(rgba(37, 99, 235, 0.10), rgba(59, 130, 246, 0.20));
+        border: 1px solid rgba(37, 99, 235, 0.30);
+        border: 1px solid light-dark(rgba(37, 99, 235, 0.30), rgba(96, 165, 250, 0.42));
+        color: #1E3A8A;
+        color: light-dark(#1E3A8A, #DBEAFE);
+    }
+
+    /* Level-2 (17px/700) Unified STEP 03 Subsection Headers */
+    .step3-sub-header {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        margin: 18px 0 8px 0;
+        padding: 4px 0 8px 0;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.28);
+    }
+    .step3-sub-title {
+        display: inline-flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+        font-size: 17px !important;
+        font-weight: 700 !important;
+        line-height: 1.35 !important;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC) !important;
+        letter-spacing: -0.015em;
+        margin: 0 !important;
+    }
+
+    /* Level-3 (15px/700) Stage Headers inside Macro & Timing Expander (Tier 1 & Tier 2) */
     .tier-header {
         display: flex;
         flex-wrap: wrap;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        margin: 8px 0 8px 0;
+        margin: 4px 0 8px 0;
         padding: 4px 0 8px 0;
         border-bottom: 1px solid rgba(148, 163, 184, 0.26);
     }
@@ -379,11 +505,12 @@ CUSTOM_CSS = """
         margin-top: 16px;
     }
     .tier-title {
-        font-size: 1.12rem;
-        font-weight: 800;
-        line-height: 1.3;
-        color: var(--text-color);
-        letter-spacing: -0.015em;
+        font-size: 15px !important;
+        font-weight: 700 !important;
+        line-height: 1.35 !important;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC) !important;
+        letter-spacing: -0.01em;
     }
     .tier-badge-group {
         display: inline-flex;
@@ -440,14 +567,14 @@ CUSTOM_CSS = """
         box-shadow: 0 0 0 2.5px rgba(5, 150, 105, 0.22);
         box-shadow: 0 0 0 2.5px light-dark(rgba(5, 150, 105, 0.22), rgba(16, 185, 129, 0.28));
     }
-    /* YELLOW: Deep Golden Amber (zero green tint + 1px #B45309 outline in Light mode) */
+    /* YELLOW: Deep Amber (#D97706 fill + 1.5px solid #92400E border in Light mode for crisp contrast on #FEF3C7) */
     .uv-dot-yellow {
-        background-color: #F59E0B;
-        background-color: light-dark(#F59E0B, #FBBF24);
-        border: 1px solid #B45309;
-        border: 1px solid light-dark(#B45309, rgba(217, 119, 6, 0.55));
-        box-shadow: 0 0 0 2.5px rgba(245, 158, 11, 0.28);
-        box-shadow: 0 0 0 2.5px light-dark(rgba(245, 158, 11, 0.28), rgba(251, 191, 36, 0.30));
+        background-color: #D97706;
+        background-color: light-dark(#D97706, #FBBF24);
+        border: 1.5px solid #92400E;
+        border: 1.5px solid light-dark(#92400E, #D97706);
+        box-shadow: 0 0 0 2.5px rgba(217, 119, 6, 0.24);
+        box-shadow: 0 0 0 2.5px light-dark(rgba(217, 119, 6, 0.24), rgba(251, 191, 36, 0.30));
     }
     /* ORANGE: Deep Orange / Coral (clearly separated from Amber) */
     .uv-dot-orange {
@@ -639,12 +766,15 @@ CUSTOM_CSS = """
         margin-top: 6px;
         word-break: keep-all;
     }
+    /* Level-4 (13px/600) Group A / Group B Labels */
     .group-header {
-        font-size: 0.89rem;
-        font-weight: 700;
-        color: var(--text-color);
-        opacity: 0.92;
+        font-size: 13px !important;
+        font-weight: 600 !important;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1) !important;
+        opacity: 1 !important;
         margin: 10px 0 6px 0;
+        line-height: 1.45;
     }
 
     /* Top Header Masthead & Physical Paper File-Folder Navigation Tabs */
@@ -895,12 +1025,12 @@ CUSTOM_CSS = """
         }
     }
 
-    /* Theme-Adaptive Top Strategy Wide Banner */
+    /* Theme-Adaptive Top Strategy Wide Banner (Narrative Briefing Layout) */
     .action-banner {
         border-radius: 14px;
-        padding: 15px 19px;
-        margin: 8px 0 10px 0;
-        border: 1px solid rgba(148, 163, 184, 0.28);
+        padding: 16px 20px;
+        margin: 10px 0 12px 0;
+        border: 1px solid rgba(148, 163, 184, 0.30);
         background: var(--secondary-background-color);
         color: var(--text-color);
         overflow: visible !important;
@@ -911,31 +1041,64 @@ CUSTOM_CSS = """
     .banner-orange { background: light-dark(rgba(255, 237, 213, 0.75), rgba(234, 88, 12, 0.16)); border-color: #F97316; border-left: 5px solid #F97316; }
     .banner-yellow { background: light-dark(rgba(254, 243, 199, 0.75), rgba(245, 158, 11, 0.16)); border-color: #F59E0B; border-left: 5px solid #F59E0B; }
     .banner-green { background: light-dark(rgba(209, 250, 229, 0.65), rgba(16, 185, 129, 0.14)); border-color: #10B981; border-left: 5px solid #10B981; }
-    .banner-title {
-        font-size: 1.08rem;
-        font-weight: 800;
-        color: var(--text-color);
+    .banner-header-row {
         display: flex;
-        align-items: center;
-        gap: 6px;
         flex-wrap: wrap;
+        align-items: center;
+        gap: 10px;
     }
-    .banner-budget {
-        font-size: 0.90rem;
+    /* Level-2 (17px/700) Strategy Banner Heading */
+    .banner-heading {
+        font-size: 17px !important;
+        font-weight: 700 !important;
+        line-height: 1.35 !important;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC) !important;
+        white-space: nowrap;
+        letter-spacing: -0.015em;
+    }
+    .banner-divider {
+        border: 0;
+        border-top: 1px solid rgba(100, 116, 139, 0.26);
+        border-top-color: light-dark(rgba(100, 116, 139, 0.26), rgba(148, 163, 184, 0.24));
+        margin: 12px 0 12px 0;
+    }
+    .banner-sec-lbl {
+        display: block;
+        font-size: 13px;
         font-weight: 800;
-        color: var(--text-color);
-        background: rgba(148, 163, 184, 0.16);
-        padding: 5px 12px;
-        border-radius: 10px;
-        border: 1px solid rgba(148, 163, 184, 0.34);
+        letter-spacing: -0.01em;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
+        margin-bottom: 3px;
     }
-    .banner-guide {
-        font-size: 0.89rem;
-        color: var(--text-color);
-        opacity: 0.93;
-        margin-top: 7px;
+    /* Level-4 (14px / line-height 1.65) Narrative Briefing Prose */
+    .banner-brief-text {
+        font-size: 14px !important;
         font-weight: 500;
-        line-height: 1.48;
+        line-height: 1.65 !important;
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0) !important;
+        margin: 0;
+        word-break: keep-all;
+    }
+    .banner-brief-text b,
+    .banner-brief-text strong {
+        font-weight: 800;
+        color: #0F172A;
+        color: light-dark(#0F172A, #FFFFFF);
+    }
+    .banner-guidance-grid {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 12px 26px;
+        margin-top: 11px;
+        padding-top: 11px;
+        border-top: 1px dashed rgba(100, 116, 139, 0.24);
+        border-top-color: light-dark(rgba(100, 116, 139, 0.24), rgba(148, 163, 184, 0.22));
+    }
+    .banner-guidance-item {
+        min-width: 0;
     }
 
     /* Compact 1-Line Macro & Timing Mini Traffic-Light Strip */
@@ -1009,7 +1172,7 @@ CUSTOM_CSS = """
     .strip-name { opacity: 0.94; }
     .strip-val { font-weight: 850; }
 
-    /* Theme-Adaptive Macro & Timing Detail Cards */
+    /* Theme-Adaptive Macro & Timing Detail Cards (High-Contrast Slate Text) */
     .macro-card {
         background: var(--secondary-background-color);
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -1017,8 +1180,15 @@ CUSTOM_CSS = """
         padding: 14px 16px;
         margin-bottom: 10px;
         min-height: 132px;
+        width: 100%;
+        box-sizing: border-box;
         color: var(--text-color);
         overflow: visible !important;
+    }
+    .macro-card:hover,
+    .macro-card:focus-within {
+        position: relative;
+        z-index: 200 !important;
     }
     .macro-card-red { border-left: 4px solid #EF4444; background: light-dark(rgba(254, 226, 226, 0.45), rgba(220, 38, 38, 0.12)); border-color: #EF4444; }
     .macro-card-yellow { border-left: 4px solid #F59E0B; background: light-dark(rgba(254, 243, 199, 0.52), rgba(245, 158, 11, 0.13)); border-color: #F59E0B; }
@@ -1027,21 +1197,24 @@ CUSTOM_CSS = """
     .macro-card-orange { border-left: 4px solid #F97316; background: light-dark(rgba(255, 237, 213, 0.55), rgba(234, 88, 12, 0.13)); border-color: #F97316; }
     .macro-card-redblue { border-left: 4px solid #EF4444; border-right: 4px solid #3B82F6; background: linear-gradient(135deg, light-dark(rgba(254, 226, 226, 0.45), rgba(220, 38, 38, 0.12)) 0%, light-dark(rgba(219, 234, 254, 0.45), rgba(59, 130, 246, 0.12)) 100%); border-color: #8B5CF6; }
     .macro-title {
-        font-size: 0.86rem;
-        font-weight: 750;
-        color: var(--text-color);
+        font-size: 14px;
+        font-weight: 700;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
         display: flex;
         justify-content: space-between;
-        align-items: center;
+        align-items: flex-start;
         gap: 6px;
         flex-wrap: wrap;
+        word-break: keep-all;
     }
     .freq-tag {
         display: inline-block;
         font-size: 0.70rem;
         font-weight: 700;
-        color: var(--text-color);
-        background: rgba(148, 163, 184, 0.24);
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0);
+        background: rgba(148, 163, 184, 0.26);
         border-radius: 5px;
         padding: 1px 6px;
         margin-right: 5px;
@@ -1061,7 +1234,8 @@ CUSTOM_CSS = """
         display: inline-block;
         font-size: 0.77rem;
         font-weight: 700;
-        color: var(--text-color);
+        color: #1E293B;
+        color: light-dark(#1E293B, #F8FAFC);
         background: rgba(239, 68, 68, 0.15);
         border: 1px solid rgba(239, 68, 68, 0.42);
         border-radius: 7px;
@@ -1071,20 +1245,34 @@ CUSTOM_CSS = """
     .macro-val {
         font-size: 1.24rem;
         font-weight: 800;
-        color: var(--text-color);
+        color: #0F172A;
+        color: light-dark(#0F172A, #FFFFFF);
         margin: 6px 0 3px 0;
     }
     .macro-sub {
-        font-size: 0.80rem;
-        color: var(--text-color);
-        opacity: 0.90;
-        line-height: 1.42;
+        font-size: 14px;
+        font-weight: 500;
+        color: #1E293B !important;
+        color: light-dark(#1E293B, #E2E8F0) !important;
+        opacity: 1 !important;
+        line-height: 1.65;
+        word-break: keep-all;
     }
     .macro-sub-muted {
-        font-size: 0.76rem;
-        color: var(--text-color);
-        opacity: 0.76;
-        line-height: 1.40;
+        font-size: 13px;
+        font-weight: 600;
+        color: #334155 !important;
+        color: light-dark(#334155, #CBD5E1) !important;
+        opacity: 1 !important;
+        line-height: 1.45;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .macro-sub-muted b {
+        font-weight: 700;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
     }
 
     /* Badges & Chips */
@@ -1179,7 +1367,7 @@ CUSTOM_CSS = """
     }
     [class*="st-key-wlstar_on_"] button:hover {
         background: rgba(245, 158, 11, 0.28) !important;
-        border-color: #d97706 !important;
+        border-color: #B45309 !important;
     }
     [class*="st-key-wlstar_off_"] button {
         background: rgba(148, 163, 184, 0.10) !important;
@@ -1255,78 +1443,32 @@ CUSTOM_CSS = """
         margin: 4px 2px 6px 0;
     }
 
-    /* View 1: Market Environment Zone (Tier 1-2) & STEP 03 Transition Boundary */
+    /* View 1: Market Environment Zone (STEP 01-02) & STEP 03 Transition Boundary (>= 36px separation) */
     .st-key-market_env_zone {
         box-sizing: border-box;
         overflow: visible !important;
-        background: rgba(148, 163, 184, 0.055);
-        border: 1px solid rgba(148, 163, 184, 0.24);
-        border-radius: 16px;
-        padding: 13px 16px 12px 16px;
-        margin-bottom: 6px;
+        background: transparent;
+        border: none;
+        padding: 0;
+        margin-bottom: 16px !important;
     }
-    .env-zone-eyebrow {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 6px;
-        font-size: 0.74rem;
-        font-weight: 800;
-        letter-spacing: 0.04em;
-        color: var(--text-color);
-        opacity: 0.82;
-        margin-bottom: 8px;
+    /* Level-2 (17px/700) Macro & Timing Detail Expander Summary Bar */
+    .st-key-market_env_zone [data-testid="stExpander"] summary {
+        padding: 12px 16px !important;
+    }
+    .st-key-market_env_zone [data-testid="stExpander"] summary p,
+    .st-key-market_env_zone [data-testid="stExpander"] summary [data-testid="stMarkdownContainer"] p {
+        font-size: 17px !important;
+        font-weight: 700 !important;
+        line-height: 1.38 !important;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC) !important;
+        letter-spacing: -0.015em;
     }
     .step3-zone-divider {
-        margin: 26px 0 14px 0;
-        padding-top: 20px;
-        border-top: 1.5px solid rgba(148, 163, 184, 0.26);
-    }
-    .step3-hero-header {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        border-left: 5px solid #2563eb;
-        border-top: 1px solid rgba(148, 163, 184, 0.24);
-        border-right: 1px solid rgba(148, 163, 184, 0.24);
-        border-bottom: 1px solid rgba(148, 163, 184, 0.24);
-        background: linear-gradient(90deg, rgba(37, 99, 235, 0.11) 0%, rgba(148, 163, 184, 0.04) 100%);
-        border-radius: 13px;
-        padding: 13px 18px;
-        margin-bottom: 10px;
-        color: var(--text-color);
-    }
-    .step3-eyebrow {
-        font-family: "Plus Jakarta Sans", "Pretendard Variable", sans-serif;
-        font-size: 0.73rem;
-        font-weight: 800;
-        letter-spacing: 0.06em;
-        color: #3b82f6;
-        line-height: 1.2;
-    }
-    .step3-main-title {
-        font-size: 1.22rem;
-        font-weight: 850;
-        color: var(--text-color);
-        letter-spacing: -0.02em;
-        margin-top: 2px;
-        line-height: 1.25;
-    }
-    .step3-budget-pill {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        padding: 5px 12px;
-        border-radius: 999px;
-        font-size: 0.79rem;
-        font-weight: 750;
-        color: var(--text-color);
-        background: rgba(59, 130, 246, 0.14);
-        border: 1px solid rgba(59, 130, 246, 0.38);
-        font-variant-numeric: tabular-nums;
+        height: 14px;
+        margin: 0;
+        padding: 0;
     }
     /* View 2: Detail Control Header Card & Bottom Standalone Gemini AI Card */
     .st-key-detail_top_ctrl_card {
@@ -1411,12 +1553,25 @@ CUSTOM_CSS = """
         opacity: 0.76;
         margin-top: 3px;
     }
-    .pick-header-row {
+    /* STEP 03 Stock Card Header, Dedicated Badge Row, 2x2 Metric Grid & Light-Blue Target Box */
+    .pick-header-left {
+        display: flex;
+        flex-direction: column;
+        min-width: 0;
+    }
+    .pick-title-line {
         display: flex;
         flex-wrap: wrap;
-        justify-content: space-between;
-        align-items: flex-start;
-        gap: 8px 12px;
+        align-items: baseline;
+        gap: 7px;
+        line-height: 1.25;
+    }
+    .pick-badge-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        margin-top: 6px;
     }
     .pick-score-box {
         text-align: right;
@@ -1424,52 +1579,140 @@ CUSTOM_CSS = """
         max-width: 100%;
     }
     .pick-ticker {
-        font-size: 1.22rem;
+        font-size: 1.24rem;
         font-weight: 800;
-        color: var(--text-color);
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
+        letter-spacing: -0.02em;
     }
     .pick-company {
-        font-size: 0.91rem;
+        font-size: 0.90rem;
         font-weight: 600;
-        color: var(--text-color);
-        opacity: 0.85;
-        margin-left: 6px;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
     }
     .pick-meta {
-        font-size: 0.80rem;
-        color: var(--text-color);
-        opacity: 0.80;
-        margin-top: 3px;
+        font-size: 12.5px;
+        font-weight: 600;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
+        margin-top: 6px;
+        line-height: 1.42;
+        word-break: keep-all;
+    }
+    .pick-meta-seg {
+        white-space: nowrap;
     }
     .pick-score {
-        font-size: 1.26rem;
+        font-size: 1.28rem;
         font-weight: 800;
-        color: #3b82f6;
+        color: #2563EB;
+        color: light-dark(#2563EB, #60A5FA);
+        line-height: 1.18;
     }
     .pick-score-sub {
-        font-size: 0.77rem;
-        color: var(--text-color);
-        opacity: 0.80;
+        font-size: 12px;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
         font-weight: 600;
+        line-height: 1.42;
+        margin-top: 2px;
     }
-    .pick-grid {
+    .pick-metric-grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+        grid-template-columns: repeat(2, minmax(0, 1fr));
         gap: 8px;
         margin-top: 11px;
-        font-size: 0.85rem;
-        color: var(--text-color);
-        line-height: 1.45;
+        overflow: visible !important;
     }
-    .target-box {
-        background: rgba(148, 163, 184, 0.12);
-        border: 1px solid rgba(148, 163, 184, 0.30);
+    .pick-metric-cell {
+        background: rgba(148, 163, 184, 0.08);
+        background: light-dark(rgba(248, 250, 252, 0.88), rgba(148, 163, 184, 0.08));
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        border: 1px solid light-dark(rgba(148, 163, 184, 0.30), rgba(148, 163, 184, 0.22));
         border-radius: 10px;
         padding: 9px 12px;
-        margin: 10px 0 2px 0;
-        font-size: 0.84rem;
-        color: var(--text-color);
-        line-height: 1.45;
+        min-width: 0;
+        box-sizing: border-box;
+        overflow: visible !important;
+    }
+    .pick-metric-cell:hover,
+    .pick-metric-cell:focus-within {
+        position: relative;
+        z-index: 200 !important;
+    }
+    .pick-m-lbl {
+        display: block;
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #475569;
+        color: light-dark(#475569, #94A3B8);
+        line-height: 1.3;
+        margin-bottom: 3px;
+    }
+    .pick-m-val-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        gap: 6px;
+        font-size: 14px;
+        line-height: 1.5;
+    }
+    .pick-m-val {
+        font-size: 15px;
+        font-weight: 800;
+        color: #0F172A;
+        color: light-dark(#0F172A, #F8FAFC);
+        white-space: nowrap;
+    }
+    .pick-m-sub {
+        font-size: 13px;
+        font-weight: 600;
+        color: #334155;
+        color: light-dark(#334155, #CBD5E1);
+        white-space: nowrap;
+    }
+    .target-box {
+        background: rgba(219, 234, 254, 0.55);
+        background: light-dark(rgba(219, 234, 254, 0.58), rgba(37, 99, 235, 0.14));
+        border: 1px solid rgba(59, 130, 246, 0.36);
+        border: 1px solid light-dark(rgba(59, 130, 246, 0.38), rgba(96, 165, 250, 0.34));
+        border-left: 3.5px solid #2563EB;
+        border-radius: 10px;
+        padding: 9px 13px;
+        margin: 10px 0 10px 0;
+        font-size: 13.5px;
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0);
+        line-height: 1.55;
+        word-break: keep-all;
+    }
+    .target-box b {
+        color: #0F172A;
+        color: light-dark(#0F172A, #FFFFFF);
+        font-weight: 800;
+    }
+    .target-box-lbl {
+        font-weight: 800;
+        color: #1D4ED8;
+        color: light-dark(#1D4ED8, #93C5FD);
+        margin-right: 6px;
+        white-space: nowrap;
+    }
+    .target-item-nw {
+        white-space: nowrap;
+    }
+    /* Balanced Action Buttons at Bottom of Stock Cards */
+    [class*="st-key-pcard_"] [data-testid="stHorizontalBlock"]:last-of-type button {
+        min-height: 38px;
+        font-size: 13.5px !important;
+        font-weight: 700 !important;
+        border-radius: 10px !important;
+        white-space: nowrap !important;
+    }
+    [class*="st-key-pcard_"] [data-testid="stHorizontalBlock"]:last-of-type button p {
+        font-size: 13.5px !important;
+        font-weight: 700 !important;
     }
 
     /* Deep-Dive Chart Guide Box */
@@ -1727,8 +1970,8 @@ CUSTOM_CSS = """
         line-height: 1.3;
         word-break: keep-all;
     }
-    .txt-pos { color: #10b981 !important; opacity: 1 !important; }
-    .txt-neg { color: #f43f5e !important; opacity: 1 !important; }
+    .txt-pos { color: #059669 !important; color: light-dark(#059669, #10b981) !important; opacity: 1 !important; }
+    .txt-neg { color: #dc2626 !important; color: light-dark(#dc2626, #f43f5e) !important; opacity: 1 !important; }
 
     /* 5-Stage Horizontal Position Gauge */
     .pos-gauge-wrap {
@@ -2197,6 +2440,9 @@ CUSTOM_CSS = """
     }
 
     @media (max-width: 980px) {
+        .banner-guidance-grid {
+            grid-template-columns: 1fr;
+        }
         .snap-grid-4,
         .mq-grid-4,
         .rev-kpi-grid {
@@ -2222,6 +2468,7 @@ CUSTOM_CSS = """
             white-space: normal !important;
         }
         .snap-grid-4,
+        .pick-metric-grid,
         .mq-grid-4,
         .mq-grid-3,
         .rev-kpi-grid,
@@ -2293,7 +2540,13 @@ def _render_html(raw_html: str) -> None:
 
 
 def _esc_tip(text: Any) -> str:
-    return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return (
+        str(text or "")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("~", "&#126;")
+    )
 
 
 def _tip_html(
@@ -2308,7 +2561,9 @@ def _tip_html(
     block_cls = "uv-tip-block" if block else ""
     bottom_cls = "uv-tip-bottom" if (down or bottom) else ""
     cls_str = " ".join(c for c in ("uv-tip", align_cls, block_cls, bottom_cls) if c)
-    return f'<span class="{cls_str}" tabindex="0">{inner_html}<span class="uv-tooltip">{tip_html}</span></span>'
+    safe_tip = str(tip_html or "").replace("~", "&#126;")
+    tag = "div" if block else "span"
+    return f'<{tag} class="{cls_str}" tabindex="0">{inner_html}<{tag} class="uv-tooltip">{safe_tip}</{tag}></{tag}>'
 
 
 _TONE_NORMALIZATION_MAP: dict[str, str] = {
@@ -2386,4 +2641,99 @@ def render_status_badge_html(
         pill_sz = " uv-pill-sm" if size == "sm" else (" uv-pill-lg" if size == "lg" else "")
         return f'<span class="uv-status-pill uv-pill-{norm_t}{pill_sz}{ext}">{dot_el}<span>{esc_lbl}</span></span>'
     return f'<span class="uv-dot-inline{ext}">{dot_el}<span>{esc_lbl}</span></span>'
+
+
+def format_inline_bold_html(text: Any) -> str:
+    """HTML-escape `text` and convert Markdown `**bold**` spans into `<b>bold</b>`."""
+    escaped = _esc_tip(text)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+
+
+def build_major_step_header_html(
+    step_badge: str,
+    title_ko: str,
+    subtitle_ko: str = "",
+    right_badge_html: str = "",
+) -> str:
+    """Build 1:1 unified Level-1 major section header HTML (`STEP 01-02` & `STEP 03`, 22px/800)."""
+    clean_step = str(step_badge or "").strip().strip("[]").strip()
+    sub_txt = str(subtitle_ko or "").strip()
+    sub_div = f'<div class="major-step-sub">{_esc_tip(sub_txt)}</div>' if sub_txt else ""
+    rb_str = str(right_badge_html or "").strip()
+    if rb_str:
+        right_div = rb_str if "major-step-right-pill" in rb_str else f'<div class="major-step-right-pill">{rb_str}</div>'
+    else:
+        right_div = ""
+    return _compact_html(
+        f"""
+        <div class="major-step-header">
+            <div class="major-step-main">
+                <div class="major-step-title-row">
+                    <span class="major-step-badge">{_esc_tip(clean_step)}</span>
+                    <span class="major-step-title">{_esc_tip(title_ko)}</span>
+                </div>
+                {sub_div}
+            </div>
+            {right_div}
+        </div>
+        """
+    )
+
+
+def render_major_step_header(
+    step_badge: str,
+    title_ko: str,
+    subtitle_ko: str = "",
+    right_badge_html: str = "",
+) -> None:
+    """Render 1:1 unified Level-1 major section header (`STEP 01-02` & `STEP 03`)."""
+    st.markdown(
+        build_major_step_header_html(
+            step_badge=step_badge,
+            title_ko=title_ko,
+            subtitle_ko=subtitle_ko,
+            right_badge_html=right_badge_html,
+        ),
+        unsafe_allow_html=True,
+    )
+
+
+def build_step3_sub_header_html(
+    title_ko: str,
+    dot_tone: str | None = "BLUE",
+    extra_left_html: str = "",
+    right_badge_html: str = "",
+) -> str:
+    """Build unified Level-2 (`17px`, `font-weight: 700`) STEP 03 subsection header HTML."""
+    lead_dot = render_dot_html(dot_tone, size="md") if dot_tone else ""
+    extra_left = f" {extra_left_html.strip()}" if extra_left_html and extra_left_html.strip() else ""
+    right_div = f"<div>{right_badge_html.strip()}</div>" if right_badge_html and right_badge_html.strip() else ""
+    return _compact_html(
+        f"""
+        <div class="step3-sub-header">
+            <div class="step3-sub-title">
+                {lead_dot}<span>{_esc_tip(title_ko)}</span>{extra_left}
+            </div>
+            {right_div}
+        </div>
+        """
+    )
+
+
+def render_step3_sub_header(
+    title_ko: str,
+    dot_tone: str | None = "BLUE",
+    extra_left_html: str = "",
+    right_badge_html: str = "",
+) -> None:
+    """Render unified Level-2 (`17px`, `font-weight: 700`) STEP 03 subsection header."""
+    st.markdown(
+        build_step3_sub_header_html(
+            title_ko=title_ko,
+            dot_tone=dot_tone,
+            extra_left_html=extra_left_html,
+            right_badge_html=right_badge_html,
+        ),
+        unsafe_allow_html=True,
+    )
 
