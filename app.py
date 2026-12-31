@@ -108,7 +108,9 @@ from ui_styles import (
     render_major_step_header,
     render_status_badge_html,
     render_step3_sub_header,
+    render_symbol_html,
     strip_leading_status_emoji,
+    to_colorblind_safe_text,
 )
 from universe import build_universe, parse_custom_tickers
 from watchlist_store import (
@@ -202,18 +204,43 @@ def load_core_screener_data(
     return metrics_df, histories
 
 
-ACTION_SIGNAL_DISPLAY: dict[str, str] = {
-    ACTION_SIGNAL_LABELS["WARNING"]: "🔴 실적 하향 주의",
-    ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🟢 강력 분할매수 — 핵심 매수 구간",
-    ACTION_SIGNAL_LABELS["FIRST_BUY"]: "🔵 1차 분할매수 — 우량 주도주 눌림목",
-    ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]: "👀 저평가 우량 Top 5 — 목표 매수가 대기",
-    ACTION_SIGNAL_LABELS["HOLD"]: "⚪ 보유 · 관망",
+VIEW3_ACTION_SIGNAL_MAP: dict[str, str] = {
+    ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🔵 강력 분할매수 — 핵심 매수 구간",
+    ACTION_SIGNAL_LABELS["FIRST_BUY"]: "🩵 1차 분할매수 — 우량 주도주 눌림목",
+    ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]: "⚪ 저평가 우량 Top 5 — 목표 매수가 대기",
+    ACTION_SIGNAL_LABELS["HOLD"]: "⚪ 중립 · 보유",
+    ACTION_SIGNAL_LABELS["WARNING"]: "🟥 실적 하향 주의",
+}
+ACTION_SIGNAL_DISPLAY: dict[str, str] = dict(VIEW3_ACTION_SIGNAL_MAP)
+
+VIEW3_SELL_SIGNAL_MAP: dict[str, str] = {
+    "HOLD_KEEP_0": "⚪ 보유 유지 (0%)",
+    "SELL_MINOR_5_10": "🟧 소폭 익절 (5~10%)",
+    "SELL_TRIM_10_20": "🟧 분할 익절 (10~20%)",
+    "SELL_FUNDAMENTAL_EXIT": "🟥 실적 훼손 (50%+)",
 }
 
 
 def _display_signal(sig: Any) -> str:
     s = str(sig or "")
-    return ACTION_SIGNAL_DISPLAY.get(s, s)
+    if s in VIEW3_ACTION_SIGNAL_MAP:
+        return VIEW3_ACTION_SIGNAL_MAP[s]
+    if s in VIEW3_ACTION_SIGNAL_MAP.values():
+        return s
+    return to_colorblind_safe_text(s)
+
+
+def _display_sell_signal(code_or_label: Any) -> str:
+    s = str(code_or_label or "").strip()
+    if s in VIEW3_SELL_SIGNAL_MAP:
+        return VIEW3_SELL_SIGNAL_MAP[s]
+    if "실적 훼손" in s:
+        return VIEW3_SELL_SIGNAL_MAP["SELL_FUNDAMENTAL_EXIT"]
+    if "분할 익절" in s:
+        return VIEW3_SELL_SIGNAL_MAP["SELL_TRIM_10_20"]
+    if "소폭 익절" in s:
+        return VIEW3_SELL_SIGNAL_MAP["SELL_MINOR_5_10"]
+    return VIEW3_SELL_SIGNAL_MAP["HOLD_KEEP_0"]
 
 
 _MS_WRAP_KW: dict[str, Any] = (
@@ -236,7 +263,13 @@ def apply_view3_filters(
     if selected_sectors:
         out = out[out["Sector"].isin(selected_sectors)]
     if selected_signals:
-        out = out[out["Action_Signal"].isin(selected_signals)]
+        sig_map = globals().get("VIEW3_ACTION_SIGNAL_MAP") or {}
+        if sig_map:
+            norm_targets = {sig_map.get(str(s), str(s)) for s in selected_signals}
+            mapped_col = out["Action_Signal"].map(lambda x: sig_map.get(str(x), str(x)))
+            out = out[out["Action_Signal"].isin(selected_signals) | mapped_col.isin(norm_targets)]
+        else:
+            out = out[out["Action_Signal"].isin(selected_signals)]
     if only_watchlist or selected_index == "★ 관심종목":
         out = out[out["Ticker"].isin(persistent_wl or set())]
     elif selected_index == "🔍 수동 분석 티커":
@@ -565,7 +598,7 @@ with st.sidebar:
     if gemini_status["configured"]:
         gemini_line = f"🤖 Gemini 모델: `{gemini_status['primary_model']}` (고정)"
     else:
-        gemini_line = "🤖 Gemini 모델: 🔴 `GEMINI_API_KEY` 미설정"
+        gemini_line = "🤖 Gemini 모델: ⚪ `GEMINI_API_KEY` 미설정"
     wl_mode_short = "GitHub 동기화" if watchlist_sync_meta.get("sync_mode") == "github" else "로컬 저장"
     st.caption(
         f"📦 유니버스: **{len(scored_df)}개 종목** | ⭐ 관심종목({active_profile_label}): **{len(persistent_watchlist)}개** ({wl_mode_short})\n\n"
@@ -718,17 +751,93 @@ if tactical_action.startswith("BUY_STEP_"):
 else:
     _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
 
-_action_tone = str(tactical_details.get("action_color", "GREEN"))
-_badge_text = tactical_details.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지 (100%)")
-_strategy_pill_html = render_status_badge_html(_badge_text, tone=_action_tone, pill=True, size="lg")
-_strategy_badge_html = (
-    '<span class="banner-heading">🧭 오늘의 투자 전략</span>'
-    + _tip_html(
-        f'{_strategy_pill_html} <span style="font-size:0.86rem;opacity:0.75;margin-left:3px;">ⓘ</span>',
+def _resolve_banner_two_way_badges(m_dash: dict[str, Any]) -> tuple[str, str]:
+    """Build `(buy_stance_badge_html, market_sell_stance_badge_html)` for the top `🧭 오늘의 투자 전략` banner."""
+    m_stat = str(m_dash.get("macro_status", "GREEN")).upper()
+    t_act = str(m_dash.get("tactical_action", "NORMAL_HOLD")).upper()
+    td = m_dash.get("tactical_details") or {}
+    c_tier = str(m_dash.get("macro_caution_tier") or td.get("macro_caution_tier") or "NONE").upper()
+    bs_mode = str(m_dash.get("bottom_scout_mode") or td.get("bottom_scout_mode") or "NONE").upper()
+    oh_sub = str(m_dash.get("overheated_submode") or td.get("overheated_submode") or "NONE").upper()
+    p_scale = float(m_dash.get("position_scale", 1.0) or 0.0)
+    pct_i = int(round(p_scale * 100))
+
+    if t_act == "BOTTOM_SCOUT":
+        sub_ko = "전환 확인" if bs_mode == "CONFIRMED" else "선행 정찰"
+        buy_lbl, buy_tone, buy_shape = f"대바닥 {sub_ko} — 권장 매수 {pct_i}%", "PURPLE", "buy"
+    elif t_act == "LOCK_DEFENSE":
+        buy_lbl, buy_tone, buy_shape = "매수 위험 — 신규 매수 중단 0%", "BURGUNDY", "sell"
+    elif t_act.startswith("BUY_STEP_"):
+        stg = td.get("vix_buy_stage") or t_act.replace("BUY_STEP_", "")
+        buy_lbl, buy_tone, buy_shape = f"조정 분할매수 {stg}단계 — 권장 매수 {pct_i}%", "SKY", "buy"
+    elif t_act == "OVERHEATED_CAUTION":
+        if oh_sub == "RSI_LOCK" or pct_i <= 0:
+            buy_lbl, buy_tone, buy_shape = "단기 과열 주의(RSI 75+) — 추격 매수 보류 0%", "ORANGE", "sell"
+        else:
+            buy_lbl, buy_tone, buy_shape = f"옵션 SKEW 경계 — 목표가 종목만 {pct_i}%", "ORANGE", "sell"
+    else:
+        if m_stat == "YELLOW":
+            c_ko = "경미 주의" if c_tier == "MILD" else "복합 주의"
+            buy_lbl, buy_tone, buy_shape = f"{c_ko} 모드 — 권장 매수 {pct_i}%", "GOLD", "buy"
+        else:
+            buy_lbl, buy_tone, buy_shape = f"정상 순항 모드 — 권장 매수 {pct_i}%", "COBALT", "buy"
+
+    sell_mode = str(m_dash.get("market_sell_mode") or td.get("market_sell_mode") or "HOLD_0").upper()
+    sell_map: dict[str, tuple[str, str, str, str]] = {
+        "HOLD_0": (
+            "우량주 보유 유지 (0% 매도)",
+            "SLATE",
+            "hold",
+            "<b>시장 보유·매도 기조: 보유 유지 (0%)</b><br/>평시·조정 매집 구간에서는 지수 일괄 매도를 자제하고 저평가 우량주 보유를 유지합니다 (개별 과열·실적 훼손 종목만 종목 신호에 따라 예외 대응).",
+        ),
+        "TRIM_MINOR_5_10": (
+            "과열주만 5~10% 소폭 익절",
+            "ORANGE",
+            "sell",
+            "<b>시장 보유·매도 기조: 선별 소폭 익절 (5~10%)</b><br/>추세 과열·옵션 SKEW 경계 구간입니다. 저평가 우량주는 보유하고 고밸류·단기 급등 종목만 5~10% 이내 소폭 익절해 대기 현금을 충전합니다.",
+        ),
+        "TRIM_OVERHEAT_10_15": (
+            "급등·고밸류 10~15% 분할 익절",
+            "ORANGE",
+            "sell",
+            "<b>시장 보유·매도 기조: 단기 과열 익절 (10~15%)</b><br/>S&amp;P 500 RSI(14) 75 이상 극단 과열 구간입니다. 급등·고밸류 종목을 10~15% 분할 익절해 조정 대비 현금 버퍼를 확보합니다.",
+        ),
+        "DEFENSE_EARLY_10_15": (
+            "초입 방어 10~15% 축소",
+            "BURGUNDY",
+            "sell",
+            "<b>시장 보유·매도 기조: 하락 초입 선제 방어 (10~15%)</b><br/>1단계 매수 위험 진입 초입(S&amp;P 500 52주 낙폭 &gt; -12% &amp; 50일선 하회) 구간입니다. 추세 이탈·고밸류 종목을 10~15% 선제 축소합니다.",
+        ),
+        "PANIC_SELL_BLOCK_0": (
+            "투매권 패닉매도 금지 (0%)",
+            "SLATE",
+            "hold",
+            "<b>시장 보유·매도 기조: 바닥 손절 차단 (0% 매도)</b><br/>S&amp;P 500 52주 낙폭 -12% 이하 깊은 하락 구간입니다. 뒷북 패닉 손절을 차단(0% 매도)하고 바닥 전환을 대기합니다 (실적 훼손 종목만 반등 시 교체 검토).",
+        ),
+    }
+    s_lbl, s_tone, s_shape, s_tip = sell_map.get(sell_mode, sell_map["HOLD_0"])
+
+    buy_pill = render_status_badge_html(buy_lbl, tone=buy_tone, pill=True, size="lg", shape=buy_shape)
+    sell_pill = render_status_badge_html(s_lbl, tone=s_tone, pill=True, size="lg", shape=s_shape)
+    buy_tip_html = _tip_html(
+        f'{buy_pill} <span style="font-size:0.84rem;opacity:0.75;margin-left:2px;">ⓘ</span>',
         _stage_tip,
         align="left",
         down=True,
     )
+    sell_tip_html = _tip_html(
+        f'{sell_pill} <span style="font-size:0.84rem;opacity:0.75;margin-left:2px;">ⓘ</span>',
+        s_tip,
+        align="right",
+        down=True,
+    )
+    return buy_tip_html, sell_tip_html
+
+
+_buy_stance_html, _sell_stance_html = _resolve_banner_two_way_badges(macro_dash)
+_strategy_badge_html = (
+    '<span class="banner-heading">🧭 오늘의 투자 전략</span>'
+    f'<span class="banner-badges-wrap">{_buy_stance_html}{_sell_stance_html}</span>'
 )
 strategy_briefing: dict[str, str] = (
     macro_dash.get("strategy_briefing")
@@ -915,17 +1024,26 @@ def _render_macro_environment_zone() -> None:
         auto_expand_macro = bool((macro_status in ("RED", "YELLOW")) or is_overheated)
         header_badges = resolve_tier_header_badges(macro_dash)
         tier_pill_cls_map = {
-            "GREEN": "tier-pill-green",
-            "YELLOW": "tier-pill-yellow",
-            "RED": "tier-pill-red",
-            "BLUE": "tier-pill-blue",
+            "GREEN": "tier-pill-cobalt",
+            "COBALT": "tier-pill-cobalt",
+            "YELLOW": "tier-pill-gold",
+            "GOLD": "tier-pill-gold",
+            "RED": "tier-pill-burgundy",
+            "BURGUNDY": "tier-pill-burgundy",
+            "BLUE": "tier-pill-sky",
+            "SKY": "tier-pill-sky",
             "ORANGE": "tier-pill-orange",
             "PURPLE": "tier-pill-purple",
+            "SLATE": "tier-pill-slate",
+            "NEUTRAL": "tier-pill-slate",
         }
-        t1_pill_cls = tier_pill_cls_map.get(header_badges["tier1_badge_tone"], "tier-pill-green")
-        t2_pill_cls = tier_pill_cls_map.get(header_badges["tier2_badge_tone"], "tier-pill-green")
-        t1_clean_txt, _ = strip_leading_status_emoji(header_badges["tier1_header_badge"])
+        t1_tone_eff = header_badges["tier1_badge_tone"]
         t2_clean_txt, _ = strip_leading_status_emoji(header_badges["tier2_header_badge"])
+        t2_is_neutral_timing = ("타이밍 중립" in t2_clean_txt) or (tactical_action == "NORMAL_HOLD")
+        t2_tone_eff = "SLATE" if t2_is_neutral_timing else header_badges["tier2_badge_tone"]
+        t1_pill_cls = tier_pill_cls_map.get(t1_tone_eff, "tier-pill-cobalt")
+        t2_pill_cls = tier_pill_cls_map.get(t2_tone_eff, "tier-pill-slate")
+        t1_clean_txt, _ = strip_leading_status_emoji(header_badges["tier1_header_badge"])
         if header_badges["tier1_badge_tone"] == "GREEN":
             t1_tip_txt = "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 6개 지표 모두 안정 — 권장 기본 매수 비중 100%"
         elif header_badges["tier1_badge_tone"] == "YELLOW":
@@ -936,7 +1054,7 @@ def _render_macro_environment_zone() -> None:
         else:
             t1_tip_txt = "<b>1단계 거시경제 위험</b><br/>High Yield Spread·MOVE 위험 또는 그룹 B 위험 2개+ — 신규 매수 중단(대바닥 신호 시 60~100% 선별 개방)"
         t1_pill_html = _tip_html(
-            f'<span class="tier-pill {t1_pill_cls}">{render_dot_html(header_badges["tier1_badge_tone"])}<span>{_esc_tip(t1_clean_txt)}</span></span>',
+            f'<span class="tier-pill {t1_pill_cls}">{render_dot_html(t1_tone_eff)}<span>{_esc_tip(t1_clean_txt)}</span></span>',
             t1_tip_txt,
             align="right",
             bottom=True,
@@ -958,7 +1076,7 @@ def _render_macro_environment_zone() -> None:
             else ""
         )
         t2_pill_html = _tip_html(
-            f'<span class="tier-pill {t2_pill_cls}">{render_dot_html(header_badges["tier2_badge_tone"])}<span>{_esc_tip(t2_clean_txt)}</span></span>',
+            f'<span class="tier-pill {t2_pill_cls}">{render_dot_html(t2_tone_eff)}<span>{_esc_tip(t2_clean_txt)}</span></span>',
             f"<b>2단계 시장 타이밍 종합</b><br/>최상단 '오늘의 투자 전략' 5순위 의사결정 트리와 1:1 동기화된 현재 타이밍 상태입니다.<br/>현재 권장 매수 금액: <b>{_esc_tip(scale_label)}</b>",
             align="right",
             bottom=True,
@@ -1010,12 +1128,12 @@ def _render_macro_environment_zone() -> None:
 
 
 _STAGE5_BADGE_MAP: dict[str, tuple[str, str, str, str]] = {
-    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "GREEN", "펀더멘털 55/80점+ &amp; 핵심 매수 구간(200일선 하회·BB하단 %B≤0.20 또는 깊은 조정 후 단기 반등 확인) 도달"),
-    "FIRST_BUY": ("🔵 1차 분할매수(눌림목)", "stage5-blue", "BLUE", "펀더멘털 60/80점+ 초우량 주도주 눌림목(200일선 -3~+4% 지지 또는 단기 BB(20,2) %B≤0.20) — 권장 예산 절반 1차 진입"),
-    "QUALITY_WATCH": ("🔵 목표가 대기", "stage5-blue", "BLUE", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
-    "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-gray", "NEUTRAL", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
-    "OVERVALUED_HOT": ("🟠 고평가 · 과열 주의", "stage5-amber", "ORANGE", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간"),
-    "EARNINGS_WARNING": ("🔴 실적 하향 주의", "stage5-red", "RED", "매출 역성장·마진 하락·선행 EPS 하향 동반으로 매수 추천 제외"),
+    "STRONG_BUY": ("🔵 강력 분할매수", "stage5-cobalt", "COBALT", "펀더멘털 55/80점+ &amp; 핵심 매수 구간(200일선 하회·BB하단 %B≤0.20 또는 깊은 조정 후 단기 반등 확인) 도달"),
+    "FIRST_BUY": ("🩵 1차 분할매수 · 눌림목", "stage5-sky", "SKY", "펀더멘털 60/80점+ 초우량 주도주 눌림목(200일선 -3~+4% 지지 또는 단기 BB(20,2) %B≤0.20) — 권장 예산 절반 1차 진입"),
+    "QUALITY_WATCH": ("⚪ 목표가 대기", "stage5-slate", "SLATE", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
+    "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-slate", "SLATE", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
+    "OVERVALUED_HOT": ("🟧 고평가 · 과열 주의", "stage5-orange", "ORANGE", "5년 중앙값 대비 할증(≤-15% 할인), 평가상한 초과 고멀티플, 또는 단기 과열(BB%B ≥ 0.85) 구간"),
+    "EARNINGS_WARNING": ("🟥 실적 하향 주의", "stage5-burgundy", "BURGUNDY", "매출 역성장·마진 하락·선행 EPS 하향 동반으로 매수 추천 제외"),
 }
 
 
@@ -1099,7 +1217,7 @@ def _format_valuation_discount_status(
     cap_f = float(baseline_cap)
     if pd.notna(c_num) and float(c_num) > cap_f:
         cap_str = f"{cap_f:g}x"
-        return f"평가상한({cap_str}) 초과 · 고밸류", "txt-warn", True
+        return f"평가상한({cap_str}) 초과 고밸류", "txt-warn", True
 
     d_num = pd.to_numeric(pd.Series([raw_disc_pct]), errors="coerce").iloc[0]
     d_cls = (
@@ -1110,6 +1228,14 @@ def _format_valuation_discount_status(
     return f"할인 {_fmt_signed_pct(raw_disc_pct)}", d_cls, False
 
 
+_SELL_BADGE_UI_SPEC: dict[str, tuple[str, str, str]] = {
+    "HOLD_KEEP_0": ("보유 유지 0%", "SLATE", "hold"),
+    "SELL_MINOR_5_10": ("소폭 익절 5~10%", "ORANGE", "sell"),
+    "SELL_TRIM_10_20": ("분할 익절 10~20%", "ORANGE", "sell"),
+    "SELL_FUNDAMENTAL_EXIT": ("실적 훼손 50%+", "BURGUNDY", "sell"),
+}
+
+
 def _render_sell_signal_badge_html(
     row: pd.Series | dict[str, Any],
     macro_ctx: dict[str, Any] | None = None,
@@ -1117,21 +1243,22 @@ def _render_sell_signal_badge_html(
     align: str = "left",
     down: bool = False,
 ) -> str:
-    """Render 4-stage individual stock hold/sell verdict pill badge with rationale tooltip."""
-    if isinstance(rev_ctx, dict) or not row.get("Sell_Signal_Label"):
+    """Render colorblind-safe 4-stage individual stock hold/sell verdict pill badge (`○` / `■`) with rationale tooltip."""
+    if isinstance(rev_ctx, dict) or not row.get("Sell_Signal_Code"):
         sv = evaluate_stock_sell_signal(row, macro_dash=macro_ctx, rev_data=rev_ctx)
+        s_code = sv["Sell_Signal_Code"]
         s_lbl = sv["Sell_Signal_Label"]
         s_pct = sv["Sell_Pct_Guide"]
         s_rsn = sv["Sell_Reason"]
-        s_tone = sv["Sell_Signal_Tone"]
     else:
+        s_code = str(row.get("Sell_Signal_Code") or "HOLD_KEEP_0").strip().upper()
         s_lbl = str(row.get("Sell_Signal_Label") or "보유 유지 · 0% 매도")
         s_pct = str(row.get("Sell_Pct_Guide") or "0% 매도 · 보유 유지")
         s_rsn = str(row.get("Sell_Reason") or "실적 훼손 및 단기 과열 익절 기준 미해당")
-        s_tone = str(row.get("Sell_Signal_Tone") or "NEUTRAL")
 
-    pill_html = render_status_badge_html(f"매도판정 · {s_lbl}", tone=s_tone, pill=True, size="sm")
-    tip_body = f"<b>보유·매도 4단계 판정 ({_esc_tip(s_pct)})</b><br/>{_esc_tip(s_rsn)}"
+    short_lbl, ui_tone, ui_shape = _SELL_BADGE_UI_SPEC.get(s_code, _SELL_BADGE_UI_SPEC["HOLD_KEEP_0"])
+    pill_html = render_status_badge_html(short_lbl, tone=ui_tone, pill=True, size="sm", shape=ui_shape)
+    tip_body = f"<b>보유·매도 4단계 판정 ({_esc_tip(s_lbl)} · {_esc_tip(s_pct)})</b><br/>{_esc_tip(s_rsn)}"
     return _tip_html(pill_html, tip_body, align=align, down=down)
 
 
@@ -1238,24 +1365,32 @@ def _build_stock_card_metrics_html(
         f"""
         <div class="pick-metric-grid">
             <div class="pick-metric-cell">
-                <span class="pick-m-lbl">현재 주가</span>
-                <span class="pick-m-val">{_fmt_num(row.get('Close'), prefix='$')}</span>
+                <div>
+                    <span class="pick-m-lbl">현재 주가</span>
+                    <span class="pick-m-val">{_fmt_num(row.get('Close'), prefix='$')}</span>
+                </div>
                 <span class="pick-m-sub {ytd_cls}">YTD {_fmt_signed_pct(ytd_raw)}</span>
             </div>
             <div class="pick-metric-cell">
-                <span class="pick-m-lbl">차트 위치</span>
-                <span class="pick-m-val">200일선 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))}</span>
+                <div>
+                    <span class="pick-m-lbl">차트 위치</span>
+                    <span class="pick-m-val">200일선 {_fmt_signed_pct(row.get('SMA_200_diff_pct'))}</span>
+                </div>
                 <span class="pick-m-sub">볼린저(%B) {_fmt_num(row.get('BB40_pct_b'), decimals=2)}</span>
             </div>
             <div class="pick-metric-cell">
-                <span class="pick-m-lbl">{pri_lbl_html}</span>
-                <span class="pick-m-val">{pri_curr_txt}</span>
-                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {pri_med_txt}</span> · <b class="{pri_disc_cls} nw-tok">{_esc_tip(pri_disc_txt)}</b></span>
+                <div>
+                    <span class="pick-m-lbl">{pri_lbl_html}</span>
+                    <span class="pick-m-val">{pri_curr_txt}</span>
+                </div>
+                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {pri_med_txt} ·</span> <b class="{pri_disc_cls} nw-tok">{_esc_tip(pri_disc_txt)}</b></span>
             </div>
             <div class="pick-metric-cell">
-                <span class="pick-m-lbl">{sec_lbl_html}</span>
-                <span class="pick-m-val">{sec_curr_txt}</span>
-                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {sec_med_txt}</span> · <b class="{sec_disc_cls} nw-tok">{_esc_tip(sec_disc_txt)}</b></span>
+                <div>
+                    <span class="pick-m-lbl">{sec_lbl_html}</span>
+                    <span class="pick-m-val">{sec_curr_txt}</span>
+                </div>
+                <span class="pick-m-sub"><span class="nw-tok">5Y 중앙 {sec_med_txt} ·</span> <b class="{sec_disc_cls} nw-tok">{_esc_tip(sec_disc_txt)}</b></span>
             </div>
         </div>
         <div class="target-box">
@@ -1280,8 +1415,8 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
         extra_card_badge = _render_sell_signal_badge_html(row, macro_ctx=macro_dash, align="left")
     elif str(row.get("Action_Signal", "")) == ACTION_SIGNAL_LABELS["FIRST_BUY"]:
         extra_card_badge = _tip_html(
-            render_status_badge_html("권장 예산의 50% · 1차 진입", tone="BLUE", pill=True, size="sm"),
-            "<b>1차 분할매수(눌림목)</b><br/>200일선 지지(-3~+4%) 또는 단기 과매도(BB20 %B≤0.20) 구간이므로 권장 예산의 절반 규모로 1차 진입 후 추가 조정 시 비중을 확대합니다.",
+            render_status_badge_html("권장 예산 절반(50%) 1차 진입", tone="SKY", pill=True, size="sm", shape="buy"),
+            "<b>1차 분할매수 · 눌림목</b><br/>200일선 지지(-3~+4%) 또는 단기 과매도(BB20 %B≤0.20) 구간이므로 권장 예산의 절반 규모로 1차 진입 후 추가 조정 시 비중을 확대합니다.",
             align="left",
         )
     header_left_html, metrics_and_target_html = _build_stock_card_metrics_html(
@@ -1546,13 +1681,13 @@ if active_view == "시그널 보드":
     sb_conc_info = detect_sector_concentration(active_buys_df, min_total=3, min_same_sector=3)
     sb_conc_badge_html = _render_sector_conc_badge_html(sb_conc_info, align="right")
     render_step3_sub_header(
-        f"분할매수 추천 후보 — 강력 분할매수 {len(strong_buys_df)} · 1차 분할매수(눌림목) {len(first_buys_df)} (총 {len(active_buys_df)}종목)",
-        dot_tone="GREEN",
+        f"분할매수 추천 후보 — 핵심 타점 & 주도주 눌림목 (총 {len(active_buys_df)}종목)",
+        dot_tone="COBALT",
         right_badge_html=sb_conc_badge_html,
     )
     st.caption(
-        "선정 기준: **강력 분할매수**(기본가치 55/80점+ & 200일선 하회·BB(40,2) %B ≤ 0.20 또는 깊은 조정 후 단기 반등 확인) · "
-        "**1차 분할매수(눌림목)**(기본가치 60/80점+ 초우량 주도주 & 200일선 -3~+4% 지지 또는 단기 BB(20,2) %B ≤ 0.20 — 권장 예산 절반 1차 진입)"
+        f"구성: **강력 분할매수 {len(strong_buys_df)}종목**(기본가치 55/80점+ & 200일선 하회·BB(40,2) %B ≤ 0.20 또는 깊은 조정 후 단기 반등 확인) · "
+        f"**1차 분할매수 · 눌림목 {len(first_buys_df)}종목**(기본가치 60/80점+ 초우량 주도주 & 200일선 -3~+4% 지지 또는 단기 BB(20,2) %B ≤ 0.20 — 권장 예산 절반 1차 진입)"
     )
 
     if active_buys_df.empty:
@@ -1579,7 +1714,7 @@ if active_view == "시그널 보드":
     top5_conc_badge_html = _render_sector_conc_badge_html(top5_conc_info, align="right")
     render_step3_sub_header(
         "상시 저평가 우량주 Top 5 — 목표 매수가 대기",
-        dot_tone="BLUE",
+        dot_tone="SLATE",
         right_badge_html=top5_conc_badge_html,
     )
     top5_cap_col, top5_tog_col = st.columns([2.45, 1.15], vertical_alignment="center")
@@ -1630,7 +1765,7 @@ if active_view == "시그널 보드":
         dict.fromkeys([*scored_df["Ticker"].astype(str).tolist(), *persistent_watchlist])
     )
     editor_label_map: dict[str, str] = {
-        str(r["Ticker"]): f"{r['Ticker']} — {r.get('Company', r['Ticker'])} (#{int(r['Rank'])}위 · {float(r['Total_Score']):.1f}점)"
+        str(r["Ticker"]): f"{r['Ticker']} — {r.get('Company', r['Ticker'])} ({int(r['Rank'])}위 · {float(r['Total_Score']):.1f}점)"
         for _, r in scored_df.iterrows()
     }
     _wl_ms_key = f"wl_quick_editor_ms_{active_profile_id}"
@@ -1691,7 +1826,7 @@ if active_view == "시그널 보드":
     )
 
     if not warnings_df.empty:
-        with st.expander(f"🔴 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
+        with st.expander(f"🟥 실적 하향 주의 종목 ({len(warnings_df)}개 — 밸류에이션 무관 추천 제외)", expanded=False):
             st.dataframe(
                 warnings_df[
                     ["Ticker", "Company", "Sector", "Total_Score", "Rev_YoY_Pct", "OM_YoY_Diff_Pct", "EPS_Next_Y_Pct", "Warning_Reason"]
@@ -1745,7 +1880,9 @@ elif active_view == "밸류·마진 비교":
         ACTION_SIGNAL_LABELS["HOLD"],
         ACTION_SIGNAL_LABELS["WARNING"],
     ]
-    present_signals = [s for s in all_signals if s in set(scored_df["Action_Signal"])]
+    present_signal_labels = [
+        VIEW3_ACTION_SIGNAL_MAP[s] for s in all_signals if s in set(scored_df["Action_Signal"])
+    ]
 
     # Sanitize existing widget session state so invalid/stale items never cause errors
     if "vm_sector_multiselect" in st.session_state:
@@ -1754,7 +1891,9 @@ elif active_view == "밸류·마진 비교":
         ]
     if "vm_signal_multiselect" in st.session_state:
         st.session_state["vm_signal_multiselect"] = [
-            s for s in (st.session_state.get("vm_signal_multiselect") or []) if s in set(present_signals)
+            VIEW3_ACTION_SIGNAL_MAP.get(s, s)
+            for s in (st.session_state.get("vm_signal_multiselect") or [])
+            if VIEW3_ACTION_SIGNAL_MAP.get(s, s) in set(present_signal_labels)
         ]
 
     with st.container(key="vm_filter_bar"):
@@ -1780,10 +1919,9 @@ elif active_view == "밸류·마진 비교":
         with f_col3:
             sel_signals = st.multiselect(
                 "투자 신호 필터",
-                options=present_signals,
+                options=present_signal_labels,
                 default=[],
                 key="vm_signal_multiselect",
-                format_func=_display_signal,
                 placeholder="전체",
                 help="비워두면 전체 투자 신호가 표시되며, 특정 신호만 선택해 필터링할 수 있습니다.",
                 **_MS_WRAP_KW,
@@ -1854,8 +1992,8 @@ elif active_view == "밸류·마진 비교":
         _render_html(
             '<div class="vm-table-guide">'
             '<b>표 좌측 체크박스(행) 클릭 시 02 종목 상세로 이동</b> &nbsp;·&nbsp; '
-            '색상 범례: 초록(Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% · 5Y PER 괴리율 음수 실질 저평가, 금융주는 ROE·Profit 기준) · '
-            '코랄(마진 부진 / 5Y PER 할증 +15% 이상)'
+            '색상 범례: <b>코발트 블루</b>(건전 마진 Gross ≥ 40% · Op ≥ 20% · Profit ≥ 10% 및 5Y PER 괴리율 음수 역사적 저평가, 금융주는 ROE·Profit 기준) vs '
+            '<b>앰버 오렌지</b>(마진 기준 미달 / 5Y PER 할증 +15% 이상 · 초고멀티플 주의)'
             '</div>'
         )
         vm_df = filtered_df.copy().reset_index(drop=True)
@@ -1892,10 +2030,10 @@ elif active_view == "밸류·마진 비교":
             is_fin = (meta_tracks[pos] == "Financial") if isinstance(pos, int) and 0 <= pos < len(meta_tracks) else False
             roe_v = meta_roes[pos] if isinstance(pos, int) and 0 <= pos < len(meta_roes) else np.nan
 
-            emerald = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
-            coral = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+            cobalt_good = "background-color: rgba(59, 130, 246, 0.22); font-weight: 700;"
+            amber_warn = "background-color: rgba(234, 88, 12, 0.22); font-weight: 600;"
 
-            # 5Y PER 괴리율(%): negative = cheaper than 5Y median (emerald), EXCEPT high-multiple illusion (PER > 45x & Fwd PER > 35x)
+            # 5Y PER 괴리율(%): negative = cheaper than 5Y median (Cobalt Blue), EXCEPT high-multiple illusion (PER > 45x & Fwd PER > 35x)
             if "5Y PER 괴리율(%)" in cols:
                 v = pd.to_numeric(row_vals["5Y PER 괴리율(%)"], errors="coerce")
                 curr_pe_cell = pd.to_numeric(row_vals.get("PER"), errors="coerce")
@@ -1909,9 +2047,9 @@ elif active_view == "밸류·마진 비교":
                 i = cols.index("5Y PER 괴리율(%)")
                 if pd.notna(v):
                     if float(v) < 0.0 and not is_high_mult_illusion:
-                        styles[i] = emerald
+                        styles[i] = cobalt_good
                     elif float(v) >= 15.0:
-                        styles[i] = coral
+                        styles[i] = amber_warn
 
             if not is_fin:
                 for col_nm, good_thr, bad_thr in (
@@ -1924,18 +2062,18 @@ elif active_view == "밸류·마진 비교":
                         i = cols.index(col_nm)
                         if pd.notna(v):
                             if float(v) >= good_thr:
-                                styles[i] = emerald
+                                styles[i] = cobalt_good
                             elif float(v) < bad_thr:
-                                styles[i] = coral
+                                styles[i] = amber_warn
             else:
                 if "Profit Margin(%)" in cols:
                     v = pd.to_numeric(row_vals["Profit Margin(%)"], errors="coerce")
                     i = cols.index("Profit Margin(%)")
                     if pd.notna(v):
                         if float(v) >= 15.0 or (float(v) >= 10.0 and pd.notna(roe_v) and float(roe_v) >= 12.0):
-                            styles[i] = emerald
+                            styles[i] = cobalt_good
                         elif float(v) < 10.0 or (pd.notna(roe_v) and float(roe_v) < 8.0):
-                            styles[i] = coral
+                            styles[i] = amber_warn
             return styles
 
         vm_styled = vm_display.style.apply(_style_vm_row, axis=1)
@@ -1954,8 +2092,8 @@ elif active_view == "밸류·마진 비교":
         _render_html(
             '<div class="vm-table-guide">'
             '<b>표 좌측 체크박스(행) 클릭 시 02 종목 상세로 이동</b> &nbsp;·&nbsp; '
-            '색상 범례: 초록(총점 80+ / 강력 분할매수 / 실질 할인 +15% 이상) · '
-            '파랑(상시 Top 5 / 200일선 하회) · 코랄(총점 45 미만 / 주의 / 할증 -15% 이하)'
+            '색상 범례: <b>코발트·스카이 블루</b>(총점 65·80+ / 분할매수 / 실질 할인 +15% 이상 · 200일선 하회) vs '
+            '<b>앰버 오렌지·버건디</b>(총점 45 미만 / 5Y 할증 -15% 이하 / 고밸류 익절 · 실적 훼손 주의)'
             '</div>'
         )
         sb_src_df = filtered_df.copy().reset_index(drop=True)
@@ -1993,6 +2131,10 @@ elif active_view == "밸류·마진 비교":
             "Rev_YoY_Pct",
         ]
         view_df = sb_src_df[[c for c in board_cols if c in sb_src_df.columns]].copy()
+        if "Sell_Signal_Code" in sb_src_df.columns:
+            view_df["Sell_Signal_Label"] = sb_src_df["Sell_Signal_Code"].map(_display_sell_signal)
+        elif "Sell_Signal_Label" in view_df.columns:
+            view_df["Sell_Signal_Label"] = view_df["Sell_Signal_Label"].map(_display_sell_signal)
         if "Ticker" in view_df.columns:
             view_df["Ticker"] = view_df["Ticker"].astype(str).map(
                 lambda t: f"★ {t}" if t in persistent_wl_set else t
@@ -2004,13 +2146,21 @@ elif active_view == "밸류·마진 비교":
         def _style_signal(val: Any) -> str:
             s = str(val)
             if "강력 분할매수" in s:
-                return "background-color: rgba(16, 185, 129, 0.22); font-weight: 700;"
+                return "background-color: rgba(59, 130, 246, 0.24); font-weight: 700;"
             if "1차 분할매수" in s:
-                return "background-color: rgba(59, 130, 246, 0.22); font-weight: 700;"
+                return "background-color: rgba(2, 132, 199, 0.18); font-weight: 700;"
             if "Top 5" in s:
-                return "background-color: rgba(59, 130, 246, 0.16); font-weight: 700;"
-            if "주의" in s:
-                return "background-color: rgba(244, 63, 94, 0.20); font-weight: 700;"
+                return "background-color: rgba(100, 116, 139, 0.14); font-weight: 700;"
+            if "실적 하향 주의" in s:
+                return "background-color: rgba(136, 19, 55, 0.20); font-weight: 700;"
+            return ""
+
+        def _style_sell_signal(val: Any) -> str:
+            s = str(val)
+            if "실적 훼손" in s:
+                return "background-color: rgba(136, 19, 55, 0.22); font-weight: 700;"
+            if "분할 익절" in s or "소폭 익절" in s:
+                return "background-color: rgba(234, 88, 12, 0.22); font-weight: 700;"
             return ""
 
         def _style_total_score(val: Any) -> str:
@@ -2018,11 +2168,11 @@ elif active_view == "밸류·마진 비교":
                 return ""
             v = float(val)
             if v >= 80:
-                return "background-color: rgba(16, 185, 129, 0.24); font-weight: 700;"
+                return "background-color: rgba(59, 130, 246, 0.24); font-weight: 700;"
             if v >= 65:
-                return "background-color: rgba(16, 185, 129, 0.12); font-weight: 600;"
+                return "background-color: rgba(2, 132, 199, 0.14); font-weight: 600;"
             if v < 45:
-                return "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+                return "background-color: rgba(234, 88, 12, 0.20); font-weight: 600;"
             return ""
 
         def _style_sb_discounts(row_vals: pd.Series) -> list[str]:
@@ -2038,27 +2188,28 @@ elif active_view == "밸류·마진 비교":
                 i = cols.index("PER_5Y_Discount_Pct")
                 if pd.notna(v):
                     if float(v) >= 15.0 and not (pd.notna(curr_pe_r) and float(curr_pe_r) > pe_cap_r):
-                        styles[i] = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
-                    elif float(v) <= -15.0:
-                        styles[i] = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+                        styles[i] = "background-color: rgba(59, 130, 246, 0.22); font-weight: 700;"
+                    elif float(v) <= -15.0 or (pd.notna(curr_pe_r) and float(curr_pe_r) > pe_cap_r):
+                        styles[i] = "background-color: rgba(234, 88, 12, 0.20); font-weight: 600;"
 
             if "EV_EBITDA_5Y_Discount_Pct" in cols:
                 v = pd.to_numeric(row_vals["EV_EBITDA_5Y_Discount_Pct"], errors="coerce")
                 i = cols.index("EV_EBITDA_5Y_Discount_Pct")
                 if pd.notna(v):
                     if float(v) >= 15.0 and not (pd.notna(curr_ev_r) and float(curr_ev_r) > VALUATION_BASELINE_CAP_STD_EV_EBITDA):
-                        styles[i] = "background-color: rgba(16, 185, 129, 0.20); font-weight: 700;"
-                    elif float(v) <= -15.0:
-                        styles[i] = "background-color: rgba(244, 63, 94, 0.18); font-weight: 600;"
+                        styles[i] = "background-color: rgba(59, 130, 246, 0.22); font-weight: 700;"
+                    elif float(v) <= -15.0 or (pd.notna(curr_ev_r) and float(curr_ev_r) > VALUATION_BASELINE_CAP_STD_EV_EBITDA):
+                        styles[i] = "background-color: rgba(234, 88, 12, 0.20); font-weight: 600;"
             return styles
 
         def _style_sma_diff(val: Any) -> str:
             if pd.isna(val):
                 return ""
-            return "background-color: rgba(59, 130, 246, 0.16); font-weight: 600;" if float(val) < 0 else ""
+            return "background-color: rgba(2, 132, 199, 0.16); font-weight: 600;" if float(val) < 0 else ""
 
         styled_board = (
             view_df.style.map(_style_signal, subset=["Action_Signal"])
+            .map(_style_sell_signal, subset=["Sell_Signal_Label"])
             .map(_style_total_score, subset=["Total_Score"])
             .apply(_style_sb_discounts, axis=1)
             .map(_style_sma_diff, subset=["SMA_200_diff_pct"])
@@ -2158,10 +2309,10 @@ else:
     option_labels: dict[str, str] = {}
     for _, r in scored_df.iterrows():
         _b_code = str(r.get("Bento_Bucket") or classify_bento_bucket(r))
-        _b_lbl_clean, _ = strip_leading_status_emoji(_STAGE5_BADGE_MAP.get(_b_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])[0])
+        _b_lbl_shape = to_colorblind_safe_text(_STAGE5_BADGE_MAP.get(_b_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])[0])
         _star_pfx = "★ " if r["Ticker"] in persistent_wl_set else ""
         option_labels[r["Ticker"]] = (
-            f"{_star_pfx}{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 · {_b_lbl_clean})"
+            f"{_star_pfx}{r['Ticker']} — {r['Company']} ({int(r['Rank'])}위 · {r['Total_Score']:.1f}점 · {_b_lbl_shape})"
         )
 
     is_expand_all = bool(st.session_state.get("detail_expand_all", False))
@@ -2248,8 +2399,8 @@ else:
         ytd_v = sel_row.get("Display_YTD_Pct")
 
     exp1_title = (
-        f"01 종합 판단  ｜  종합 {float(sel_row['Total_Score']):.1f}점 (#{int(sel_row['Rank'])}위) · "
-        f"{st5_lbl_sel} · 현재가 {_fmt_num(sel_row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(ytd_v)}){zw_suffix}"
+        f"01 종합 판단  ｜  종합 {float(sel_row['Total_Score']):.1f}점 ({int(sel_row['Rank'])}위) · "
+        f"{to_colorblind_safe_text(st5_lbl_sel)} · 현재가 {_fmt_num(sel_row.get('Close'), prefix='$')} (YTD {_fmt_signed_pct(ytd_v)}){zw_suffix}"
     )
     if is_fin_sel:
         _exp2_pbr_txt, _, _ = _format_valuation_discount_status(
@@ -2287,7 +2438,7 @@ else:
             f"(YoY {_fmt_signed_pct(sel_row.get('FCF_YoY_Pct'))}){zw_suffix}"
         )
 
-    _exp3_badge_plain = str(sel_short_timing.get("verdict_badge", "⚪ 중립 · 대기")).replace("⛔", "🔴").replace("⚠️", "🔴")
+    _exp3_badge_plain = to_colorblind_safe_text(sel_short_timing.get("verdict_badge", "⚪ 중립 · 대기"))
     exp3_title = (
         f"03 차트·단기시점  ｜  200일선 {_fmt_signed_pct(sel_row.get('SMA_200_diff_pct'))} · "
         f"볼린저 %B {_fmt_num(sel_row.get('BB40_pct_b'), decimals=2)} · "
@@ -2302,13 +2453,20 @@ else:
     active_v_pre = v90_obj if active_rev_win_pre == "90일 기준" else v30_obj
 
     _fy_periods = cons_data.get("periods") or []
+    _fy1_period_item = next(
+        (p for p in _fy_periods if p.get("period") == "FY1" or p.get("period_key") == "0y"),
+        None,
+    )
     _best_fy = next((p for p in reversed(_fy_periods) if p.get("implied_price") is not None), None)
     if _best_fy and cons_data.get("can_estimate_price"):
         _fy_up = f" ({_fmt_signed_pct(_best_fy.get('upside_pct'))})" if _best_fy.get("upside_pct") is not None else ""
         _target_1line = f"{_best_fy.get('label', 'FY2')} 예상주가 ${_best_fy['implied_price']:,.2f}{_fy_up}"
     else:
         _target_1line = "예상주가 산출 보류"
-    _rev_1line = str(active_v_pre.get("label") or v30_obj.get("label") or "컨센서스 점검")
+    _rev_1line_raw = str(active_v_pre.get("label") or v30_obj.get("label") or "컨센서스 점검")
+    _rev_1line = to_colorblind_safe_text(_rev_1line_raw)
+    if "상향" in _rev_1line and _rev_1line.startswith("🔵"):
+        _rev_1line = "🩵" + _rev_1line[len("🔵") :]
     exp5_title = f"05 미래 실적·전망  ｜  {_target_1line} · {_rev_1line}{zw_suffix}"
 
     if news_items:
@@ -2376,12 +2534,12 @@ else:
             )
 
             gauge_defs = [
-                ("EARNINGS_WARNING", "실적하향주의", "pg-seg-red", "매출 역성장·마진 하락·선행 EPS 하향이 동반된 추천 제외 구간", "left"),
-                ("OVERVALUED_HOT", "고평가·과열", "pg-seg-orange", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간", "center"),
-                ("NEUTRAL_HOLD", "중립·보유", "pg-seg-gray", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간", "center"),
-                ("QUALITY_WATCH", "목표가 대기", "pg-seg-blue", "펀더멘털 55/80점 이상 우수·저평가이나 목표 매수가 미도달 구간", "center"),
-                ("FIRST_BUY", "1차 매수(눌림)", "pg-seg-blue", "펀더멘털 60/80점 이상 초우량 주도주 눌림목(200일선 -3~+4% 또는 단기 BB20 %B≤0.20) — 권장 예산 절반 1차 진입", "center"),
-                ("STRONG_BUY", "강력 분할매수", "pg-seg-green", "펀더멘털 55/80점 이상 &amp; 핵심 매수 구간(200일선 하회·BB40 %B≤0.20 또는 깊은 조정 후 반등 확인) 도달", "right"),
+                ("EARNINGS_WARNING", "실적하향주의", "pg-seg-burgundy", "매출 역성장·마진 하락·선행 EPS 하향이 동반된 추천 제외 구간", "left"),
+                ("OVERVALUED_HOT", "고평가·과열", "pg-seg-orange", "5년 중앙값 대비 할증(≤-15% 할인), 평가상한 초과, 또는 단기 과열(BB%B ≥ 0.85) 구간", "center"),
+                ("NEUTRAL_HOLD", "중립·보유", "pg-seg-slate", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간", "center"),
+                ("QUALITY_WATCH", "목표가 대기", "pg-seg-slate", "펀더멘털 55/80점 이상 우수·저평가이나 목표 매수가 미도달 구간", "center"),
+                ("FIRST_BUY", "1차 매수(눌림)", "pg-seg-sky", "펀더멘털 60/80점 이상 초우량 주도주 눌림목(200일선 -3~+4% 또는 단기 BB20 %B≤0.20) — 권장 예산 절반 1차 진입", "center"),
+                ("STRONG_BUY", "강력 분할매수", "pg-seg-cobalt", "펀더멘털 55/80점 이상 &amp; 핵심 매수 구간(200일선 하회·BB40 %B≤0.20 또는 깊은 조정 후 반등 확인) 도달", "right"),
             ]
             gauge_segs_html = ""
             for g_key, g_lbl, g_cls, g_tip, g_align in gauge_defs:
@@ -2392,19 +2550,19 @@ else:
             if is_buy_locked:
                 det_alloc_pill = (
                     f'<div class="det-budget-pill det-budget-lock">'
-                    f'{render_dot_html("RED", size="sm")}<span>신규 매수 중단 구간 · 권장 예산 평소 예산의 0%</span>'
+                    f'{render_symbol_html("BURGUNDY", size="sm", shape="sell")}<span>신규 매수 중단 · 목표 매수가 도달 시 권장 예산 · 평소 예산의 0%</span>'
                     f'</div>'
                 )
             elif is_overheated_lock:
                 det_alloc_pill = (
                     f'<div class="det-budget-pill det-budget-warn">'
-                    f'{render_dot_html("ORANGE", size="sm")}<span>단기 과열(RSI 75+) · 권장 예산 평소 예산의 0%</span>'
+                    f'{render_symbol_html("ORANGE", size="sm", shape="sell")}<span>단기 과열(RSI 75+) · 목표 매수가 도달 시 권장 예산 · 평소 예산의 0%</span>'
                     f'</div>'
                 )
             elif is_skew_partial:
                 det_alloc_pill = (
                     f'<div class="det-budget-pill det-budget-warn">'
-                    f'{render_dot_html("ORANGE", size="sm")}<span>옵션 SKEW 경계 · 목표 매수가 도달 시 권장 예산 · 평소 예산의 {scale_pct_int}%</span>'
+                    f'{render_symbol_html("ORANGE", size="sm", shape="sell")}<span>옵션 SKEW 경계 · 목표 매수가 도달 시 권장 예산 · 평소 예산의 {scale_pct_int}%</span>'
                     f'</div>'
                 )
             else:
@@ -2451,13 +2609,13 @@ else:
                             </div>
                             <div class="det-meta-badges">
                                 {_render_stage5_pill_html(st5_lbl_sel, st5_cls_sel, st5_tone_sel, margin_zero=True)}
-                                {sel_sell_badge_html}
                                 {sel_idio_badge_html}
                                 <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
                                 <span class="det-tag">{track_kr}</span>
                                 {sel_top5_tag}
                             </div>
                             {det_alloc_pill}
+                            <div class="det-sell-row">{sel_sell_badge_html}<span>{_esc_tip(sel_sell_live.get('Sell_Reason', ''))}</span></div>
                         </div>
                         """
                     )
@@ -2491,7 +2649,7 @@ else:
                     f"""
                     <div class="snap-grid-4">{tile_price}{tile_mcap}{tile_52w}{tile_vs}</div>
                     <div class="pos-gauge-wrap">
-                        <div class="pos-gauge-lbl">5단계 투자 위치 게이지</div>
+                        <div class="pos-gauge-lbl">6단계 종목 위치 게이지</div>
                         <div class="pos-gauge-bar">{gauge_segs_html}</div>
                     </div>
                     <div class="{comm_cls}">
@@ -2545,6 +2703,9 @@ else:
             q_bar_w = min(100.0, (q_val / sel_q_max * 100.0) if sel_q_max > 0 else 0.0)
             v_bar_w = min(100.0, (v_val / sel_v_max * 100.0) if sel_v_max > 0 else 0.0)
             t_bar_w = min(100.0, (t_val / sel_t_max * 100.0) if sel_t_max > 0 else 0.0)
+            q_cat_cls = "bd-fill-hi" if q_bar_w >= 70.0 else ("bd-fill-mid" if q_bar_w >= 40.0 else "bd-fill-low")
+            v_cat_cls = "bd-fill-hi" if v_bar_w >= 70.0 else ("bd-fill-mid" if v_bar_w >= 40.0 else "bd-fill-low")
+            t_cat_cls = "bd-fill-hi" if t_bar_w >= 70.0 else ("bd-fill-mid" if t_bar_w >= 40.0 else "bd-fill-low")
 
             _render_html(
                 f"""
@@ -2556,24 +2717,30 @@ else:
                     {sel_regime_banner_html}
                     <div class="cat-bar-grid">
                         <div class="cat-bar-card">
-                            <span class="cat-bar-lbl">우량도</span>
-                            <div class="cat-bar-val-row">
+                            <div class="cat-bar-top-row">
+                                <span class="cat-bar-lbl">우량도</span>
                                 <span class="cat-bar-pts uv-num">{q_val:.1f}/{sel_q_max_s}</span>
-                                <div class="bd-track"><div class="bd-fill bd-fill-q" style="width:{q_bar_w:.1f}%;"></div></div>
+                            </div>
+                            <div class="cat-bar-val-row">
+                                <div class="bd-track"><div class="bd-fill {q_cat_cls}" style="width:{q_bar_w:.1f}%;"></div></div>
                             </div>
                         </div>
                         <div class="cat-bar-card">
-                            <span class="cat-bar-lbl">저평가도</span>
-                            <div class="cat-bar-val-row">
+                            <div class="cat-bar-top-row">
+                                <span class="cat-bar-lbl">저평가도</span>
                                 <span class="cat-bar-pts uv-num">{v_val:.1f}/{sel_v_max_s}</span>
-                                <div class="bd-track"><div class="bd-fill bd-fill-v" style="width:{v_bar_w:.1f}%;"></div></div>
+                            </div>
+                            <div class="cat-bar-val-row">
+                                <div class="bd-track"><div class="bd-fill {v_cat_cls}" style="width:{v_bar_w:.1f}%;"></div></div>
                             </div>
                         </div>
                         <div class="cat-bar-card">
-                            <span class="cat-bar-lbl">목표가 근접도</span>
-                            <div class="cat-bar-val-row">
+                            <div class="cat-bar-top-row">
+                                <span class="cat-bar-lbl">목표가 근접도</span>
                                 <span class="cat-bar-pts uv-num">{t_val:.1f}/{sel_t_max_s}</span>
-                                <div class="bd-track"><div class="bd-fill bd-fill-t" style="width:{t_bar_w:.1f}%;"></div></div>
+                            </div>
+                            <div class="cat-bar-val-row">
+                                <div class="bd-track"><div class="bd-fill {t_cat_cls}" style="width:{t_bar_w:.1f}%;"></div></div>
                             </div>
                         </div>
                     </div>
@@ -2858,28 +3025,28 @@ else:
         if _s2_pe_over and _s2_sec_over:
             s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 평가상한 초과 고밸류 구간:</b> 과거 5년 중앙값보다 낮더라도 현재 PER과 {sec_mult_name} 모두 절대 평가 기준 상한을 초과한 고멀티플 구간이므로 목표 매수가 대기가 유리합니다.'
         elif pd.notna(p_d) and pd.notna(s_d) and p_d >= 10.0 and s_d >= 10.0:
-            s2_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(빨간 파선) 아래로 충분히 내려온 역사적 할인 구간입니다.'
+            s2_verdict = f'{render_dot_html("COBALT", size="sm")} <b>현재 진단 — 뚜렷한 역사적 저평가:</b> PER과 {sec_mult_name} 모두 5년 장기 중앙값(버건디 파선) 아래로 충분히 내려온 역사적 할인 구간입니다.'
         elif (pd.notna(p_d) and p_d > 0) or (pd.notna(s_d) and s_d > 0):
-            s2_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 평가 기준선 아래에 위치해 밸류에이션 부담이 완화된 상태입니다.'
+            s2_verdict = f'{render_dot_html("SKY", size="sm")} <b>현재 진단 — 부분 할인 구간:</b> 최소 1개 핵심 배수가 평가 기준선 아래에 위치해 밸류에이션 부담이 완화된 상태입니다.'
         elif (pd.notna(p_d) and p_d <= -15.0) and (pd.notna(s_d) and s_d <= -15.0):
             s2_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 역사적 프리미엄 구간:</b> 배수 선이 기준선보다 상당히 위에 있어 성장 기대감이 선반영된 상태이므로 목표 매수가까지 분할 대기가 유리합니다.'
         else:
-            s2_verdict = f'{render_dot_html("NEUTRAL", size="sm")} <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다.'
+            s2_verdict = f'{render_dot_html("SLATE", size="sm")} <b>현재 진단 — 역사적 평균 부근:</b> 5년 중앙값 밴드 인근의 적정 멀티플 구간에서 거래 중입니다.'
 
         st.markdown("#### ② 5년 / 1년 평균 밸류에이션 밴드 차트")
         _render_html(
             f"""
             <div class="chart-guide-box">
                 <div>
-                    📌 <b>그래프 의미:</b> 단순 주가 등락이 아니라 기업 이익·자산 대비 주가 배수인 <b>PER(파란선)</b>과
-                    <b>{sec_mult_name}(초록선)</b>를 해당 종목의 <b>과거 5년 장기 중앙값(빨간 파선)</b> 및
-                    <b>최근 1년 중앙값(노란 점선)</b>과 비교해 역사적 저평가·고평가 위치를 진단합니다.
+                    📌 <b>그래프 의미:</b> 단순 주가 등락이 아니라 기업 이익·자산 대비 주가 배수인 <b>PER(코발트 블루선)</b>과
+                    <b>{sec_mult_name}(스카이 시안선)</b>를 해당 종목의 <b>과거 5년 장기 중앙값(버건디 파선)</b> 및
+                    <b>최근 1년 중앙값(오렌지 점선)</b>과 비교해 역사적 저평가·고평가 위치를 진단합니다.
                 </div>
                 <div style="margin-top:4px;">
                     🧭 <b>상황별 해석:</b>
-                    <b>[저평가 구간]</b> 배수 실선이 <b>빨간 파선(5년 중앙값) 아래</b>에 있을수록 과거 평균 대비 싸게 거래되는 할인 구간입니다(할인율 <b>+</b>).
+                    <b>[저평가 구간]</b> 배수 실선이 <b>버건디 파선(5년 중앙값) 아래</b>에 있을수록 과거 평균 대비 싸게 거래되는 할인 구간입니다(할인율 <b>+</b>).
                     특히 일회성 비용으로 PER만 일시 상승했더라도 <b>{sec_mult_name}가 5년 중앙값 아래</b>라면 실질 현금창출력 기준 저평가 상태입니다.
-                    <b>[고평가 구간]</b> 배수 선이 빨간 파선보다 크게 위에 있거나 평가 기준 상한(PER 45x · EV/EBITDA 35x)을 초과하면 실적 둔화 시 배수 축소(디레이팅) 변동성에 유의해야 합니다.
+                    <b>[고평가 구간]</b> 배수 선이 버건디 파선보다 크게 위에 있거나 평가 기준 상한(PER 45x · EV/EBITDA 35x)을 초과하면 실적 둔화 시 배수 축소(디레이팅) 변동성에 유의해야 합니다.
                 </div>
                 <div class="chart-guide-status">
                     📊 <b>{selected_ticker} 실측 수치:</b>
@@ -2901,31 +3068,31 @@ else:
         st.plotly_chart(fig_valuation, width="stretch", config={"responsive": True}, key=f"chart_val_{selected_ticker}")
 
         below_sma200 = pd.notna(sma_diff) and float(sma_diff) < 0
-        near_bb_low = pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.15
+        near_bb_low = pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.20
         if below_sma200 and near_bb_low:
-            s3_verdict = f'{render_dot_html("GREEN", size="sm")} <b>현재 진단 — 목표 매수가 도달 (강력 분할매수 구간):</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.15)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다.'
+            s3_verdict = f'{render_dot_html("COBALT", size="sm")} <b>현재 진단 — 목표 매수가 도달 (강력 분할매수 구간):</b> 주가가 200일선 아래이면서 볼린저밴드(40,2) 하단권(%B ≤ 0.20)에 진입해 두 가지 목표 매수가 조건을 동시에 충족했습니다.'
         elif below_sma200 or (pd.notna(bb_pct_b) and float(bb_pct_b) <= 0.25):
-            s3_verdict = f'{render_dot_html("BLUE", size="sm")} <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다.'
+            s3_verdict = f'{render_dot_html("SKY", size="sm")} <b>현재 진단 — 목표 매수가 근접 관찰:</b> 장기 추세 하단(200일선) 또는 중기 과매도 밴드(볼린저 하단) 중 한 곳에 근접/진입해 분할매수 대기권에 들어섰습니다.'
         elif pd.notna(bb_pct_b) and float(bb_pct_b) >= 0.85 and pd.notna(sma_diff) and float(sma_diff) > 10.0:
-            s3_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 부근(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다.'
+            s3_verdict = f'{render_dot_html("ORANGE", size="sm")} <b>현재 진단 — 단기 상단 과열권:</b> 주가가 200일선 대비 크게 높고 볼린저밴드 상단 과열선(%B ≥ 0.85)에 위치해 추격 매수보다 조정 대기가 바람직합니다.'
         else:
             s3_verdict = (
-                f'{render_dot_html("NEUTRAL", size="sm")} <b>현재 진단 — 상승 추세 내 목표 매수가 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, '
+                f'{render_dot_html("SLATE", size="sm")} <b>현재 진단 — 상승 추세 내 목표 매수가 대기:</b> 주가가 200일선 위에서 정상 운행 중이며, '
                 f"기계적 목표 매수가(<b>{_fmt_num(sel_row.get('Mechanical_Buy_Trigger'), prefix='$')}</b>) 도달 시까지 가격 알림 설정 후 대기하는 구간입니다."
             )
 
-        st.markdown("#### ③ 목표 매수가 차트 (일봉 캔들 + 파란색 200일선 + 빨간색 볼린저밴드 40,2 하단)")
+        st.markdown("#### ③ 목표 매수가 차트 (일봉 캔들 + 오렌지 200일선 + 코발트 블루 볼린저밴드 40,2 하단 + 버건디 점선 상단)")
         _render_html(
             f"""
             <div class="chart-guide-box">
                 <div>
-                    📌 <b>그래프 의미:</b> 장기 평균 회귀 기준선인 <b>200일 이동평균선(파란 실선)</b>과 중기 과매도 극단치를 잡아내는
-                    <b>볼린저밴드(40일, 2표준편차) 하단선(빨간 실선)</b>을 결합하여, 감정적 추격 매수를 막고 통계적으로 유리한 <b>매수 구간</b>을 제시합니다.
+                    📌 <b>그래프 의미:</b> 장기 평균 회귀 기준선인 <b>200일 이동평균선(앰버 오렌지 실선)</b>과 중기 과매도 극단치를 잡아내는
+                    <b>볼린저밴드(40일, 2표준편차) 하단 목표선(코발트 블루 실선)</b> 및 <b>상단 과열선(버건디 점선)</b>을 결합하여, 감정적 추격 매수를 막고 통계적으로 유리한 양방향 타점을 제시합니다.
                 </div>
                 <div style="margin-top:4px;">
                     🧭 <b>상황별 해석:</b>
-                    <b>[강력 분할매수 구간 · 노란 ▲ 마커]</b> 우량 기업의 종가가 <b>파란 200일선 아래</b>로 내려온 상태에서 저가가 <b>빨간 볼린저 하단선에 닿거나 이탈(%B ≤ 0.15)</b>할 때가 장기 조정과 단기 투매가 겹치는 핵심 매수 구간입니다(차트의 <b>▲ 마커</b>로 과거 동일 신호 발생 시 반등 여부를 즉시 검증 가능).
-                    반대로 캔들이 파란 200일선 훨씬 위·볼린저 상단 점선 부근에 있을 때는 신규 추격 매수를 자제합니다.
+                    <b>[강력 분할매수 구간 · 레몬 골드 ▲ 마커]</b> 우량 기업의 종가가 <b>오렌지 200일선 아래</b>로 내려온 상태에서 주가가 <b>코발트 블루 볼린저 하단 목표선에 근접·이탈(%B ≤ 0.20)</b>할 때가 장기 조정과 단기 투매가 겹치는 핵심 매수 구간입니다(차트의 <b>▲ 마커</b>로 과거 동일 신호 발생 시 반등 여부를 즉시 검증 가능).
+                    반대로 캔들이 오렌지 200일선 훨씬 위·버건디 점선(상단 과열선) 부근에 있을 때는 신규 추격 매수를 자제하고 보유 과열주의 소폭 익절을 점검합니다.
                 </div>
                 <div class="chart-guide-status">
                     📊 <b>{selected_ticker} 실측 수치:</b>
@@ -2995,11 +3162,27 @@ else:
             "최근 20거래일 평균 거래량 대비 배수입니다. 1.5x 이상 음봉은 강한 매도 압력, 양봉은 매수 유입을 뜻합니다.",
             align="right",
         )
+        _fy1_imp_val = (
+            _fy1_period_item.get("implied_price")
+            if isinstance(_fy1_period_item, dict) and _fy1_period_item.get("implied_price") is not None
+            else sel_row.get("Implied_FY1_Target_Price")
+        )
+        _fy1_ref_str = (
+            _fmt_num(_fy1_imp_val, prefix="$")
+            if (_fy1_imp_val is not None and pd.notna(_fy1_imp_val) and float(_fy1_imp_val) > 0)
+            else "산출 보류"
+        )
+        _bb20_up_str = _fmt_num(st_ind.get("bb20_upper"), prefix="$")
+        _sma50_ref_val = st_ind.get("sma50") if st_ind.get("sma50") is not None else sel_row.get("SMA_50")
+        _sma50_ref_str = _fmt_num(_sma50_ref_val, prefix="$")
+        _sma200_ref_val = sel_row.get("Target_SMA200") if pd.notna(sel_row.get("Target_SMA200")) else sel_row.get("SMA_200")
+        _sma200_ref_str = _fmt_num(_sma200_ref_val, prefix="$")
+
         _render_html(
             f"""
             <div class="st-timing-wrap">
                 <div class="st-timing-head">
-                    <span>⏱️ 단기 차트 시점 요약 — 오늘 진입 vs 대기 점검</span>
+                    <span>⏱️ 단기 차트 시점 요약 — 매수 진입 &amp; 보유자 익절·방어 점검</span>
                     {dday_html}
                 </div>
                 <div class="st-timing-bar {st_bar_cls}">
@@ -3007,6 +3190,10 @@ else:
                         <span class="st-verdict-badge">{st_verdict_pill_html}</span>
                         <span>{_esc_tip(sel_short_timing.get('verdict_message', ''))}</span>
                     </div>
+                </div>
+                <div class="st-two-way-ref">
+                    <span><span class="st-ref-trim">익절·저항 참고선</span> (단기 볼린저 상단 <b>{_bb20_up_str}</b> · 올해 예상주가 <b>{_fy1_ref_str}</b>)</span>
+                    <span><span class="st-ref-def">추세 방어선</span> (50일선 <b>{_sma50_ref_str}</b> · 200일선 <b>{_sma200_ref_str}</b>)</span>
                 </div>
                 <div class="st-mini-grid">
                     <div class="st-mini-cell">
@@ -3594,7 +3781,7 @@ else:
         _render_html(
             f"""
             <div class="ai-sec-head">
-                <div class="ai-sec-title"><span aria-hidden="true">🤖</span><span>{_esc_tip(selected_ticker)} Gemini AI 심층 진단</span></div>
+                <div class="ai-sec-title"><span aria-hidden="true">🤖</span><span>&nbsp;{_esc_tip(selected_ticker)} Gemini AI 심층 진단</span></div>
                 {model_pill_html}
             </div>
             """

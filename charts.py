@@ -72,8 +72,8 @@ def build_earnings_trend_chart(
                     y=(q["ttm_revenue"] / 1e9).round(2),
                     name="TTM 매출 ($B)",
                     marker=dict(
-                        color="rgba(59, 130, 246, 0.58)",
-                        line=dict(color="#60a5fa", width=1.1),
+                        color="rgba(0, 85, 212, 0.56)",
+                        line=dict(color="#3B82F6", width=1.1),
                     ),
                 ),
                 row=1,
@@ -81,7 +81,7 @@ def build_earnings_trend_chart(
                 secondary_y=False,
             )
 
-        # Row 2: Margin % lines (high-visibility palette for both Dark & Light themes)
+        # Row 2: Margin % lines (Okabe-Ito colorblind-safe palette + distinct dash & marker shapes)
         if track != "Financial" and q["ttm_gross_margin_pct"].notna().any():
             fig.add_trace(
                 go.Scatter(
@@ -89,8 +89,8 @@ def build_earnings_trend_chart(
                     y=q["ttm_gross_margin_pct"].round(2),
                     name="매출총이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#06b6d4", width=2.8),
-                    marker=dict(size=7, color="#22d3ee", line=dict(color="#0e7490", width=1.2)),
+                    line=dict(color="#0284C7", width=2.8),
+                    marker=dict(size=7, symbol="circle", color="#38BDF8", line=dict(color="#075985", width=1.2)),
                 ),
                 row=2,
                 col=1,
@@ -102,8 +102,8 @@ def build_earnings_trend_chart(
                     y=q["ttm_op_margin_pct"].round(2),
                     name="영업이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#22c55e", width=3.0),
-                    marker=dict(size=7, color="#4ade80", line=dict(color="#15803d", width=1.2)),
+                    line=dict(color="#0055D4", width=3.0),
+                    marker=dict(size=7, symbol="diamond", color="#3B82F6", line=dict(color="#1E3A8A", width=1.2)),
                 ),
                 row=2,
                 col=1,
@@ -115,14 +115,14 @@ def build_earnings_trend_chart(
                     y=q["ttm_net_margin_pct"].round(2),
                     name="순이익률 (%)",
                     mode="lines+markers",
-                    line=dict(color="#ec4899", width=2.6, dash="dash"),
-                    marker=dict(size=7, color="#f472b6", line=dict(color="#be185d", width=1.2)),
+                    line=dict(color="#7C3AED", width=2.6, dash="dash"),
+                    marker=dict(size=7, symbol="square", color="#A78BFA", line=dict(color="#4C1D95", width=1.2)),
                 ),
                 row=2,
                 col=1,
             )
 
-        # Row 3: TTM EBITDA & TTM FCF ($B) (or TTM Net Income for Financials)
+        # Row 3: TTM EBITDA & TTM FCF ($B) (or TTM Net Income for Financials) — Sky Cyan & Cobalt Blue
         if track == "Financial" and q["ttm_net_income"].notna().any():
             fig.add_trace(
                 go.Bar(
@@ -130,8 +130,8 @@ def build_earnings_trend_chart(
                     y=(q["ttm_net_income"] / 1e9).round(2),
                     name="TTM 순이익 ($B)",
                     marker=dict(
-                        color="rgba(16, 185, 129, 0.66)",
-                        line=dict(color="#34d399", width=1.1),
+                        color="rgba(0, 85, 212, 0.66)",
+                        line=dict(color="#3B82F6", width=1.1),
                     ),
                 ),
                 row=3,
@@ -146,8 +146,8 @@ def build_earnings_trend_chart(
                         y=(q["ttm_ebitda"] / 1e9).round(2),
                         name="TTM EBITDA ($B)",
                         marker=dict(
-                            color="rgba(14, 165, 233, 0.60)",
-                            line=dict(color="#38bdf8", width=1.1),
+                            color="rgba(2, 132, 199, 0.58)",
+                            line=dict(color="#38BDF8", width=1.1),
                         ),
                     ),
                     row=3,
@@ -161,8 +161,8 @@ def build_earnings_trend_chart(
                         y=(q["ttm_fcf"] / 1e9).round(2),
                         name="TTM FCF ($B)",
                         marker=dict(
-                            color="rgba(34, 197, 94, 0.68)",
-                            line=dict(color="#4ade80", width=1.1),
+                            color="rgba(0, 85, 212, 0.68)",
+                            line=dict(color="#3B82F6", width=1.1),
                         ),
                     ),
                     row=3,
@@ -171,7 +171,7 @@ def build_earnings_trend_chart(
                 )
 
     if not p_weekly.empty:
-        # High-contrast vibrant orange line visible on both dark (#0e1117) & light (#ffffff) backgrounds and over blue/green bars
+        # High-contrast Amber Orange line cleanly distinguishable against Cobalt/Sky/Violet across all color-vision types
         fig.add_trace(
             go.Scatter(
                 x=p_weekly.index,
@@ -179,7 +179,7 @@ def build_earnings_trend_chart(
                 name="주가 ($)",
                 legendgroup="stock_price",
                 mode="lines",
-                line=dict(color="#f97316", width=3.0),
+                line=dict(color="#EA580C", width=3.0),
             ),
             row=1,
             col=1,
@@ -192,7 +192,7 @@ def build_earnings_trend_chart(
                 name="주가 ($)",
                 legendgroup="stock_price",
                 mode="lines",
-                line=dict(color="#fb923c", width=2.4, dash="dot"),
+                line=dict(color="#FB923C", width=2.4, dash="dot"),
                 showlegend=False,
             ),
             row=3,
@@ -274,14 +274,14 @@ def build_valuation_band_chart(
     per_plot = _clip_series_for_plot(ts["PER"], stock_row.get("PER_5Y_Median"))
     sec_plot = _clip_series_for_plot(ts[second_col], second_5y_med) if second_col in ts.columns else pd.Series(np.nan, index=ts.index)
 
-    # Panel 1: PER + 5Y/1Y Median horizontal lines + Price overlay
+    # Panel 1: PER (Cobalt Blue) + 5Y/1Y Median horizontal lines + Price overlay (Slate)
     fig.add_trace(
         go.Scatter(
             x=ts["Date"],
             y=per_plot.round(2),
             name="TTM PER (배)",
             mode="lines",
-            line=dict(color="#3b82f6", width=2.8),
+            line=dict(color="#0055D4", width=2.8),
         ),
         row=1,
         col=1,
@@ -294,7 +294,7 @@ def build_valuation_band_chart(
             name="주가 ($)",
             legendgroup="val_price",
             mode="lines",
-            line=dict(color="rgba(249, 115, 22, 0.88)", width=2.2),
+            line=dict(color="rgba(100, 116, 139, 0.85)", width=2.0),
         ),
         row=1,
         col=1,
@@ -307,11 +307,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(per_5y),
             line_dash="dash",
-            line_color="#ef4444",
+            line_color="#BE123C",
             line_width=2.3,
             annotation_text=f"<b>5Y 중앙 PER {float(per_5y):.1f}x</b>",
             annotation_position="top left",
-            annotation_font=dict(color="#ef4444", size=12),
+            annotation_font=dict(color="#BE123C", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=1,
@@ -322,11 +322,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(per_1y),
             line_dash="dot",
-            line_color="#d97706",
+            line_color="#EA580C",
             line_width=2.1,
             annotation_text=f"<b>1Y 중앙 PER {float(per_1y):.1f}x</b>",
             annotation_position="bottom left",
-            annotation_font=dict(color="#d97706", size=12),
+            annotation_font=dict(color="#EA580C", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=1,
@@ -334,14 +334,14 @@ def build_valuation_band_chart(
             secondary_y=False,
         )
 
-    # Panel 2: EV/EBITDA (or PBR) + 5Y/1Y Median horizontal lines + Price overlay
+    # Panel 2: EV/EBITDA (or PBR) in Sky Cyan + 5Y/1Y Median horizontal lines + Price overlay
     fig.add_trace(
         go.Scatter(
             x=ts["Date"],
             y=sec_plot.round(2),
             name=second_label,
             mode="lines",
-            line=dict(color="#22c55e", width=2.8),
+            line=dict(color="#0284C7", width=2.8),
         ),
         row=2,
         col=1,
@@ -354,7 +354,7 @@ def build_valuation_band_chart(
             name="주가 ($)",
             legendgroup="val_price",
             mode="lines",
-            line=dict(color="rgba(249, 115, 22, 0.88)", width=2.2),
+            line=dict(color="rgba(100, 116, 139, 0.85)", width=2.0),
             showlegend=False,
         ),
         row=2,
@@ -366,11 +366,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(second_5y_med),
             line_dash="dash",
-            line_color="#ef4444",
+            line_color="#BE123C",
             line_width=2.3,
             annotation_text=f"<b>5Y 중앙 {float(second_5y_med):.1f}x</b>",
             annotation_position="top left",
-            annotation_font=dict(color="#ef4444", size=12),
+            annotation_font=dict(color="#BE123C", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=2,
@@ -381,11 +381,11 @@ def build_valuation_band_chart(
         fig.add_hline(
             y=float(second_1y_med),
             line_dash="dot",
-            line_color="#d97706",
+            line_color="#EA580C",
             line_width=2.1,
             annotation_text=f"<b>1Y 중앙 {float(second_1y_med):.1f}x</b>",
             annotation_position="bottom left",
-            annotation_font=dict(color="#d97706", size=12),
+            annotation_font=dict(color="#EA580C", size=12),
             annotation_bgcolor="rgba(128, 128, 128, 0.14)",
             annotation_borderpad=3,
             row=2,
@@ -398,9 +398,9 @@ def build_valuation_band_chart(
         go.Scatter(
             x=[None],
             y=[None],
-            name="5년 중앙값 기준선 (빨간 파선)",
+            name="5년 중앙값 기준선 (버건디 파선)",
             mode="lines",
-            line=dict(color="#ef4444", width=2.3, dash="dash"),
+            line=dict(color="#BE123C", width=2.3, dash="dash"),
         ),
         row=1,
         col=1,
@@ -410,9 +410,9 @@ def build_valuation_band_chart(
         go.Scatter(
             x=[None],
             y=[None],
-            name="1년 중앙값 기준선 (앰버 점선)",
+            name="1년 중앙값 기준선 (오렌지 점선)",
             mode="lines",
-            line=dict(color="#d97706", width=2.1, dash="dot"),
+            line=dict(color="#EA580C", width=2.1, dash="dot"),
         ),
         row=1,
         col=1,
@@ -450,7 +450,7 @@ def build_technical_entry_chart(
     price_df: pd.DataFrame,
     lookback_years: int = 3,
 ) -> go.Figure:
-    """Chart ③: Daily Candlestick + Blue 200-Day SMA + Red BB(40,2) Lower Band + Historical Touch Markers."""
+    """Chart ③: Daily Candlestick + Amber-Orange 200D SMA + Cobalt-Blue BB(40,2) Lower Target + Burgundy Dotted Upper Overheat."""
     fig = go.Figure()
     if price_df is None or price_df.empty:
         fig.add_annotation(text="주가 데이터가 없습니다.", showarrow=False)
@@ -470,9 +470,9 @@ def build_technical_entry_chart(
                 high=df["High"].round(2),
                 low=df["Low"].round(2),
                 close=df["Close"].round(2),
-                name="일봉 캔들",
-                increasing_line_color="#22c55e",
-                decreasing_line_color="#94a3b8",
+                name="일봉 캔들 (상승 스카이·하락 슬레이트)",
+                increasing_line_color="#0284C7",
+                decreasing_line_color="#94A3B8",
             )
         )
     else:
@@ -482,19 +482,19 @@ def build_technical_entry_chart(
                 y=df["Close"].round(2),
                 mode="lines",
                 name="종가 ($)",
-                line=dict(color="#f97316", width=2.4),
+                line=dict(color="#475569", width=2.3),
             )
         )
 
-    # Upper & Mid Bollinger Bands (40, 2)
+    # Upper Overheat (Burgundy dotted) & Mid (Violet dashed) Bollinger Bands (40, 2)
     if "BB40_upper" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index,
                 y=df["BB40_upper"].round(2),
                 mode="lines",
-                name="BB(40,2) 상단",
-                line=dict(color="rgba(148, 163, 184, 0.88)", width=1.5, dash="dot"),
+                name="BB(40,2) 상단 과열선 (버건디 점선)",
+                line=dict(color="#BE123C", width=1.9, dash="dot"),
             )
         )
     if "BB40_mid" in df.columns:
@@ -504,31 +504,31 @@ def build_technical_entry_chart(
                 y=df["BB40_mid"].round(2),
                 mode="lines",
                 name="BB(40,2) 중심선(40MA)",
-                line=dict(color="rgba(168, 85, 247, 0.85)", width=1.6, dash="dash"),
+                line=dict(color="rgba(124, 58, 237, 0.85)", width=1.6, dash="dash"),
             )
         )
 
-    # Blue 200-Day SMA (SPEC.md: 200-Day SMA Blue)
+    # Amber-Orange 200-Day SMA (Long-Term Trend Reference)
     if "SMA_200" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index,
                 y=df["SMA_200"].round(2),
                 mode="lines",
-                name="200일 이동평균선 (파란선)",
-                line=dict(color="#3b82f6", width=3.0),
+                name="200일 이동평균선 (앰버 오렌지)",
+                line=dict(color="#EA580C", width=3.0),
             )
         )
 
-    # Red Bollinger Band (40, 2) Lower Band (SPEC.md: BB(40,2) Lower Band Red)
+    # Cobalt-Blue Bollinger Band (40, 2) Lower Target Line
     if "BB40_lower" in df.columns:
         fig.add_trace(
             go.Scatter(
                 x=df.index,
                 y=df["BB40_lower"].round(2),
                 mode="lines",
-                name="볼린저밴드(40,2) 하단 (빨간선)",
-                line=dict(color="#ef4444", width=2.8),
+                name="볼린저밴드(40,2) 하단 목표선 (코발트 블루)",
+                line=dict(color="#0055D4", width=2.9),
             )
         )
 
@@ -548,8 +548,8 @@ def build_technical_entry_chart(
                     marker=dict(
                         symbol="triangle-up",
                         size=11,
-                        color="#fbbf24",
-                        line=dict(color="#b45309", width=1.2),
+                        color="#FACC15",
+                        line=dict(color="#713F12", width=1.3),
                     ),
                     hovertemplate="<b>목표 매수가 도달</b><br>날짜: %{x|%Y-%m-%d}<br>하단 마커: $%{y:.2f}<extra></extra>",
                 )
@@ -558,7 +558,7 @@ def build_technical_entry_chart(
     fig.update_layout(
         autosize=True,
         title=dict(
-            text=f"{ticker} 목표 매수가 차트 — 일봉 캔들 + 200일선(파란선) + 볼린저밴드(40,2) 하단(빨간선)",
+            text=f"{ticker} 목표 매수가 차트 — 200일선(오렌지) + 볼린저(40,2) 하단 목표선(코발트 블루) + 상단 과열선(버건디 점선)",
             y=0.96,
         ),
         height=640,
@@ -614,7 +614,7 @@ def build_consensus_target_chart(consensus_data: dict[str, Any]) -> go.Figure:
             values.append(float(ip))
             up_str = f"<br>({float(up):+.1f}%)" if up is not None else ""
             texts.append(f"${float(ip):,.2f}{up_str}")
-            colors.append("#10b981" if (up is not None and float(up) >= 0) else "#f43f5e")
+            colors.append("#0055D4" if (up is not None and float(up) >= 0) else "#EA580C")
 
     if len(values) <= 1:
         fig.add_annotation(text="산출 가능한 컨센서스 예상 주가가 없습니다.", showarrow=False)
@@ -705,26 +705,26 @@ def build_financial_metric_bar_chart(
     colors: list[str] = []
 
     if "CAPEX" in m_name:
-        pos_color = "#f59e0b"
-        ttm_color = "#fbbf24"
+        pos_color = "#D97706"
+        ttm_color = "#FACC15"
     elif "현금흐름" in m_name or "성장률" in m_name:
-        pos_color = "#10b981"
-        ttm_color = "#34d399"
+        pos_color = "#0284C7"
+        ttm_color = "#38BDF8"
     else:
-        pos_color = "#3b82f6"
-        ttm_color = "#60a5fa"
+        pos_color = "#0055D4"
+        ttm_color = "#3B82F6"
 
     for lbl, v in zip(columns, raw_vals):
         if v is None or pd.isna(v):
             plot_y.append(None)
             texts.append("")
-            colors.append("#64748b")
+            colors.append("#64748B")
         else:
             sv = float(v) / scale
             plot_y.append(sv)
             texts.append(fmt_fn(sv))
             if sv < 0:
-                colors.append("#f43f5e")
+                colors.append("#EA580C")
             elif lbl == "TTM":
                 colors.append(ttm_color)
             else:
@@ -808,7 +808,7 @@ def build_price_vs_estimate_90d_chart(
             y=p_pcts,
             mode="lines",
             name="주가 누적 변화율 (%)",
-            line=dict(color="#3b82f6", width=2.4),
+            line=dict(color="#EA580C", width=2.4),
             customdata=p_closes,
             hovertemplate="<b>%{x}</b><br>주가 누적 변화: <b>%{y:+.2f}%</b> (종가 $%{customdata:,.2f})<extra></extra>",
         )
@@ -822,8 +822,8 @@ def build_price_vs_estimate_90d_chart(
                 y=[pt["eps_1y_cum_pct"] for pt in pts_1y],
                 mode="lines+markers",
                 name="FY2 (내년, +1y) 추정 EPS (%)",
-                line=dict(color="#10b981", width=2.8),
-                marker=dict(size=8, symbol="circle", line=dict(width=1.2, color="#064e3b")),
+                line=dict(color="#0055D4", width=2.9),
+                marker=dict(size=8, symbol="circle", color="#3B82F6", line=dict(width=1.2, color="#1E3A8A")),
                 customdata=[[pt.get("tag", ""), pt.get("eps_1y_usd") or 0.0] for pt in pts_1y],
                 hovertemplate=(
                     "<b>%{x} (%{customdata[0]})</b><br>"
@@ -840,8 +840,8 @@ def build_price_vs_estimate_90d_chart(
                 y=[pt["eps_0y_cum_pct"] for pt in pts_0y],
                 mode="lines+markers",
                 name="FY1 (올해, 0y) 추정 EPS (%)",
-                line=dict(color="#f59e0b", width=2.1, dash="dash"),
-                marker=dict(size=7, symbol="diamond"),
+                line=dict(color="#0284C7", width=2.2, dash="dash"),
+                marker=dict(size=7, symbol="diamond", color="#38BDF8", line=dict(width=1.1, color="#075985")),
                 customdata=[[pt.get("tag", ""), pt.get("eps_0y_usd") or 0.0] for pt in pts_0y],
                 hovertemplate=(
                     "<b>%{x} (%{customdata[0]})</b><br>"
@@ -862,8 +862,8 @@ def build_price_vs_estimate_90d_chart(
                     y=[rp["cum_pct"] for rp in r_pts],
                     mode="lines+markers",
                     name=r_lbl,
-                    line=dict(color="#8b5cf6", width=2.2, dash="dot"),
-                    marker=dict(size=5),
+                    line=dict(color="#7C3AED", width=2.2, dash="dot"),
+                    marker=dict(size=6, symbol="square", color="#A78BFA"),
                     customdata=[rp.get("rev_b") or 0.0 for rp in r_pts],
                     hovertemplate=(
                         "<b>%{x}</b><br>"

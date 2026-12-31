@@ -584,52 +584,66 @@ class TestAuditRegressions(unittest.TestCase):
             self.assertNotIn("SHOULD_SKIP", merged)
 
     def test_13_circular_css_status_dot_helpers_and_color_tokens(self) -> None:
-        # Verify exact CSS circular geometry (`border-radius: 50%`) and high-contrast Light/Dark tokens
+        # Verify Okabe-Ito colorblind-safe 3-shape CSS geometry (.uv-sym-buy / .uv-sym-hold / .uv-sym-sell) and Light/Dark tokens
         css = ui_styles.CUSTOM_CSS
-        self.assertIn(".uv-dot", css)
+        self.assertIn(".uv-sym", css)
+        self.assertIn(".uv-sym-buy", css)
+        self.assertIn(".uv-sym-hold", css)
+        self.assertIn(".uv-sym-sell", css)
         self.assertIn("border-radius: 50% !important;", css)
+        self.assertIn("border-radius: 2px !important;", css)
         for token in (
-            "#059669",
-            "#10B981",
-            "#065F46",
-            "#D1FAE5",
-            "#6EE7B7",
-            "#F59E0B",
-            "#B45309",
-            "#FBBF24",
-            "#92400E",
-            "#FEF3C7",
-            "#FDE68A",
-            "#EA580C",
-            "#F97316",
-            "#DC2626",
-            "#EF4444",
-            "#2563EB",
+            "#0055D4",
             "#3B82F6",
-            "#7C3AED",
-            "#8B5CF6",
-            "#64748B",
-            "#94A3B8",
+            "#1E3A8A",
+            "#DBEAFE",
+            "#0284C7",
+            "#38BDF8",
+            "#E0F2FE",
+            "#6D28D9",
+            "#A78BFA",
+            "#EDE9FE",
+            "#FACC15",
+            "#713F12",
+            "#FEF9C3",
+            "#475569",
+            "#CBD5E1",
+            "#F1F5F9",
+            "#EA580C",
+            "#FB923C",
+            "#FFEDD5",
+            "#881337",
+            "#F43F5E",
+            "#FFE4E6",
         ):
-            self.assertIn(token, css, f"Missing expected high-contrast color token in CUSTOM_CSS: {token}")
+            self.assertIn(token, css, f"Missing expected Okabe-Ito color token in CUSTOM_CSS: {token}")
 
-        # Verify leading 3D sphere / triangle emoji stripping & circular HTML badge output
+        # Ensure traffic-light green hexes are completely absent from CUSTOM_CSS
+        for banned_green in ("#10B981", "#10b981", "#059669", "#D1FAE5", "#22C55E", "#22c55e"):
+            self.assertNotIn(banned_green, css)
+
+        # Verify leading emoji stripping & 3-shape HTML badge output (buy=●, hold=○, sell=■)
         pill_g = ui_styles.render_status_badge_html("🟢 Macro 안정 · 비중 100%", tone="GREEN", pill=True)
-        self.assertIn("uv-status-pill uv-pill-green", pill_g)
-        self.assertIn("uv-dot uv-dot-green", pill_g)
+        self.assertIn("uv-status-pill uv-pill-cobalt", pill_g)
+        self.assertIn("uv-sym uv-sym-buy uv-sym-cobalt", pill_g)
         self.assertNotIn("🟢", pill_g)
         self.assertIn("Macro 안정 · 비중 100%", pill_g)
 
         pill_y = ui_styles.render_status_badge_html("🟡 주의 (경계 강화)", tone="YELLOW", pill=True, size="sm")
-        self.assertIn("uv-pill-yellow", pill_y)
-        self.assertIn("uv-dot-yellow uv-dot-sm", pill_y)
+        self.assertIn("uv-pill-gold", pill_y)
+        self.assertIn("uv-sym-buy uv-sym-gold uv-sym-sm", pill_y)
         self.assertNotIn("🟡", pill_y)
 
+        pill_h = ui_styles.render_status_badge_html("⚪ 보유 유지 (0% 매도)", tone="SLATE", pill=True)
+        self.assertIn("uv-pill-slate", pill_h)
+        self.assertIn("uv-sym-hold uv-sym-slate", pill_h)
+        self.assertNotIn("⚪", pill_h)
+
         pill_warn = ui_styles.render_status_badge_html("⚠️ 실적 하향 주의", pill=True)
-        self.assertIn("uv-pill-red", pill_warn)
-        self.assertIn("uv-dot-red", pill_warn)
+        self.assertIn("uv-pill-burgundy", pill_warn)
+        self.assertIn("uv-sym-sell uv-sym-burgundy", pill_warn)
         self.assertNotIn("⚠️", pill_warn)
-        self.assertNotIn("▲", pill_warn)
+        self.assertNotIn("🔴", pill_warn)
 
     def test_14_view3_multiselect_empty_means_all_and_wrap_css(self) -> None:
         # Verify stMultiSelect natural tag wrap & mask removal CSS exists in ui_styles.CUSTOM_CSS
@@ -1656,7 +1670,7 @@ class TestAuditRegressions(unittest.TestCase):
         """Verify 4-tier typography CSS, unified STEP headers, yellow dot border, source tooltip move, and 2x2 stock card."""
         css = ui_styles.CUSTOM_CSS
 
-        # 1) 4-tier typography & high-contrast yellow dot / slate text tokens
+        # 1) 4-tier typography & high-contrast lemon-gold dot / slate text tokens
         for css_token in (
             ".major-step-header",
             "border-left: 4px solid #2563EB;",
@@ -1665,8 +1679,8 @@ class TestAuditRegressions(unittest.TestCase):
             "font-size: 15px !important;",
             "font-size: 13px !important;",
             "line-height: 1.65",
-            "#D97706",
-            "1.5px solid #92400E",
+            "#FACC15",
+            "1.5px solid #713F12",
             "#334155",
             "#1E293B",
             "#E2E8F0",
@@ -2052,8 +2066,8 @@ class TestAuditRegressions(unittest.TestCase):
         pltr_hdr, pltr_body = build_stock_fn(r_pltr)
         self.assertIn("고평가 · 과열 주의", pltr_hdr)
         self.assertIn("5Y 중앙 264.90x", pltr_body)
-        self.assertIn("평가상한(45x) 초과 · 고밸류", pltr_body)
-        self.assertIn("평가상한(35x) 초과 · 고밸류", pltr_body)
+        self.assertIn("평가상한(45x) 초과 고밸류", pltr_body)
+        self.assertIn("평가상한(35x) 초과 고밸류", pltr_body)
         self.assertNotIn("할인 +44.9%", pltr_body)
         self.assertNotIn("할인 +57.7%", pltr_body)
 
@@ -2534,6 +2548,261 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertIn("분할 익절 · 비중 축소 10~20%", ai_p)
         for raw_enum in ("SELL_TRIM_10_20", "SELL_FUNDAMENTAL_EXIT", "HOLD_KEEP_0", "DEFENSE_EARLY_10_15", "PANIC_SELL_BLOCK_0"):
             self.assertNotIn(raw_enum, ai_p)
+
+    def test_32_colorblind_safe_3shape_symbols_charts_and_zero_traffic_light_emojis(self) -> None:
+        """Verify 3-shape symbol classes (`uv-sym-buy`/`uv-sym-hold`/`uv-sym-sell`), 6 Plotly charts, and zero `🟢`/`🔴` UI leakage."""
+        # 1) Buy / Stable / Caution tones -> `uv-sym-buy` (`●`)
+        for buy_tone, css_color in (
+            ("COBALT", "uv-sym-cobalt"),
+            ("GREEN", "uv-sym-cobalt"),
+            ("SKY", "uv-sym-sky"),
+            ("BLUE", "uv-sym-sky"),
+            ("PURPLE", "uv-sym-purple"),
+            ("GOLD", "uv-sym-gold"),
+            ("YELLOW", "uv-sym-gold"),
+        ):
+            sym_html = ui_styles.render_symbol_html(buy_tone)
+            self.assertIn("uv-sym-buy", sym_html)
+            self.assertIn(css_color, sym_html)
+            self.assertNotIn("uv-sym-hold", sym_html)
+            self.assertNotIn("uv-sym-sell", sym_html)
+            self.assertEqual(ui_styles.get_unicode_shape_char(buy_tone), "●")
+
+        # 2) Hold / Wait / Neutral tones -> `uv-sym-hold` (`○`)
+        for hold_tone in ("SLATE", "HOLD", "WAIT", "NEUTRAL", "GRAY"):
+            sym_html = ui_styles.render_symbol_html(hold_tone)
+            self.assertIn("uv-sym-hold", sym_html)
+            self.assertIn("uv-sym-slate", sym_html)
+            self.assertNotIn("uv-sym-buy", sym_html)
+            self.assertNotIn("uv-sym-sell", sym_html)
+            self.assertEqual(ui_styles.get_unicode_shape_char(hold_tone), "○")
+
+        # 3) Sell / Overheat / Risk / Lock tones -> `uv-sym-sell` (`■`)
+        for sell_tone, css_color in (
+            ("ORANGE", "uv-sym-orange"),
+            ("SELL_MINOR", "uv-sym-orange"),
+            ("SELL_TRIM", "uv-sym-orange"),
+            ("BURGUNDY", "uv-sym-burgundy"),
+            ("RED", "uv-sym-burgundy"),
+            ("BLOCKED", "uv-sym-burgundy"),
+            ("SELL_EXIT", "uv-sym-burgundy"),
+        ):
+            sym_html = ui_styles.render_symbol_html(sell_tone)
+            self.assertIn("uv-sym-sell", sym_html)
+            self.assertIn(css_color, sym_html)
+            self.assertNotIn("uv-sym-buy", sym_html)
+            self.assertNotIn("uv-sym-hold", sym_html)
+            self.assertEqual(ui_styles.get_unicode_shape_char(sell_tone), "■")
+
+        # 4) Plain-text emoji sanitizer eliminates all `🟢` / `🔴` / `⛔` / `⚠️` / `🟠`
+        for raw_txt in (
+            "🟢 강력 분할매수",
+            "🔴 실적 하향 주의",
+            "⛔ 상위 경보 우선 (진입 보류)",
+            "⚠️ 실적 하향 주의",
+            "🟠 단기 과열 (추격 매수 자제)",
+            "👀 저평가 우량 Top 5",
+        ):
+            cleaned = ui_styles.to_colorblind_safe_text(raw_txt)
+            self.assertNotIn("🟢", cleaned)
+            self.assertNotIn("🔴", cleaned)
+            self.assertNotIn("⛔", cleaned)
+            self.assertNotIn("⚠️", cleaned)
+            self.assertNotIn("🟠", cleaned)
+
+        # 5) Zero `🟢` / `🔴` in `app.py` and `charts.py`, and colorblind-safe technical chart lines
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        charts_src = (ROOT / "charts.py").read_text(encoding="utf-8")
+        self.assertNotIn("🟢", app_src)
+        self.assertNotIn("🔴", app_src)
+        self.assertNotIn("🟢", charts_src)
+        self.assertNotIn("🔴", charts_src)
+        for banned_hex in ("#10b981", "#059669", "#22c55e", "#4ade80", "#34d399", "#ef4444", "#f43f5e"):
+            self.assertNotIn(banned_hex, charts_src.lower())
+
+        dates = pd.bdate_range("2026-06-01", periods=50)
+        p_df = pd.DataFrame(
+            {
+                "Open": np.linspace(120, 100, 50),
+                "High": np.linspace(122, 102, 50),
+                "Low": np.linspace(118, 96, 50),
+                "Close": np.linspace(119, 98, 50),
+                "SMA_200": np.full(50, 112.0),
+                "BB40_upper": np.full(50, 125.0),
+                "BB40_mid": np.full(50, 110.0),
+                "BB40_lower": np.full(50, 99.0),
+            },
+            index=dates,
+        )
+        fig_tech = charts.build_technical_entry_chart("NVDA", p_df, lookback_years=1)
+        trace_by_name = {t.name: t for t in fig_tech.data}
+        bb_low_trace = next(t for nm, t in trace_by_name.items() if "볼린저밴드(40,2) 하단" in nm)
+        sma200_trace = next(t for nm, t in trace_by_name.items() if "200일 이동평균선" in nm)
+        bb_up_trace = next(t for nm, t in trace_by_name.items() if "BB(40,2) 상단" in nm)
+        self.assertEqual(bb_low_trace.line.color, "#0055D4")
+        self.assertEqual(sma200_trace.line.color, "#EA580C")
+        self.assertEqual(bb_up_trace.line.color, "#BE123C")
+        self.assertEqual(bb_up_trace.line.dash, "dot")
+
+    def test_33_view3_default_scoreboard_signal_filter_exact_parity_and_pinned_ticker(self) -> None:
+        """Verify View 3 `'종합 점수 보드'` default, 1:1 `투자 신호 필터` == DataFrame parity, 4-tier sell labels, and `pinned=True`."""
+        import streamlit as st
+
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        wanted_names = {
+            "VIEW3_ACTION_SIGNAL_MAP",
+            "ACTION_SIGNAL_DISPLAY",
+            "VIEW3_SELL_SIGNAL_MAP",
+            "VIEW3_DEFAULT_BOARD_MODE",
+            "VIEW3_BOARD_MODES",
+        }
+        wanted_funcs = {
+            "_display_signal",
+            "_display_sell_signal",
+            "apply_view3_filters",
+            "build_view3_column_configs",
+        }
+        body_nodes = [
+            node
+            for node in tree.body
+            if (
+                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted_names for t in node.targets))
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_names)
+                or (isinstance(node, ast.FunctionDef) and node.name in wanted_funcs)
+            )
+        ]
+        ns: dict[str, object] = {
+            "Any": object,
+            "pd": pd,
+            "st": st,
+            "ACTION_SIGNAL_LABELS": config.ACTION_SIGNAL_LABELS,
+            "to_colorblind_safe_text": ui_styles.to_colorblind_safe_text,
+        }
+        exec(compile(ast.Module(body=body_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
+
+        self.assertEqual(ns["VIEW3_DEFAULT_BOARD_MODE"], "종합 점수 보드")
+        self.assertEqual(ns["VIEW3_BOARD_MODES"], ("종합 점수 보드", "섹터별 밸류·마진 비교"))
+
+        sig_map = ns["VIEW3_ACTION_SIGNAL_MAP"]
+        sell_map = ns["VIEW3_SELL_SIGNAL_MAP"]
+        disp_sig_fn = ns["_display_signal"]
+        disp_sell_fn = ns["_display_sell_signal"]
+        apply_fn = ns["apply_view3_filters"]
+        col_cfg_fn = ns["build_view3_column_configs"]
+        assert isinstance(sig_map, dict) and isinstance(sell_map, dict)
+        assert callable(disp_sig_fn) and callable(disp_sell_fn) and callable(apply_fn) and callable(col_cfg_fn)
+
+        # Zero `🟢`/`🔴` in any View 3 signal or sell display label
+        for v in (*sig_map.values(), *sell_map.values()):
+            self.assertNotIn("🟢", str(v))
+            self.assertNotIn("🔴", str(v))
+
+        # Exact 1:1 string match between multiselect filter options and DataFrame `투자 신호` column values
+        sample_df = pd.DataFrame(
+            [
+                {"Ticker": "NVDA", "Sector": "Technology", "Index_Tag": "BOTH", "Track": "Standard", "Action_Signal": config.ACTION_SIGNAL_LABELS["STRONG_BUY"], "Sell_Signal_Code": "HOLD_KEEP_0"},
+                {"Ticker": "MSFT", "Sector": "Technology", "Index_Tag": "BOTH", "Track": "Standard", "Action_Signal": config.ACTION_SIGNAL_LABELS["FIRST_BUY"], "Sell_Signal_Code": "SELL_MINOR_5_10"},
+                {"Ticker": "GOOGL", "Sector": "Communication Services", "Index_Tag": "BOTH", "Track": "Standard", "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"], "Sell_Signal_Code": "HOLD_KEEP_0"},
+                {"Ticker": "PLTR", "Sector": "Technology", "Index_Tag": "SP500", "Track": "Standard", "Action_Signal": config.ACTION_SIGNAL_LABELS["HOLD"], "Sell_Signal_Code": "SELL_TRIM_10_20"},
+                {"Ticker": "NKE", "Sector": "Consumer Cyclical", "Index_Tag": "SP500", "Track": "Standard", "Action_Signal": config.ACTION_SIGNAL_LABELS["WARNING"], "Sell_Signal_Code": "SELL_FUNDAMENTAL_EXIT"},
+            ]
+        )
+        all_signals = [
+            config.ACTION_SIGNAL_LABELS["STRONG_BUY"],
+            config.ACTION_SIGNAL_LABELS["FIRST_BUY"],
+            config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"],
+            config.ACTION_SIGNAL_LABELS["HOLD"],
+            config.ACTION_SIGNAL_LABELS["WARNING"],
+        ]
+        filter_options = [sig_map[s] for s in all_signals if s in set(sample_df["Action_Signal"])]
+        df_signal_col = sample_df["Action_Signal"].map(disp_sig_fn).tolist()
+        self.assertEqual(set(filter_options), set(df_signal_col))
+
+        # Selecting each filter option in `투자 신호 필터` matches exact row with 0 mismatches
+        for opt_lbl, expected_tkr in zip(filter_options, ["NVDA", "MSFT", "GOOGL", "PLTR", "NKE"]):
+            sub = apply_fn(sample_df, selected_signals=[opt_lbl])
+            self.assertEqual(sub["Ticker"].tolist(), [expected_tkr])
+
+        # Verify 4-stage `보유·매도 신호` display labels
+        df_sell_col = sample_df["Sell_Signal_Code"].map(disp_sell_fn).tolist()
+        self.assertEqual(
+            df_sell_col,
+            [
+                "⚪ 보유 유지 (0%)",
+                "🟧 소폭 익절 (5~10%)",
+                "⚪ 보유 유지 (0%)",
+                "🟧 분할 익절 (10~20%)",
+                "🟥 실적 훼손 (50%+)",
+            ],
+        )
+
+        # Verify `종목` pinned=True on both View 3 tables + `보유·매도 신호` column config
+        sb_cfg, vm_cfg = col_cfg_fn("40", "40", "20")
+        self.assertTrue(sb_cfg["종목"].get("pinned"))
+        self.assertTrue(vm_cfg["종목"].get("pinned"))
+        self.assertEqual(sb_cfg["Sell_Signal_Label"]["label"], "보유·매도 신호")
+
+    def test_34_view2_detail_summary_no_duplicate_pct_no_raw_both_hash_and_twoway_refs(self) -> None:
+        """Verify View 2 (`02 종목 상세`) has zero duplicate `(50%)`, zero `BOTH · #` raw codes, and renders two-way reference lines."""
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+
+        # 1) Static source guards on View 2 summary templates
+        self.assertNotIn("BOTH · #", app_src)
+        self.assertNotIn("(#{int(", app_src)
+        self.assertIn("목표 매수가 도달 시 권장 예산 · 평소 예산의 {scale_pct_int}%", app_src)
+        self.assertIn("익절·저항 참고선", app_src)
+        self.assertIn("추세 방어선", app_src)
+
+        # 2) Extract `_CARD_INDEX_LABEL_MAP`, `_STAGE5_BADGE_MAP`, `_SELL_BADGE_UI_SPEC`, `_render_sell_signal_badge_html`
+        tree = ast.parse(app_src, filename="app.py")
+        wanted_names = {"_CARD_INDEX_LABEL_MAP", "_STAGE5_BADGE_MAP", "_SELL_BADGE_UI_SPEC"}
+        wanted_funcs = {"_render_sell_signal_badge_html"}
+        body_nodes = [
+            node
+            for node in tree.body
+            if (
+                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id in wanted_names for t in node.targets))
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id in wanted_names)
+                or (isinstance(node, ast.FunctionDef) and node.name in wanted_funcs)
+            )
+        ]
+        ns: dict[str, object] = {
+            "Any": object,
+            "pd": pd,
+            "evaluate_stock_sell_signal": scorer.evaluate_stock_sell_signal,
+            "render_status_badge_html": ui_styles.render_status_badge_html,
+            "_esc_tip": ui_styles._esc_tip,
+            "_tip_html": ui_styles._tip_html,
+        }
+        exec(compile(ast.Module(body=body_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns)
+
+        idx_map = ns["_CARD_INDEX_LABEL_MAP"]
+        st5_map = ns["_STAGE5_BADGE_MAP"]
+        sell_badge_fn = ns["_render_sell_signal_badge_html"]
+        assert isinstance(idx_map, dict) and isinstance(st5_map, dict) and callable(sell_badge_fn)
+
+        self.assertEqual(idx_map["BOTH"], "S&P 500·NDX100")
+        self.assertEqual(idx_map["SP500"], "S&P 500")
+        self.assertEqual(idx_map["NDX100"], "Nasdaq-100")
+
+        # Verify dropdown format matches `NVDA — NVIDIA Corp (1위 · 93.6점 · ⚪ 목표가 대기)`
+        q_watch_lbl = ui_styles.to_colorblind_safe_text(st5_map["QUALITY_WATCH"][0])
+        dd_label = f"NVDA — NVIDIA Corp (1위 · 93.6점 · {q_watch_lbl})"
+        self.assertEqual(dd_label, "NVDA — NVIDIA Corp (1위 · 93.6점 · ⚪ 목표가 대기)")
+        self.assertNotIn("BOTH", dd_label)
+        self.assertNotIn("#", dd_label)
+
+        # Verify 4-stage sell badge HTML shapes: HOLD_KEEP_0 -> `uv-sym-hold`, SELL_* -> `uv-sym-sell`
+        b_hold = str(sell_badge_fn({"Sell_Signal_Code": "HOLD_KEEP_0", "Sell_Signal_Label": "보유 유지 · 0% 매도", "Sell_Pct_Guide": "0%", "Sell_Reason": "정상"}))
+        b_minor = str(sell_badge_fn({"Sell_Signal_Code": "SELL_MINOR_5_10", "Sell_Signal_Label": "소폭 익절", "Sell_Pct_Guide": "5~10%", "Sell_Reason": "단기 과열"}))
+        b_exit = str(sell_badge_fn({"Sell_Signal_Code": "SELL_FUNDAMENTAL_EXIT", "Sell_Signal_Label": "실적 훼손", "Sell_Pct_Guide": "50%+", "Sell_Reason": "실적 악화"}))
+        self.assertIn("uv-sym-hold uv-sym-slate", b_hold)
+        self.assertIn("보유 유지 0%", b_hold)
+        self.assertIn("uv-sym-sell uv-sym-orange", b_minor)
+        self.assertIn("소폭 익절 5&#126;10%", b_minor)
+        self.assertIn("uv-sym-sell uv-sym-burgundy", b_exit)
+        self.assertIn("실적 훼손 50%+", b_exit)
 
 
 if __name__ == "__main__":
