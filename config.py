@@ -476,8 +476,15 @@ QUALITY_THRESHOLDS: dict[str, float] = {
 }
 
 SIGNAL_THRESHOLDS: dict[str, float] = {
-    "strong_buy_min_fundamental": 55.0,  # Out of 80 (Quality + Valuation)
-    "strong_buy_max_pct_b": 0.15,        # BB(40, 2) %B <= 0.15 and Close < SMA_200
+    "strong_buy_min_fundamental": 55.0,   # Out of 80 (Quality + Valuation)
+    "strong_buy_max_pct_b": 0.20,         # Path 1: Close < SMA_200 & BB(40, 2) %B <= 0.20
+    "strong_buy_rebound_sma200_max": -8.0,
+    "strong_buy_rebound_dd52w_max": -25.0,
+    "strong_buy_rebound_max_pct_b": 0.45,
+    "first_buy_min_fundamental": 60.0,    # Out of 80 (Ultra-quality undervalued pullback)
+    "first_buy_sma200_min": -3.0,
+    "first_buy_sma200_max": 4.0,
+    "first_buy_max_bb20_pct_b": 0.20,
     "watchlist_top_n": 5,
 }
 
@@ -497,9 +504,17 @@ EXTREME_VAL_HOT_SMA200_DIFF_MIN: float = 25.0
 
 ACTION_SIGNAL_LABELS: dict[str, str] = {
     "WARNING": "⚠️ 실적 하향 주의",
-    "STRONG_BUY": "🟢 강력 분할매수 (목표 매수가 도달)",
+    "STRONG_BUY": "🟢 강력 분할매수 — 핵심 매수 구간",
+    "FIRST_BUY": "🔵 1차 분할매수 — 우량 주도주 눌림목",
     "WATCHLIST_TOP5": "👀 저평가 우량 Top 5 (목표 매수가 대기)",
     "HOLD": "⚪ 보유/관망",
+}
+
+SELL_SIGNAL_LABELS: dict[str, str] = {
+    "SELL_FUNDAMENTAL_EXIT": "실적 훼손 · 비중 축소/교체 50%+",
+    "SELL_TRIM_10_20": "분할 익절 · 비중 축소 10~20%",
+    "SELL_MINOR_5_10": "소폭 익절 · 현금 충전 5~10% 이내",
+    "HOLD_KEEP_0": "보유 유지 · 0% 매도",
 }
 
 # ---------------------------------------------------------------------------
@@ -522,7 +537,7 @@ VIX_SPLIT_BUY_STAGES: list[int] = [20, 25, 30, 40]
 SP500_DRAWDOWN_BUY_STAGES: list[float] = [-10.0, -15.0, -20.0, -30.0]
 RSI_PERIOD: int = 14
 
-# Phase 2 Calibrated Macro & Market Timing Thresholds (16Y Backtest Validated)
+# Phase 2/4 Calibrated Macro & Market Timing Thresholds (16Y Two-Way Backtest Validated)
 HY_SPREAD_GREEN_MAX: float = 4.50
 HY_SPREAD_HEALING_MIN: float = 5.50
 HY_SPREAD_EXTREME_RED: float = 7.50
@@ -539,20 +554,86 @@ TERM_PREMIUM_RED_MIN: float = 1.00
 TERM_PREMIUM_21D_YELLOW_JUMP: float = 0.30
 TERM_PREMIUM_21D_SURGE_WARN: float = 0.40
 
+# Active Buy Multipliers (`Active_BuyOnly` 16Y Validated)
 MACRO_SCALE_GREEN: float = 1.00
-MACRO_SCALE_YELLOW_MILD: float = 0.75
-MACRO_SCALE_YELLOW_STRICT: float = 0.50
+MACRO_SCALE_YELLOW_MILD: float = 0.85
+MACRO_SCALE_YELLOW_STRICT: float = 0.60
 MACRO_SCALE_RED: float = 0.00
+
+BUY_STEP_BASE_SCALES: dict[int, float] = {
+    1: 1.00,
+    2: 1.20,
+    3: 1.40,
+    4: 1.60,
+}
+BUY_STEP_STRICT_MULTIPLIER: float = 0.75
 
 BOTTOM_SCOUT_DRAWDOWN_MAX: float = -18.5
 BOTTOM_SCOUT_VIX_MIN: float = 35.0
-BOTTOM_SCOUT_EARLY_SCALE: float = 0.30
-BOTTOM_SCOUT_CONFIRMED_SCALE: float = 0.50
-SKEW_PARTIAL_CAP_SCALE: float = 0.30
+BOTTOM_SCOUT_EARLY_SCALE: float = 0.60
+BOTTOM_SCOUT_CONFIRMED_SCALE: float = 1.00
+SKEW_PARTIAL_CAP_SCALE: float = 0.40
+
+# Market-Level Selective Sell Briefing Thresholds (`TwoWay_Conservative` -12% Panic Block Validated)
+MARKET_PANIC_SELL_BLOCK_DD_MAX: float = -12.0
+MARKET_TREND_OVERHEAT_SMA200_MIN: float = 12.0
+MARKET_TREND_OVERHEAT_RSI_MIN: float = 70.0
+MARKET_STRICT_OVERHEAT_RSI_MIN: float = 68.0
 
 # ---------------------------------------------------------------------------
-# Finviz Rate-Limit / Outage Fallback Universe (Top 30 S&P 500 + Top 30 Nasdaq-100)
+# Method B 70-Stock Sector-Balanced Universe Configuration & Static Fallback
 # ---------------------------------------------------------------------------
+TARGET_UNIVERSE_SIZE: int = 70
+CORE_SP500_TOP_N: int = 42
+CORE_NDX100_TOP_N: int = 30
+MAJOR_SECTOR_MIN_QUOTA: int = 5
+MINOR_SECTOR_MIN_QUOTA: int = 3
+
+SECTOR_CANONICAL_ALIASES: dict[str, str] = {
+    "technology": "Technology",
+    "information technology": "Technology",
+    "healthcare": "Healthcare",
+    "health care": "Healthcare",
+    "financial": "Financial",
+    "financials": "Financial",
+    "financial services": "Financial",
+    "industrials": "Industrials",
+    "consumer cyclical": "Consumer Cyclical",
+    "consumer discretionary": "Consumer Cyclical",
+    "consumer defensive": "Consumer Defensive",
+    "consumer staples": "Consumer Defensive",
+    "communication services": "Communication Services",
+    "energy": "Energy",
+    "utilities": "Utilities",
+    "real estate": "Real Estate",
+    "basic materials": "Basic Materials",
+    "materials": "Basic Materials",
+}
+
+SECTOR_MIN_QUOTAS: dict[str, int] = {
+    "Technology": MAJOR_SECTOR_MIN_QUOTA,
+    "Healthcare": MAJOR_SECTOR_MIN_QUOTA,
+    "Financial": MAJOR_SECTOR_MIN_QUOTA,
+    "Industrials": MAJOR_SECTOR_MIN_QUOTA,
+    "Consumer Cyclical": MAJOR_SECTOR_MIN_QUOTA,
+    "Consumer Defensive": MAJOR_SECTOR_MIN_QUOTA,
+    "Communication Services": MAJOR_SECTOR_MIN_QUOTA,
+    "Energy": MINOR_SECTOR_MIN_QUOTA,
+    "Utilities": MINOR_SECTOR_MIN_QUOTA,
+    "Real Estate": MINOR_SECTOR_MIN_QUOTA,
+    "Basic Materials": MINOR_SECTOR_MIN_QUOTA,
+}
+
+
+def canonical_sector_for_quota(raw_sector: Any) -> str:
+    """Normalize Finviz / GICS sector labels (e.g. `Financials` -> `Financial`) for Method B quota checks."""
+    s = str(raw_sector or "").strip()
+    if not s:
+        return "Unknown"
+    return SECTOR_CANONICAL_ALIASES.get(s.lower(), s)
+
+
+# Legacy Top-30 index anchors kept for backward compatibility
 FALLBACK_SP500_TOP30: list[str] = [
     "AAPL", "NVDA", "MSFT", "AMZN", "GOOGL",
     "META", "TSLA", "BRK-B", "AVGO", "LLY",
@@ -571,65 +652,135 @@ FALLBACK_NDX100_TOP30: list[str] = [
     "HON", "PDD", "PANW", "CMCSA", "GILD",
 ]
 
-# Metadata map (Company, Sector, Industry) used if Finviz is completely unreachable
+# Static 70-stock sector-balanced US mega/large-cap fallback universe (11 sectors >= minimum quotas)
+FALLBACK_UNIVERSE: list[str] = [
+    # 1. Technology (16 >= 5)
+    "AAPL", "NVDA", "MSFT", "AVGO", "ORCL", "CRM", "CSCO", "AMD",
+    "ASML", "MU", "ADBE", "QCOM", "TXN", "INTU", "AMAT", "PANW",
+    # 2. Healthcare (8 >= 5)
+    "LLY", "UNH", "JNJ", "ABBV", "MRK", "TMO", "ABT", "ISRG",
+    # 3. Financial (8 >= 5; includes V/MA payment networks + 6 pure financials)
+    "BRK-B", "JPM", "V", "MA", "BAC", "WFC", "GS", "MS",
+    # 4. Consumer Cyclical (7 >= 5)
+    "AMZN", "TSLA", "HD", "MCD", "BKNG", "TJX", "LOW",
+    # 5. Communication Services (6 >= 5; GOOG consolidated into GOOGL)
+    "GOOGL", "META", "NFLX", "TMUS", "DIS", "CMCSA",
+    # 6. Consumer Defensive (6 >= 5)
+    "WMT", "COST", "PG", "KO", "PEP", "PM",
+    # 7. Industrials (6 >= 5)
+    "GE", "CAT", "RTX", "HON", "UNP", "DE",
+    # 8. Energy (4 >= 3)
+    "XOM", "CVX", "COP", "EOG",
+    # 9. Utilities (3 >= 3)
+    "NEE", "SO", "DUK",
+    # 10. Real Estate (3 >= 3)
+    "PLD", "AMT", "EQIX",
+    # 11. Basic Materials (3 >= 3)
+    "LIN", "SHW", "APD",
+]
+
+assert len(FALLBACK_UNIVERSE) == TARGET_UNIVERSE_SIZE == 70
+assert len(set(FALLBACK_UNIVERSE)) == TARGET_UNIVERSE_SIZE
+
+# Metadata map (Company, Sector, Industry, Index_Tag) used if Finviz is completely unreachable
 FALLBACK_TICKER_METADATA: dict[str, dict[str, Any]] = {
-    "AAPL": {"Company": "Apple Inc", "Sector": "Technology", "Industry": "Consumer Electronics"},
-    "NVDA": {"Company": "NVIDIA Corp", "Sector": "Technology", "Industry": "Semiconductors"},
-    "MSFT": {"Company": "Microsoft Corp", "Sector": "Technology", "Industry": "Software - Infrastructure"},
-    "AMZN": {"Company": "Amazon.com Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail"},
-    "GOOGL": {"Company": "Alphabet Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information"},
-    "META": {"Company": "Meta Platforms Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information"},
-    "TSLA": {"Company": "Tesla Inc", "Sector": "Consumer Cyclical", "Industry": "Auto Manufacturers"},
-    "BRK-B": {"Company": "Berkshire Hathaway Inc", "Sector": "Financial", "Industry": "Insurance - Diversified"},
-    "AVGO": {"Company": "Broadcom Inc", "Sector": "Technology", "Industry": "Semiconductors"},
-    "LLY": {"Company": "Eli Lilly and Co", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
-    "WMT": {"Company": "Walmart Inc", "Sector": "Consumer Defensive", "Industry": "Discount Stores"},
-    "JPM": {"Company": "JPMorgan Chase & Co", "Sector": "Financial", "Industry": "Banks - Diversified"},
-    "V": {"Company": "Visa Inc", "Sector": "Financial", "Industry": "Credit Services"},
-    "XOM": {"Company": "Exxon Mobil Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated"},
-    "MA": {"Company": "Mastercard Inc", "Sector": "Financial", "Industry": "Credit Services"},
-    "ORCL": {"Company": "Oracle Corp", "Sector": "Technology", "Industry": "Software - Infrastructure"},
-    "UNH": {"Company": "UnitedHealth Group Inc", "Sector": "Healthcare", "Industry": "Healthcare Plans"},
-    "COST": {"Company": "Costco Wholesale Corp", "Sector": "Consumer Defensive", "Industry": "Discount Stores"},
-    "NFLX": {"Company": "Netflix Inc", "Sector": "Communication Services", "Industry": "Entertainment"},
-    "PG": {"Company": "Procter & Gamble Co", "Sector": "Consumer Defensive", "Industry": "Household & Personal Products"},
-    "JNJ": {"Company": "Johnson & Johnson", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
-    "HD": {"Company": "Home Depot Inc", "Sector": "Consumer Cyclical", "Industry": "Home Improvement Retail"},
-    "ABBV": {"Company": "AbbVie Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
-    "BAC": {"Company": "Bank of America Corp", "Sector": "Financial", "Industry": "Banks - Diversified"},
-    "KO": {"Company": "Coca-Cola Co", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic"},
-    "CRM": {"Company": "Salesforce Inc", "Sector": "Technology", "Industry": "Software - Application"},
-    "CVX": {"Company": "Chevron Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated"},
-    "TMUS": {"Company": "T-Mobile US Inc", "Sector": "Communication Services", "Industry": "Telecom Services"},
-    "CSCO": {"Company": "Cisco Systems Inc", "Sector": "Technology", "Industry": "Communication Equipment"},
-    "AMD": {"Company": "Advanced Micro Devices Inc", "Sector": "Technology", "Industry": "Semiconductors"},
-    "ASML": {"Company": "ASML Holding NV", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials"},
-    "LIN": {"Company": "Linde Plc", "Sector": "Basic Materials", "Industry": "Specialty Chemicals"},
-    "AZN": {"Company": "AstraZeneca Plc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
-    "PEP": {"Company": "PepsiCo Inc", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic"},
-    "ISRG": {"Company": "Intuitive Surgical Inc", "Sector": "Healthcare", "Industry": "Medical Instruments & Supplies"},
-    "QCOM": {"Company": "Qualcomm Inc", "Sector": "Technology", "Industry": "Semiconductors"},
-    "INTU": {"Company": "Intuit Inc", "Sector": "Technology", "Industry": "Software - Application"},
-    "TXN": {"Company": "Texas Instruments Inc", "Sector": "Technology", "Industry": "Semiconductors"},
-    "AMGN": {"Company": "Amgen Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
-    "BKNG": {"Company": "Booking Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Travel Services"},
-    "ADBE": {"Company": "Adobe Inc", "Sector": "Technology", "Industry": "Software - Application"},
-    "AMAT": {"Company": "Applied Materials Inc", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials"},
-    "HON": {"Company": "Honeywell International Inc", "Sector": "Industrials", "Industry": "Conglomerates"},
-    "PDD": {"Company": "PDD Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail"},
-    "PANW": {"Company": "Palo Alto Networks Inc", "Sector": "Technology", "Industry": "Software - Infrastructure"},
-    "CMCSA": {"Company": "Comcast Corp", "Sector": "Communication Services", "Industry": "Telecom Services"},
-    "GILD": {"Company": "Gilead Sciences Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General"},
+    # Technology (16)
+    "AAPL": {"Company": "Apple Inc", "Sector": "Technology", "Industry": "Consumer Electronics", "Index_Tag": "BOTH"},
+    "NVDA": {"Company": "NVIDIA Corp", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "MSFT": {"Company": "Microsoft Corp", "Sector": "Technology", "Industry": "Software - Infrastructure", "Index_Tag": "BOTH"},
+    "AVGO": {"Company": "Broadcom Inc", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "ORCL": {"Company": "Oracle Corp", "Sector": "Technology", "Industry": "Software - Infrastructure", "Index_Tag": "SP500"},
+    "CRM": {"Company": "Salesforce Inc", "Sector": "Technology", "Industry": "Software - Application", "Index_Tag": "SP500"},
+    "CSCO": {"Company": "Cisco Systems Inc", "Sector": "Technology", "Industry": "Communication Equipment", "Index_Tag": "BOTH"},
+    "AMD": {"Company": "Advanced Micro Devices Inc", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "ASML": {"Company": "ASML Holding NV", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials", "Index_Tag": "NDX100"},
+    "MU": {"Company": "Micron Technology Inc", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "ADBE": {"Company": "Adobe Inc", "Sector": "Technology", "Industry": "Software - Application", "Index_Tag": "BOTH"},
+    "QCOM": {"Company": "Qualcomm Inc", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "TXN": {"Company": "Texas Instruments Inc", "Sector": "Technology", "Industry": "Semiconductors", "Index_Tag": "BOTH"},
+    "INTU": {"Company": "Intuit Inc", "Sector": "Technology", "Industry": "Software - Application", "Index_Tag": "BOTH"},
+    "AMAT": {"Company": "Applied Materials Inc", "Sector": "Technology", "Industry": "Semiconductor Equipment & Materials", "Index_Tag": "BOTH"},
+    "PANW": {"Company": "Palo Alto Networks Inc", "Sector": "Technology", "Industry": "Software - Infrastructure", "Index_Tag": "BOTH"},
+    # Healthcare (8) + extras
+    "LLY": {"Company": "Eli Lilly and Co", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "SP500"},
+    "UNH": {"Company": "UnitedHealth Group Inc", "Sector": "Healthcare", "Industry": "Healthcare Plans", "Index_Tag": "SP500"},
+    "JNJ": {"Company": "Johnson & Johnson", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "SP500"},
+    "ABBV": {"Company": "AbbVie Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "SP500"},
+    "MRK": {"Company": "Merck & Co Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "SP500"},
+    "TMO": {"Company": "Thermo Fisher Scientific Inc", "Sector": "Healthcare", "Industry": "Diagnostics & Research", "Index_Tag": "SP500"},
+    "ABT": {"Company": "Abbott Laboratories", "Sector": "Healthcare", "Industry": "Medical Devices", "Index_Tag": "SP500"},
+    "ISRG": {"Company": "Intuitive Surgical Inc", "Sector": "Healthcare", "Industry": "Medical Instruments & Supplies", "Index_Tag": "BOTH"},
+    "AZN": {"Company": "AstraZeneca Plc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "NDX100"},
+    "AMGN": {"Company": "Amgen Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "BOTH"},
+    "GILD": {"Company": "Gilead Sciences Inc", "Sector": "Healthcare", "Industry": "Drug Manufacturers - General", "Index_Tag": "BOTH"},
+    # Financial (8)
+    "BRK-B": {"Company": "Berkshire Hathaway Inc", "Sector": "Financial", "Industry": "Insurance - Diversified", "Index_Tag": "SP500"},
+    "JPM": {"Company": "JPMorgan Chase & Co", "Sector": "Financial", "Industry": "Banks - Diversified", "Index_Tag": "SP500"},
+    "V": {"Company": "Visa Inc", "Sector": "Financial", "Industry": "Credit Services", "Index_Tag": "SP500"},
+    "MA": {"Company": "Mastercard Inc", "Sector": "Financial", "Industry": "Credit Services", "Index_Tag": "SP500"},
+    "BAC": {"Company": "Bank of America Corp", "Sector": "Financial", "Industry": "Banks - Diversified", "Index_Tag": "SP500"},
+    "WFC": {"Company": "Wells Fargo & Co", "Sector": "Financial", "Industry": "Banks - Diversified", "Index_Tag": "SP500"},
+    "GS": {"Company": "Goldman Sachs Group Inc", "Sector": "Financial", "Industry": "Capital Markets", "Index_Tag": "SP500"},
+    "MS": {"Company": "Morgan Stanley", "Sector": "Financial", "Industry": "Capital Markets", "Index_Tag": "SP500"},
+    # Consumer Cyclical (7) + extras
+    "AMZN": {"Company": "Amazon.com Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail", "Index_Tag": "BOTH"},
+    "TSLA": {"Company": "Tesla Inc", "Sector": "Consumer Cyclical", "Industry": "Auto Manufacturers", "Index_Tag": "BOTH"},
+    "HD": {"Company": "Home Depot Inc", "Sector": "Consumer Cyclical", "Industry": "Home Improvement Retail", "Index_Tag": "SP500"},
+    "MCD": {"Company": "McDonald's Corp", "Sector": "Consumer Cyclical", "Industry": "Restaurants", "Index_Tag": "SP500"},
+    "BKNG": {"Company": "Booking Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Travel Services", "Index_Tag": "BOTH"},
+    "TJX": {"Company": "TJX Companies Inc", "Sector": "Consumer Cyclical", "Industry": "Apparel Retail", "Index_Tag": "SP500"},
+    "LOW": {"Company": "Lowe's Companies Inc", "Sector": "Consumer Cyclical", "Industry": "Home Improvement Retail", "Index_Tag": "SP500"},
+    "PDD": {"Company": "PDD Holdings Inc", "Sector": "Consumer Cyclical", "Industry": "Internet Retail", "Index_Tag": "NDX100"},
+    # Communication Services (6)
+    "GOOGL": {"Company": "Alphabet Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information", "Index_Tag": "BOTH"},
+    "META": {"Company": "Meta Platforms Inc", "Sector": "Communication Services", "Industry": "Internet Content & Information", "Index_Tag": "BOTH"},
+    "NFLX": {"Company": "Netflix Inc", "Sector": "Communication Services", "Industry": "Entertainment", "Index_Tag": "BOTH"},
+    "TMUS": {"Company": "T-Mobile US Inc", "Sector": "Communication Services", "Industry": "Telecom Services", "Index_Tag": "BOTH"},
+    "DIS": {"Company": "Walt Disney Co", "Sector": "Communication Services", "Industry": "Entertainment", "Index_Tag": "SP500"},
+    "CMCSA": {"Company": "Comcast Corp", "Sector": "Communication Services", "Industry": "Telecom Services", "Index_Tag": "BOTH"},
+    # Consumer Defensive (6)
+    "WMT": {"Company": "Walmart Inc", "Sector": "Consumer Defensive", "Industry": "Discount Stores", "Index_Tag": "SP500"},
+    "COST": {"Company": "Costco Wholesale Corp", "Sector": "Consumer Defensive", "Industry": "Discount Stores", "Index_Tag": "BOTH"},
+    "PG": {"Company": "Procter & Gamble Co", "Sector": "Consumer Defensive", "Industry": "Household & Personal Products", "Index_Tag": "SP500"},
+    "KO": {"Company": "Coca-Cola Co", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic", "Index_Tag": "SP500"},
+    "PEP": {"Company": "PepsiCo Inc", "Sector": "Consumer Defensive", "Industry": "Beverages - Non-Alcoholic", "Index_Tag": "BOTH"},
+    "PM": {"Company": "Philip Morris International Inc", "Sector": "Consumer Defensive", "Industry": "Tobacco", "Index_Tag": "SP500"},
+    # Industrials (6)
+    "GE": {"Company": "GE Aerospace", "Sector": "Industrials", "Industry": "Aerospace & Defense", "Index_Tag": "SP500"},
+    "CAT": {"Company": "Caterpillar Inc", "Sector": "Industrials", "Industry": "Farm & Heavy Construction Machinery", "Index_Tag": "SP500"},
+    "RTX": {"Company": "RTX Corp", "Sector": "Industrials", "Industry": "Aerospace & Defense", "Index_Tag": "SP500"},
+    "HON": {"Company": "Honeywell International Inc", "Sector": "Industrials", "Industry": "Conglomerates", "Index_Tag": "BOTH"},
+    "UNP": {"Company": "Union Pacific Corp", "Sector": "Industrials", "Industry": "Railroads", "Index_Tag": "SP500"},
+    "DE": {"Company": "Deere & Co", "Sector": "Industrials", "Industry": "Farm & Heavy Construction Machinery", "Index_Tag": "SP500"},
+    # Energy (4)
+    "XOM": {"Company": "Exxon Mobil Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated", "Index_Tag": "SP500"},
+    "CVX": {"Company": "Chevron Corp", "Sector": "Energy", "Industry": "Oil & Gas Integrated", "Index_Tag": "SP500"},
+    "COP": {"Company": "ConocoPhillips", "Sector": "Energy", "Industry": "Oil & Gas E&P", "Index_Tag": "SP500"},
+    "EOG": {"Company": "EOG Resources Inc", "Sector": "Energy", "Industry": "Oil & Gas E&P", "Index_Tag": "SP500"},
+    # Utilities (3)
+    "NEE": {"Company": "NextEra Energy Inc", "Sector": "Utilities", "Industry": "Utilities - Regulated Electric", "Index_Tag": "SP500"},
+    "SO": {"Company": "Southern Co", "Sector": "Utilities", "Industry": "Utilities - Regulated Electric", "Index_Tag": "SP500"},
+    "DUK": {"Company": "Duke Energy Corp", "Sector": "Utilities", "Industry": "Utilities - Regulated Electric", "Index_Tag": "SP500"},
+    # Real Estate (3)
+    "PLD": {"Company": "Prologis Inc", "Sector": "Real Estate", "Industry": "REIT - Industrial", "Index_Tag": "SP500"},
+    "AMT": {"Company": "American Tower Corp", "Sector": "Real Estate", "Industry": "REIT - Specialty", "Index_Tag": "SP500"},
+    "EQIX": {"Company": "Equinix Inc", "Sector": "Real Estate", "Industry": "REIT - Specialty", "Index_Tag": "SP500"},
+    # Basic Materials (3)
+    "LIN": {"Company": "Linde Plc", "Sector": "Basic Materials", "Industry": "Specialty Chemicals", "Index_Tag": "BOTH"},
+    "SHW": {"Company": "Sherwin-Williams Co", "Sector": "Basic Materials", "Industry": "Specialty Chemicals", "Index_Tag": "SP500"},
+    "APD": {"Company": "Air Products and Chemicals Inc", "Sector": "Basic Materials", "Industry": "Specialty Chemicals", "Index_Tag": "SP500"},
 }
 
 
-def get_fallback_universe_tickers() -> list[str]:
-    """Return deduplicated normalized backup universe tickers (S&P 500 Top 30 + Nasdaq-100 Top 30)."""
+def get_fallback_universe_tickers(target_size: int = TARGET_UNIVERSE_SIZE) -> list[str]:
+    """Return deduplicated normalized backup universe tickers (70-stock sector-balanced `FALLBACK_UNIVERSE`)."""
     seen: set[str] = set()
     out: list[str] = []
-    for raw in FALLBACK_SP500_TOP30 + FALLBACK_NDX100_TOP30:
+    for raw in FALLBACK_UNIVERSE:
         norm = normalize_ticker(raw)
         if norm and norm not in seen:
             seen.add(norm)
             out.append(norm)
+            if target_size > 0 and len(out) >= target_size:
+                break
     return out

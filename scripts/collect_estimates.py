@@ -24,7 +24,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from config import get_fallback_universe_tickers, normalize_ticker  # noqa: E402
+from config import TARGET_UNIVERSE_SIZE, get_fallback_universe_tickers, normalize_ticker  # noqa: E402
 from stock_engine import (  # noqa: E402
     _case_insensitive_get,
     _extract_period_row,
@@ -166,19 +166,19 @@ def resolve_target_tickers(override_tickers: str | None = None, csv_path: Path |
     try:
         from universe import build_universe
 
-        tickers, _ = build_universe(force_refresh=True)
+        tickers, _ = build_universe(target_size=TARGET_UNIVERSE_SIZE, force_refresh=True)
         cleaned = [normalize_ticker(t) for t in (tickers or []) if normalize_ticker(t)]
         deduped = list(dict.fromkeys(cleaned))
-        if len(deduped) >= 25:
-            logger.info("Loaded %d live universe tickers via universe.py.", len(deduped))
+        if len(deduped) >= 40:
+            logger.info("Loaded %d live Method-B universe tickers via universe.py.", len(deduped))
             base_list = deduped
         else:
-            logger.warning("Live universe returned %d tickers (<25); falling back to config.py backup list.", len(deduped))
+            logger.warning("Live universe returned %d tickers (<40); falling back to config.py 70-stock backup list.", len(deduped))
     except Exception as exc:
-        logger.warning("universe.build_universe failed (%s); falling back to config.py backup list.", exc)
+        logger.warning("universe.build_universe failed (%s); falling back to config.py 70-stock backup list.", exc)
 
     if not base_list:
-        base_list = get_fallback_universe_tickers()
+        base_list = get_fallback_universe_tickers(target_size=TARGET_UNIVERSE_SIZE)
         logger.info("Using %d fallback tickers from config.py.", len(base_list))
 
     merged = list(dict.fromkeys([*base_list, *extra_wl]))
@@ -220,27 +220,84 @@ def _resolve_fiscal_refs(tk: yf.Ticker) -> tuple[str, str]:
     return f"{now_yr:04d}-12", f"{now_yr + 1:04d}-12"
 
 
-def _fetch_single_ticker_snapshot(sym: str, trade_date: str, max_retries: int = 2) -> list[dict[str, Any]]:
+def _prefetch_batch_closes(tickers: list[str], trade_date: str, chunk_size: int = 35) -> dict[str, float]:
+    """Batch-download 10d daily Close prices in chunks of 35 to minimize per-ticker Yahoo HTTP calls."""
+    target_ts = pd.Timestamp(trade_date)
+    close_map: dict[str, float] = {}
+    if not tickers:
+        return close_map
+
+    for start in range(0, len(tickers), chunk_size):
+        chunk = tickers[start : start + chunk_size]
+        try:
+            raw = yf.download(
+                chunk,
+                period="10d",
+                interval="1d",
+                group_by="ticker",
+                auto_adjust=False,
+                progress=False,
+                threads=True,
+            )
+            has_multi = isinstance(raw.columns, pd.MultiIndex) if raw is not None and not raw.empty else False
+            for sym in chunk:
+                sub = pd.DataFrame()
+                if raw is not None and not raw.empty:
+                    if has_multi:
+                        if sym in raw.columns.get_level_values(0):
+                            sub = raw[sym]
+                        elif sym in raw.columns.get_level_values(-1):
+                            sub = raw.xs(sym, axis=1, level=-1)
+                    elif len(chunk) == 1:
+                        sub = raw
+                if not sub.empty and "Close" in sub.columns:
+                    p_clean = sub.dropna(subset=["Close"]).copy()
+                    if not p_clean.empty:
+                        p_idx = pd.to_datetime(p_clean.index, errors="coerce")
+                        if getattr(p_idx, "tz", None) is not None:
+                            p_idx = p_idx.tz_convert("America/New_York").tz_localize(None)
+                        p_clean.index = p_idx.normalize()
+                        p_clean = p_clean[~p_clean.index.isna()].sort_index(ascending=True)
+                        le_sub = p_clean[p_clean.index <= target_ts]
+                        if not le_sub.empty:
+                            close_map[sym] = round(float(le_sub["Close"].iloc[-1]), 4)
+                        else:
+                            close_map[sym] = round(float(p_clean["Close"].iloc[-1]), 4)
+        except Exception as exc:
+            logger.warning("Batch close prefetch chunk failed (%s); individual fallback will handle.", exc)
+        if start + chunk_size < len(tickers):
+            time.sleep(0.35)
+
+    return close_map
+
+
+def _fetch_single_ticker_snapshot(
+    sym: str,
+    trade_date: str,
+    max_retries: int = 2,
+    prefetched_close: float | None = None,
+) -> list[dict[str, Any]]:
     """Fetch `0y` and `+1y` consensus rows for `sym` as of `trade_date` with up to `max_retries` retries."""
     target_ts = pd.Timestamp(trade_date)
 
     for attempt in range(max_retries + 1):
         try:
             tk = yf.Ticker(sym)
-            p_hist = tk.history(period="10d", interval="1d", auto_adjust=False)
-            close_price: float | None = None
-            if isinstance(p_hist, pd.DataFrame) and not p_hist.empty and "Close" in p_hist.columns:
-                p_clean = p_hist.dropna(subset=["Close"]).copy()
-                p_idx = pd.to_datetime(p_clean.index, errors="coerce")
-                if getattr(p_idx, "tz", None) is not None:
-                    p_idx = p_idx.tz_convert("America/New_York").tz_localize(None)
-                p_clean.index = p_idx.normalize()
-                p_clean = p_clean[~p_clean.index.isna()].sort_index(ascending=True)
-                sub = p_clean[p_clean.index <= target_ts]
-                if not sub.empty:
-                    close_price = round(float(sub["Close"].iloc[-1]), 4)
-                elif not p_clean.empty:
-                    close_price = round(float(p_clean["Close"].iloc[-1]), 4)
+            close_price: float | None = prefetched_close
+            if close_price is None:
+                p_hist = tk.history(period="10d", interval="1d", auto_adjust=False)
+                if isinstance(p_hist, pd.DataFrame) and not p_hist.empty and "Close" in p_hist.columns:
+                    p_clean = p_hist.dropna(subset=["Close"]).copy()
+                    p_idx = pd.to_datetime(p_clean.index, errors="coerce")
+                    if getattr(p_idx, "tz", None) is not None:
+                        p_idx = p_idx.tz_convert("America/New_York").tz_localize(None)
+                    p_clean.index = p_idx.normalize()
+                    p_clean = p_clean[~p_clean.index.isna()].sort_index(ascending=True)
+                    sub = p_clean[p_clean.index <= target_ts]
+                    if not sub.empty:
+                        close_price = round(float(sub["Close"].iloc[-1]), 4)
+                    elif not p_clean.empty:
+                        close_price = round(float(p_clean["Close"].iloc[-1]), 4)
 
             ee_df = getattr(tk, "earnings_estimate", None)
             re_df = getattr(tk, "revenue_estimate", None)
@@ -360,11 +417,17 @@ def main(argv: list[str] | None = None) -> int:
         logger.error("No target tickers resolved; aborting.")
         return 1
 
+    batch_closes = _prefetch_batch_closes(tickers, trade_date=trade_date, chunk_size=35)
     all_rows: list[dict[str, Any]] = []
     succeeded = 0
 
     for idx, sym in enumerate(tickers, start=1):
-        t_rows = _fetch_single_ticker_snapshot(sym, trade_date=trade_date, max_retries=2)
+        t_rows = _fetch_single_ticker_snapshot(
+            sym,
+            trade_date=trade_date,
+            max_retries=2,
+            prefetched_close=batch_closes.get(sym),
+        )
         has_est = any(bool(r.get("eps_avg") or r.get("rev_avg")) for r in t_rows)
         if t_rows and has_est:
             succeeded += 1

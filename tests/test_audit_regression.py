@@ -34,6 +34,7 @@ import macro_engine
 import scorer
 import stock_engine
 import ui_styles
+import universe
 import watchlist_store
 from scripts import collect_estimates
 
@@ -674,7 +675,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(len(res_cleared), 4)
 
     def test_15_phase2_hy_spread_asymmetric_healing_and_nfci_thresholds(self) -> None:
-        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v6")
+        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v7")
         idx = pd.bdate_range("2026-09-01", periods=65)
 
         # 1) HY 5.8% & >= SMA20 (widening above 5.5%) -> RED
@@ -734,7 +735,7 @@ class TestAuditRegressions(unittest.TestCase):
             "skew": {"id": "skew", "group": "T", "name": "SKEW", "display_value": "132.0", "value": 132.0, "risk_level": "GREEN", "display_tone": "GREEN", "is_bottom_signal": False},
         }
 
-        # 1) Term Premium >= 1.0% sole RED (HY & MOVE GREEN, Group B RED < 2) -> YELLOW (STRICT, 0.50), NOT RED(0.0)
+        # 1) Term Premium >= 1.0% sole RED (HY & MOVE GREEN, Group B RED < 2) -> YELLOW (STRICT, 0.60), NOT RED(0.0)
         md_tp_sole = {
             "hy_spread": _card("hy_spread", "A", "GREEN"),
             "move": _card("move", "A", "GREEN"),
@@ -747,9 +748,9 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(res_tp["macro_status"], "YELLOW")
         self.assertEqual(res_tp["macro_caution_tier"], "STRICT")
         self.assertEqual(res_tp["tactical_action"], "NORMAL_HOLD")
-        self.assertAlmostEqual(res_tp["position_scale"], 0.50)
+        self.assertAlmostEqual(res_tp["position_scale"], 0.60)
         badges_tp = macro_engine.resolve_tier_header_badges(res_tp)
-        self.assertIn("Macro 복합 주의 · 비중 50%", badges_tp["tier1_header_badge"])
+        self.assertIn("Macro 복합 주의 · 비중 60%", badges_tp["tier1_header_badge"])
 
         # Also verify 21D change >= +0.40%p adds "단기 금리 급등 주의"
         tp_idx = pd.bdate_range("2026-11-01", periods=25)
@@ -758,7 +759,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertTrue(tp_card["is_rate_surge_21d"])
         self.assertIn("단기 금리 급등 주의", tp_card["interpretation"])
 
-        # 2) Mild YELLOW (0.75): e.g. PPI > CPI alone (Group A all GREEN, Group B 1 YELLOW)
+        # 2) Mild YELLOW (0.85): e.g. PPI > CPI alone (Group A all GREEN, Group B 1 YELLOW)
         md_mild = {
             "hy_spread": _card("hy_spread", "A", "GREEN"),
             "move": _card("move", "A", "GREEN"),
@@ -770,23 +771,23 @@ class TestAuditRegressions(unittest.TestCase):
         res_mild = macro_engine.evaluate_priority_tree(md_mild, calm_tactical)
         self.assertEqual(res_mild["macro_status"], "YELLOW")
         self.assertEqual(res_mild["macro_caution_tier"], "MILD")
-        self.assertAlmostEqual(res_mild["position_scale"], 0.75)
-        self.assertIn("Macro 경미 주의 · 비중 75%", macro_engine.resolve_tier_header_badges(res_mild)["tier1_header_badge"])
+        self.assertAlmostEqual(res_mild["position_scale"], 0.85)
+        self.assertIn("Macro 경미 주의 · 비중 85%", macro_engine.resolve_tier_header_badges(res_mild)["tier1_header_badge"])
 
-        # Mild YELLOW triggers BUY_STEP_1 at VIX = 21.5 (scale 0.75), whereas Strict YELLOW skips VIX 20~25 (NORMAL_HOLD, scale 0.50)
+        # Mild YELLOW triggers BUY_STEP_1 at VIX = 21.5 (scale 1.00), whereas Strict YELLOW triggers BUY_STEP_1 * 0.75 = 0.75 (no Step-1 skip)
         vix21_tactical = dict(
             calm_tactical,
             vix=dict(calm_tactical["vix"], value=21.5, vix_stage=1),
         )
         res_mild_vix21 = macro_engine.evaluate_priority_tree(md_mild, vix21_tactical)
         self.assertEqual(res_mild_vix21["tactical_action"], "BUY_STEP_1")
-        self.assertAlmostEqual(res_mild_vix21["position_scale"], 0.75)
+        self.assertAlmostEqual(res_mild_vix21["position_scale"], 1.00)
 
         md_strict_ab = dict(md_mild, move=_card("move", "A", "YELLOW"))  # Group A 1 YELLOW + Group B 1 YELLOW -> STRICT
         res_strict_vix21 = macro_engine.evaluate_priority_tree(md_strict_ab, vix21_tactical)
         self.assertEqual(res_strict_vix21["macro_caution_tier"], "STRICT")
-        self.assertEqual(res_strict_vix21["tactical_action"], "NORMAL_HOLD")
-        self.assertAlmostEqual(res_strict_vix21["position_scale"], 0.50)
+        self.assertEqual(res_strict_vix21["tactical_action"], "BUY_STEP_1")
+        self.assertAlmostEqual(res_strict_vix21["position_scale"], 0.75)
 
     def test_17_phase2_bottom_scout_two_stage_and_overheated_split_with_short_timing(self) -> None:
         def _card(cid: str, grp: str, rl: str = "GREEN", btm: bool = False) -> dict[str, object]:
@@ -819,13 +820,13 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(res_early["macro_status"], "RED")
         self.assertFalse(res_early["macro_bottom_turn"])
         self.assertEqual(res_early["tactical_action"], "BOTTOM_SCOUT")
-        self.assertEqual(res_early["bottom_scout_mode"], "EARLY_30")
-        self.assertAlmostEqual(res_early["position_scale"], 0.30)
+        self.assertEqual(res_early["bottom_scout_mode"], "EARLY")
+        self.assertAlmostEqual(res_early["position_scale"], 0.60)
         b_early = macro_engine.resolve_tier_header_badges(res_early)
         self.assertIn("선행 바닥 정찰", b_early["tier1_turn_badge"])
-        self.assertIn("30%", b_early["tier2_header_badge"])
+        self.assertIn("60%", b_early["tier2_header_badge"])
 
-        # 2) Confirmed Bottom Scout (`CONFIRMED_50`, 0.50): Macro RED + macro_bottom_turn=True (Group B bottoms >= 2)
+        # 2) Confirmed Bottom Scout (`CONFIRMED`, 1.00): Macro RED + macro_bottom_turn=True (Group B bottoms >= 2)
         md_red_conf = dict(
             md_red_early,
             sahm=_card("sahm", "B", "RED", btm=True),
@@ -834,13 +835,13 @@ class TestAuditRegressions(unittest.TestCase):
         res_conf = macro_engine.evaluate_priority_tree(md_red_conf, tc_deep)
         self.assertTrue(res_conf["macro_bottom_turn"])
         self.assertEqual(res_conf["tactical_action"], "BOTTOM_SCOUT")
-        self.assertEqual(res_conf["bottom_scout_mode"], "CONFIRMED_50")
-        self.assertAlmostEqual(res_conf["position_scale"], 0.50)
+        self.assertEqual(res_conf["bottom_scout_mode"], "CONFIRMED")
+        self.assertAlmostEqual(res_conf["position_scale"], 1.00)
         b_conf = macro_engine.resolve_tier_header_badges(res_conf)
         self.assertIn("매크로 바닥 전환", b_conf["tier1_turn_badge"])
-        self.assertIn("50%", b_conf["tier2_header_badge"])
+        self.assertIn("100%", b_conf["tier2_header_badge"])
 
-        # 3) OVERHEATED_CAUTION split: RSI >= 75 -> 0.0 (blocks short-term timing) vs SKEW-only -> 0.30 (does NOT block)
+        # 3) OVERHEATED_CAUTION split: RSI >= 75 -> 0.0 (blocks short-term timing) vs SKEW-only -> 0.40 (does NOT block)
         md_green = {k: _card(k, "A" if k in ("hy_spread", "move", "term_premium_10y") else "B", "GREEN") for k in md_red_early}
         tc_rsi_lock = {
             "vix": {"id": "vix", "group": "T", "name": "VIX", "display_value": "13.5", "value": 13.5, "risk_level": "GREEN", "display_tone": "GREEN", "vix_stage": 0, "vix_peaked_out": False, "is_bottom_signal": False},
@@ -861,11 +862,11 @@ class TestAuditRegressions(unittest.TestCase):
         res_skew = macro_engine.evaluate_priority_tree(md_green, tc_skew_only)
         self.assertEqual(res_skew["tactical_action"], "OVERHEATED_CAUTION")
         self.assertEqual(res_skew["overheated_submode"], "SKEW_PARTIAL")
-        self.assertAlmostEqual(res_skew["position_scale"], 0.30)
-        self.assertIn("옵션 SKEW 경계 · 목표가 종목만 30%", macro_engine.resolve_tier_header_badges(res_skew)["tier2_header_badge"])
+        self.assertAlmostEqual(res_skew["position_scale"], 0.40)
+        self.assertIn("옵션 SKEW 경계 · 목표가 종목만 40%", macro_engine.resolve_tier_header_badges(res_skew)["tier2_header_badge"])
 
         # Verify evaluate_short_term_timing blocking behavior:
-        # RSI_LOCK (0.0) -> TOP_ALERT_HOLD (`⛔`), whereas SKEW_PARTIAL (0.30) & EARLY_30 (0.30) -> NOT blocked + 30% cap note
+        # RSI_LOCK (0.0) -> TOP_ALERT_HOLD (`⛔`), whereas SKEW_PARTIAL (0.40) & EARLY (0.60) -> NOT blocked + budget cap note
         rebound_prices = pd.DataFrame(
             {
                 "Open": np.concatenate([np.linspace(110, 95, 35), np.array([95.5, 96.0, 96.5, 97.5, 99.0])]),
@@ -891,16 +892,16 @@ class TestAuditRegressions(unittest.TestCase):
 
         st_skew_open = stock_engine.evaluate_short_term_timing(price_df=rebound_prices, stock_row=sb_stock, macro_dash=res_skew)
         self.assertNotEqual(st_skew_open["code"], "TOP_ALERT_HOLD")
-        self.assertIn("현재 시장 제한 예산(30%) 한도 내 대응", st_skew_open["verdict_message"])
+        self.assertIn("현재 시장 제한 예산(40%) 한도 내 대응", st_skew_open["verdict_message"])
 
         st_early_open = stock_engine.evaluate_short_term_timing(price_df=rebound_prices, stock_row=sb_stock, macro_dash=res_early)
         self.assertNotEqual(st_early_open["code"], "TOP_ALERT_HOLD")
-        self.assertIn("현재 시장 제한 예산(30%) 한도 내 대응", st_early_open["verdict_message"])
+        self.assertIn("현재 시장 제한 예산(60%) 한도 내 대응", st_early_open["verdict_message"])
 
-        # Also check Gemini AI prompt carries Phase 2 context accurately
+        # Also check Gemini AI prompt carries Phase 4 context accurately
         ai_prompt_skew = ai_analyst._build_analyst_prompt(sb_stock, [], macro_context=res_skew, short_term_timing=st_skew_open)
         self.assertIn("옵션 SKEW 단독 경계", ai_prompt_skew)
-        self.assertIn("30%", ai_prompt_skew)
+        self.assertIn("40%", ai_prompt_skew)
 
     def test_18_premarket_vix_future_date_filtering(self) -> None:
         gspc_dates = pd.to_datetime(["2026-12-22", "2026-12-23", "2026-12-24"])
@@ -1247,8 +1248,8 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertFalse(scorer.detect_sector_concentration(div_top5)["is_concentrated"])
 
     def test_23_ai_analyst_v7_contrarian_prompt_and_phase3_fields(self) -> None:
-        self.assertEqual(ai_analyst.AI_CACHE_PREFIX, "ai_report:v7:")
-        self.assertEqual(ai_analyst.get_ai_report_cache_key("msft"), "ai_report:v7:MSFT")
+        self.assertEqual(ai_analyst.AI_CACHE_PREFIX, "ai_report:v8:")
+        self.assertEqual(ai_analyst.get_ai_report_cache_key("msft"), "ai_report:v8:MSFT")
 
         sample_stock = {
             "Ticker": "NKE",
@@ -1584,15 +1585,19 @@ class TestAuditRegressions(unittest.TestCase):
         md_mild = dict(md_green, inflation_cross=_mc("inflation_cross", "B", "PPI +3.10% / CPI +2.80%", "YELLOW"))
         b_mild = macro_engine.evaluate_priority_tree(md_mild, _tc())["strategy_briefing"]
         self.assertIn("PPI +3.10% / CPI +2.80%", b_mild["situation_summary"])
-        self.assertIn("**평소 예산의 75%**", b_mild["buy_guidance"])
+        self.assertIn("**평소 예산의 85%**", b_mild["buy_guidance"])
 
         md_strict = dict(md_mild, term_premium_10y=_mc("term_premium_10y", "A", "+1.06%", "RED"))
-        b_strict = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=21.4))["strategy_briefing"]
+        b_strict = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=17.4))["strategy_briefing"]
         self.assertIn("10년물 Term Premium(+1.06%)", b_strict["situation_summary"])
-        self.assertIn("VIX(21.40)", b_strict["situation_summary"])
-        self.assertIn("**평소 예산의 50%**", b_strict["buy_guidance"])
+        self.assertIn("VIX(17.40)", b_strict["situation_summary"])
+        self.assertIn("**평소 예산의 60%**", b_strict["buy_guidance"])
 
-        # 2) OVERHEATED_CAUTION (RSI_LOCK 0% vs SKEW_PARTIAL 30%)
+        b_strict_step1 = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=21.4))["strategy_briefing"]
+        self.assertIn("VIX(21.40)", b_strict_step1["situation_summary"])
+        self.assertIn("**평소 예산의 75%**", b_strict_step1["buy_guidance"])
+
+        # 2) OVERHEATED_CAUTION (RSI_LOCK 0% vs SKEW_PARTIAL 40%)
         b_rsi = macro_engine.evaluate_priority_tree(md_green, _tc(vix=13.6, dd=-0.3, rsi=76.8, skew=153.0))["strategy_briefing"]
         self.assertIn("S&P 500 RSI(76.8)", b_rsi["situation_summary"])
         self.assertIn("**평소 예산의 0%(추격 매수 보류)**", b_rsi["buy_guidance"])
@@ -1601,28 +1606,30 @@ class TestAuditRegressions(unittest.TestCase):
         b_skew = macro_engine.evaluate_priority_tree(md_green, _tc(vix=13.4, dd=-0.8, rsi=58.0, skew=154.5))["strategy_briefing"]
         self.assertIn("VIX(13.40)", b_skew["situation_summary"])
         self.assertIn("SKEW(154.50)", b_skew["situation_summary"])
-        self.assertIn("**평소 예산의 30%**", b_skew["buy_guidance"])
+        self.assertIn("**평소 예산의 40%**", b_skew["buy_guidance"])
 
-        # 3) BUY_STEP (100% / 75% / 50%)
+        # 3) BUY_STEP (100~160% acceleration; MILD stage 2 -> 120%)
         b_buy = macro_engine.evaluate_priority_tree(md_mild, _tc(vix=26.5, dd=-11.8, rsi=34.0, peaked=True))["strategy_briefing"]
         self.assertIn("VIX(26.50)", b_buy["situation_summary"])
         self.assertIn("-11.80%", b_buy["situation_summary"])
-        self.assertIn("**평소 예산의 75%**", b_buy["buy_guidance"])
+        self.assertIn("**평소 예산의 120%**", b_buy["buy_guidance"])
+        self.assertIn("대기 현금", b_buy["buy_guidance"])
         self.assertIn("1~2주", b_buy["buy_guidance"])
 
-        # 4) LOCK_DEFENSE (0%)
+        # 4) LOCK_DEFENSE (0%, DD -12.5% <= -12.0% -> PANIC_SELL_BLOCK_0)
         md_red = dict(md_green, hy_spread=_mc("hy_spread", "A", "5.85%", "RED"), move=_mc("move", "A", "134.20", "RED"))
         b_lock = macro_engine.evaluate_priority_tree(md_red, _tc(vix=28.0, dd=-12.5))["strategy_briefing"]
         self.assertIn("High Yield Spread(5.85%)", b_lock["situation_summary"])
         self.assertIn("MOVE(134.20)", b_lock["situation_summary"])
         self.assertIn("**평소 예산의 0%(신규 매수 보류)**", b_lock["buy_guidance"])
+        self.assertIn("패닉", b_lock["sell_hold_guidance"])
         self.assertIn("실적 하향 주의", b_lock["sell_hold_guidance"])
 
-        # 5) BOTTOM_SCOUT (EARLY_30 30% & CONFIRMED_50 50%)
+        # 5) BOTTOM_SCOUT (EARLY 60% & CONFIRMED 100%)
         md_early = dict(md_red, move=_mc("move", "A", "118.00", "YELLOW", btm=True))
         b_early = macro_engine.evaluate_priority_tree(md_early, _tc(vix=36.0, dd=-19.4, rsi=27.5, peaked=True))["strategy_briefing"]
         self.assertIn("-19.40%", b_early["situation_summary"])
-        self.assertIn("**평소 예산의 30%**", b_early["buy_guidance"])
+        self.assertIn("**평소 예산의 60%**", b_early["buy_guidance"])
         self.assertIn("패닉 투매", b_early["sell_hold_guidance"])
 
         md_conf = dict(
@@ -1632,7 +1639,7 @@ class TestAuditRegressions(unittest.TestCase):
         )
         b_conf = macro_engine.evaluate_priority_tree(md_conf, _tc(vix=36.0, dd=-19.4, rsi=27.5, peaked=True))["strategy_briefing"]
         self.assertIn("NFCI(+0.11)", b_conf["situation_summary"])
-        self.assertIn("**평소 예산의 50%**", b_conf["buy_guidance"])
+        self.assertIn("**평소 예산의 100%**", b_conf["buy_guidance"])
 
         # Verify SQLite cache backfill in get_macro_dashboard when legacy cached entry lacked `strategy_briefing`
         with tempfile.TemporaryDirectory(prefix="uvs_brief_cache_") as tmp:
@@ -2062,6 +2069,471 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(vm_col_cfg["시가총액"]["type_config"]["format"], "$%,.1fB")
         self.assertIn(".st-key-vm_filter_bar", ui_styles.CUSTOM_CSS)
         self.assertIn(".vm-table-guide", ui_styles.CUSTOM_CSS)
+
+    def test_29_method_b_70_stock_universe_quotas_trimming_and_fallback_integrity(self) -> None:
+        """Verify Method-B 70-stock universe extraction, 11-sector minimum quotas, non-core-first trimming, and 70-stock fallback."""
+        self.assertEqual(config.TARGET_UNIVERSE_SIZE, 70)
+        self.assertEqual(config.CORE_SP500_TOP_N, 42)
+        self.assertEqual(config.CORE_NDX100_TOP_N, 30)
+
+        # 1) Static 70-stock fallback integrity & 11-sector quota compliance
+        fb_tickers = config.get_fallback_universe_tickers()
+        self.assertEqual(len(fb_tickers), 70)
+        self.assertEqual(len(set(fb_tickers)), 70)
+        self.assertIn("GOOGL", fb_tickers)
+        self.assertNotIn("GOOG", fb_tickers)
+        self.assertIn("BRK-B", fb_tickers)
+        self.assertNotIn("BRK.B", fb_tickers)
+
+        fb_df = universe._build_fallback_dataframe()
+        self.assertEqual(len(fb_df), 70)
+        fb_sec_counts = fb_df["Sector"].map(config.canonical_sector_for_quota).value_counts().to_dict()
+        for canon_sec, min_q in config.SECTOR_MIN_QUOTAS.items():
+            self.assertGreaterEqual(
+                fb_sec_counts.get(canon_sec, 0),
+                min_q,
+                f"Fallback universe sector `{canon_sec}` count {fb_sec_counts.get(canon_sec, 0)} < minimum quota {min_q}",
+            )
+
+        # 2) Case A: Core < 70 with deficient sectors -> Step 2 fills deficient sectors & Step 3 fills to exact 70
+        # Build synthetic S&P 500 pool (120 rows) where top 42 + NDX top 30 are heavily Tech/Comm concentrated
+        sp_rows: list[dict[str, object]] = []
+        mcap_cursor = 4000e9
+        # Top 42 S&P 500: 24 Tech, 10 Comm, 8 Financial (0 Utilities, 0 Real Estate, 0 Basic Materials, 0 Energy, 0 Healthcare, 0 Industrials, 0 Cons Def, 0 Cons Cyc)
+        for i in range(42):
+            sec = "Technology" if i < 24 else ("Communication Services" if i < 34 else "Financial")
+            tkr = "GOOGL" if i == 2 else ("GOOG" if i == 3 else ("BRK.B" if i == 35 else f"SP_CORE_{i:02d}"))
+            sp_rows.append({"Ticker": tkr, "Company": f"Co {tkr}", "Sector": sec, "Industry": "General", "Market Cap": mcap_cursor - i * 20e9})
+
+        # Add remaining S&P 500 ranks 43..140 covering all 11 sectors with >= 7 stocks each
+        all_11_sectors = list(config.SECTOR_MIN_QUOTAS.keys())
+        for j in range(98):
+            sec = all_11_sectors[j % len(all_11_sectors)]
+            sp_rows.append({
+                "Ticker": f"SP_POOL_{j:03d}",
+                "Company": f"Pool {j}",
+                "Sector": sec,
+                "Industry": "General",
+                "Market Cap": 3000e9 - j * 15e9,
+            })
+
+        # NDX Top 30: 22 overlap with SP_CORE + 8 unique NDX Tech/Healthcare stocks
+        ndx_rows: list[dict[str, object]] = []
+        for k in range(22):
+            ndx_rows.append(dict(sp_rows[k]))
+        for k in range(8):
+            ndx_rows.append({
+                "Ticker": f"NDX_ONLY_{k:02d}",
+                "Company": f"NDX {k}",
+                "Sector": "Technology" if k < 6 else "Healthcare",
+                "Industry": "General",
+                "Market Cap": 1900e9 - k * 10e9,
+            })
+
+        sel_a = universe.select_method_b_universe(pd.DataFrame(sp_rows), pd.DataFrame(ndx_rows), target_size=70)
+        self.assertEqual(len(sel_a), 70)
+        self.assertEqual(len(set(sel_a["Ticker"])), 70)
+        self.assertIn("GOOGL", sel_a["Ticker"].tolist())
+        self.assertNotIn("GOOG", sel_a["Ticker"].tolist())
+        self.assertIn("BRK-B", sel_a["Ticker"].tolist())
+        sec_counts_a = sel_a["Sector"].map(config.canonical_sector_for_quota).value_counts().to_dict()
+        for canon_sec, min_q in config.SECTOR_MIN_QUOTAS.items():
+            self.assertGreaterEqual(sec_counts_a.get(canon_sec, 0), min_q, f"Case A missing quota for {canon_sec}")
+
+        # 3) Case B: Core + Step 2 Quota Additions > 70 -> Step 3 trims back to exact 70, preserving quotas and trimming non-core first
+        # Make NDX Top 30 mostly disjoint (24 unique NDX Tech stocks) so Step 1 Core alone = 41 + 24 = 65 stocks,
+        # and Step 2 adds ~27 quota stocks -> ~92 stocks > 70 -> must trim back to exact 70!
+        ndx_disjoint = [dict(sp_rows[k]) for k in range(6)] + [
+            {
+                "Ticker": f"NDX_TECH_{k:02d}",
+                "Company": f"NDX Tech {k}",
+                "Sector": "Technology",
+                "Industry": "Software",
+                "Market Cap": 1200e9 - k * 5e9,
+            }
+            for k in range(24)
+        ]
+        sel_b = universe.select_method_b_universe(pd.DataFrame(sp_rows), pd.DataFrame(ndx_disjoint), target_size=70)
+        self.assertEqual(len(sel_b), 70)
+        self.assertEqual(len(set(sel_b["Ticker"])), 70)
+        sec_counts_b = sel_b["Sector"].map(config.canonical_sector_for_quota).value_counts().to_dict()
+        for canon_sec, min_q in config.SECTOR_MIN_QUOTAS.items():
+            self.assertGreaterEqual(sec_counts_b.get(canon_sec, 0), min_q, f"Case B violated quota for {canon_sec} after trimming")
+        # Lowest-mcap NDX_TECH core stocks should be trimmed before top-mcap SP_CORE_00..05 Tech stocks
+        self.assertIn("SP_CORE_00", sel_b["Ticker"].tolist())
+        self.assertNotIn("NDX_TECH_23", sel_b["Ticker"].tolist())
+
+    def test_30_active_buy_multipliers_and_minus12_market_sell_modes(self) -> None:
+        """Verify all active buy multipliers and `-12%` early-defense vs panic-sell-block branching in `macro_engine.py`."""
+        def _mc(cid: str, grp: str, rl: str = "GREEN", btm: bool = False) -> dict[str, object]:
+            return {
+                "id": cid,
+                "group": grp,
+                "name": cid,
+                "display_value": "0.0",
+                "risk_level": rl,
+                "display_tone": rl,
+                "is_bottom_signal": btm,
+            }
+
+        def _tc(
+            vix: float = 16.0,
+            dd: float = -2.0,
+            rsi: float = 54.0,
+            skew: float = 130.0,
+            peaked: bool = False,
+            below_sma50: bool = False,
+            sma200_diff: float = 4.0,
+        ) -> dict[str, dict[str, object]]:
+            return {
+                "vix": {
+                    "id": "vix",
+                    "group": "T",
+                    "name": "VIX",
+                    "display_value": f"{vix:.2f}",
+                    "value": vix,
+                    "risk_level": "GREEN",
+                    "display_tone": "GREEN",
+                    "vix_stage": macro_engine._vix_to_stage(vix),
+                    "vix_peaked_out": peaked,
+                    "is_bottom_signal": vix >= 20.0,
+                },
+                "sp500_drawdown": {
+                    "id": "sp500_drawdown",
+                    "group": "T",
+                    "name": "S&P 500 고점 대비 하락률",
+                    "display_value": f"{dd:+.2f}%",
+                    "value": dd,
+                    "dd_stage": macro_engine._drawdown_to_stage(dd),
+                    "below_sma50": below_sma50,
+                    "sma_200d_diff_pct": sma200_diff,
+                    "risk_level": "GREEN",
+                    "display_tone": "GREEN",
+                    "is_bottom_signal": dd <= -10.0,
+                },
+                "sp500_rsi14": {
+                    "id": "sp500_rsi14",
+                    "group": "T",
+                    "name": "S&P 500 14일 RSI",
+                    "display_value": f"{rsi:.1f}",
+                    "value": rsi,
+                    "risk_level": "GREEN",
+                    "display_tone": "GREEN",
+                    "is_bottom_signal": rsi <= 30.0,
+                },
+                "skew": {
+                    "id": "skew",
+                    "group": "T",
+                    "name": "SKEW",
+                    "display_value": f"{skew:.2f}",
+                    "value": skew,
+                    "risk_level": "GREEN",
+                    "display_tone": "GREEN",
+                    "is_bottom_signal": False,
+                },
+            }
+
+        md_green = {
+            "hy_spread": _mc("hy_spread", "A", "GREEN"),
+            "move": _mc("move", "A", "GREEN"),
+            "term_premium_10y": _mc("term_premium_10y", "A", "GREEN"),
+            "nfci": _mc("nfci", "B", "GREEN"),
+            "sahm": _mc("sahm", "B", "GREEN"),
+            "inflation_cross": _mc("inflation_cross", "B", "GREEN"),
+        }
+        md_mild = dict(md_green, inflation_cross=_mc("inflation_cross", "B", "YELLOW"))
+        md_strict = dict(md_mild, move=_mc("move", "A", "YELLOW"))
+        md_red = dict(md_green, hy_spread=_mc("hy_spread", "A", "RED"))
+
+        # 1) Normal Hold scales: 1.00 / 0.85 / 0.60 + HOLD_0
+        r_g = macro_engine.evaluate_priority_tree(md_green, _tc())
+        r_m = macro_engine.evaluate_priority_tree(md_mild, _tc())
+        r_s = macro_engine.evaluate_priority_tree(md_strict, _tc())
+        self.assertEqual((r_g["position_scale"], r_g["market_sell_mode"]), (1.00, "HOLD_0"))
+        self.assertEqual((r_m["position_scale"], r_m["market_sell_mode"]), (0.85, "HOLD_0"))
+        self.assertEqual((r_s["position_scale"], r_s["market_sell_mode"]), (0.60, "HOLD_0"))
+
+        # 2) BUY_STEP_1~4 accelerated scales: GREEN/MILD -> 1.00 / 1.20 / 1.40 / 1.60; STRICT -> 0.75 / 0.90 / 1.05 / 1.20
+        step_inputs = [(21.0, -6.0, 1), (26.0, -12.0, 2), (32.0, -21.0, 3), (42.0, -31.0, 4)]
+        expected_gm = [1.00, 1.20, 1.40, 1.60]
+        expected_st = [0.75, 0.90, 1.05, 1.20]
+        for (vx, dd, stg), exp_g, exp_s in zip(step_inputs, expected_gm, expected_st):
+            rg_step = macro_engine.evaluate_priority_tree(md_green, _tc(vix=vx, dd=dd))
+            rm_step = macro_engine.evaluate_priority_tree(md_mild, _tc(vix=vx, dd=dd))
+            rs_step = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=vx, dd=dd))
+            self.assertEqual(rg_step["tactical_action"], f"BUY_STEP_{stg}")
+            self.assertAlmostEqual(rg_step["position_scale"], exp_g)
+            self.assertAlmostEqual(rm_step["position_scale"], exp_g)
+            self.assertAlmostEqual(rs_step["position_scale"], exp_s)
+            self.assertEqual(rg_step["market_sell_mode"], "HOLD_0")
+
+        # 3) Overheated & Trend Overheat selective sell modes
+        r_skew = macro_engine.evaluate_priority_tree(md_green, _tc(vix=13.5, rsi=61.0, skew=153.0))
+        self.assertEqual((r_skew["position_scale"], r_skew["market_sell_mode"]), (0.40, "TRIM_MINOR_5_10"))
+
+        r_trend_hot = macro_engine.evaluate_priority_tree(md_green, _tc(vix=16.0, rsi=71.2, sma200_diff=13.4))
+        self.assertEqual((r_trend_hot["tactical_action"], r_trend_hot["market_sell_mode"]), ("NORMAL_HOLD", "TRIM_MINOR_5_10"))
+
+        r_strict_hot = macro_engine.evaluate_priority_tree(md_strict, _tc(vix=17.0, rsi=68.5, sma200_diff=7.0))
+        self.assertEqual((r_strict_hot["tactical_action"], r_strict_hot["market_sell_mode"]), ("NORMAL_HOLD", "TRIM_MINOR_5_10"))
+
+        r_rsi_lock = macro_engine.evaluate_priority_tree(md_green, _tc(vix=15.5, rsi=76.2))
+        self.assertEqual((r_rsi_lock["position_scale"], r_rsi_lock["market_sell_mode"]), (0.00, "TRIM_OVERHEAT_10_15"))
+
+        # 4) LOCK_DEFENSE `-12.0%` Early Defense vs Panic-Sell Block branching
+        r_def_above50 = macro_engine.evaluate_priority_tree(md_red, _tc(vix=22.0, dd=-6.0, below_sma50=False))
+        self.assertEqual((r_def_above50["tactical_action"], r_def_above50["market_sell_mode"]), ("LOCK_DEFENSE", "HOLD_0"))
+
+        r_def_early = macro_engine.evaluate_priority_tree(md_red, _tc(vix=24.0, dd=-8.5, below_sma50=True))
+        self.assertEqual((r_def_early["tactical_action"], r_def_early["position_scale"], r_def_early["market_sell_mode"]), ("LOCK_DEFENSE", 0.00, "DEFENSE_EARLY_10_15"))
+        self.assertIn("10~15% 선제 비중 축소", r_def_early["strategy_briefing"]["sell_hold_guidance"])
+
+        r_panic_12 = macro_engine.evaluate_priority_tree(md_red, _tc(vix=29.0, dd=-12.0, below_sma50=True))
+        self.assertEqual((r_panic_12["tactical_action"], r_panic_12["position_scale"], r_panic_12["market_sell_mode"]), ("LOCK_DEFENSE", 0.00, "PANIC_SELL_BLOCK_0"))
+        self.assertIn("뒷북 패닉 손절 금지", r_panic_12["strategy_briefing"]["sell_hold_guidance"])
+
+        r_panic_deep = macro_engine.evaluate_priority_tree(md_red, _tc(vix=33.0, dd=-17.5, below_sma50=True))
+        self.assertEqual(r_panic_deep["market_sell_mode"], "PANIC_SELL_BLOCK_0")
+
+        # 5) BOTTOM_SCOUT EARLY (0.60) & CONFIRMED (1.00) -> HOLD_0
+        md_red_early = dict(md_red, move=_mc("move", "A", "YELLOW", btm=True))
+        r_bs_early = macro_engine.evaluate_priority_tree(md_red_early, _tc(vix=36.0, dd=-21.0, peaked=True, below_sma50=True))
+        self.assertEqual((r_bs_early["tactical_action"], r_bs_early["position_scale"], r_bs_early["market_sell_mode"]), ("BOTTOM_SCOUT", 0.60, "HOLD_0"))
+
+        md_red_conf = dict(md_red_early, nfci=_mc("nfci", "B", "YELLOW", btm=True), sahm=_mc("sahm", "B", "YELLOW", btm=True))
+        r_bs_conf = macro_engine.evaluate_priority_tree(md_red_conf, _tc(vix=36.0, dd=-21.0, peaked=True, below_sma50=True))
+        self.assertEqual((r_bs_conf["tactical_action"], r_bs_conf["position_scale"], r_bs_conf["market_sell_mode"]), ("BOTTOM_SCOUT", 1.00, "HOLD_0"))
+
+    def test_31_pltr_cap_nvda_rebound_strong_buy_first_buy_and_4tier_sell_signals(self) -> None:
+        """Verify PLTR cap/exclusion vs NVDA deep-rebound STRONG_BUY, FIRST_BUY pullback, and all 4 stock sell verdicts."""
+        base_q = {
+            "Sector": "Technology",
+            "Industry": "Semiconductors",
+            "Index_Tag": "BOTH",
+            "Gross_Margin_Pct": 75.0,
+            "Oper_Margin_Pct": 52.0,
+            "Profit_Margin_Pct": 44.0,
+            "ROIC_Pct": 45.0,
+            "ROE_Pct": 60.0,
+            "Rev_YoY_Pct": 35.0,
+            "GM_YoY_Diff_Pct": 1.5,
+            "OM_YoY_Diff_Pct": 3.0,
+            "TTM_FCF_B": 40.0,
+            "EBITDA_YoY_Pct": 40.0,
+            "FCF_YoY_Pct": 38.0,
+            "EPS_Next_5Y_Pct": 26.0,
+            "EPS_Next_Y_Pct": 28.0,
+            "LT_Debt_Eq": 0.14,
+            "Debt_Eq": 0.18,
+            "Quick_Ratio": 3.2,
+            "Net_Debt_B": -25.0,
+            "Shares_3Y_Change_Pct": -1.5,
+            "Current_PER": 18.0,
+            "Fwd_PER": 15.0,
+            "Fwd_PEG": 0.65,
+            "PER_5Y_Median": 54.0,
+            "PER_1Y_Median": 42.0,
+            "PER_5Y_Discount_Pct": 66.7,
+            "PER_1Y_Discount_Pct": 57.1,
+            "Current_EV_EBITDA": 14.5,
+            "EV_EBITDA_5Y_Median": 46.0,
+            "EV_EBITDA_5Y_Discount_Pct": 68.5,
+            "Current_PFCF": 20.0,
+            "PFCF_5Y_Median": 48.0,
+            "PFCF_5Y_Discount_Pct": 58.3,
+        }
+
+        # 1) PLTR hyper-multiple (146x PER vs 265x 5Y Median): 0 discount pts, excluded from STRONG_BUY / FIRST_BUY / Top 5
+        pltr_row = dict(
+            base_q,
+            Ticker="PLTR_X",
+            Company="Palantir-Like",
+            Close=84.0,
+            Current_PER=146.0,
+            Fwd_PER=90.0,
+            Fwd_PEG=3.6,
+            PER_5Y_Median=265.0,
+            PER_1Y_Median=180.0,
+            PER_5Y_Discount_Pct=44.9,
+            PER_1Y_Discount_Pct=18.9,
+            Current_EV_EBITDA=158.0,
+            EV_EBITDA_5Y_Median=375.0,
+            EV_EBITDA_5Y_Discount_Pct=57.9,
+            Current_PFCF=125.0,
+            PFCF_5Y_Median=220.0,
+            PFCF_5Y_Discount_Pct=43.2,
+            SMA_200=64.0,
+            SMA_200_diff_pct=31.25,
+            BB40_lower=58.0,
+            BB40_upper=85.0,
+            BB40_pct_b=0.96,
+            BB20_pct_b=0.91,
+            Stock_RSI14=73.0,
+        )
+
+        # 2) NVDA deep pullback + short-term rebound confirmed (`BB40_pct_b = 0.36 <= 0.45`, `SMA_200_diff_pct = -18% <= -8%`, `REBOUND_CONFIRMED`) -> STRONG_BUY!
+        nvda_rebound = dict(
+            base_q,
+            Ticker="NVDA_REB",
+            Company="NVIDIA Rebound",
+            Close=131.2,
+            High_52W_Drawdown_Pct=-27.5,
+            SMA_200=160.0,
+            SMA_200_diff_pct=-18.0,
+            BB40_lower=120.0,
+            BB40_upper=151.0,
+            BB40_pct_b=0.36,
+            BB20_pct_b=0.42,
+            Stock_RSI14=41.0,
+            Above_SMA5=True,
+            RSI_Turning_Up=True,
+            Short_Chart_Code="REBOUND_CONFIRMED",
+            EPS_Rev_30D_Pct=1.8,
+        )
+
+        # 2b) Same deep rebound chart BUT sharp EPS cut (`EPS_Rev_30D_Pct = -6.5% <= -5.0%`) -> blocked from STRONG_BUY Path 2 & flagged SELL_FUNDAMENTAL_EXIT!
+        nvda_eps_cut = dict(
+            nvda_rebound,
+            Ticker="NVDA_EPSCUT",
+            EPS_Rev_30D_Pct=-6.5,
+        )
+
+        # 3) Ultra-quality pullback leader (`Fundamental_Score >= 60`, `SMA_200_diff_pct = +1.8%` in `[-3%, +4%]`, not falling) -> FIRST_BUY!
+        msft_first_buy = dict(
+            base_q,
+            Ticker="MSFT_FB",
+            Company="Microsoft Pullback",
+            Close=407.2,
+            High_52W_Drawdown_Pct=-11.0,
+            SMA_200=400.0,
+            SMA_200_diff_pct=1.8,
+            BB40_lower=395.0,
+            BB40_upper=435.0,
+            BB40_pct_b=0.31,
+            BB20_pct_b=0.28,
+            Stock_RSI14=46.0,
+            Short_Chart_Code="NEUTRAL_WAIT",
+        )
+
+        # 3b) Same pullback zone BUT `Short_Chart_Code == "FALLING_WAIT"` -> must NOT trigger FIRST_BUY
+        msft_falling = dict(
+            msft_first_buy,
+            Ticker="MSFT_FALL",
+            Short_Chart_Code="FALLING_WAIT",
+            Below_SMA5=True,
+            Below_SMA20=True,
+            MACD_Neg_Expanding=True,
+        )
+
+        # 4) Quality hold stock reaching short-term overheat (`BB20_pct_b = 0.93 >= 0.90` & `Stock_RSI14 = 72.5 >= 70`) -> SELL_MINOR_5_10
+        aapl_minor_trim = dict(
+            base_q,
+            Ticker="AAPL_MINOR",
+            Company="Apple Short Hot",
+            Close=235.0,
+            SMA_200=218.0,
+            SMA_200_diff_pct=7.8,
+            BB40_lower=208.0,
+            BB40_upper=245.0,
+            BB40_pct_b=0.73,
+            BB20_pct_b=0.93,
+            Stock_RSI14=72.5,
+        )
+
+        # 5) Weak-fundamental stock (`Fundamental_Score < 55`) breaking below 50D SMA during `DEFENSE_EARLY_10_15` vs `PANIC_SELL_BLOCK_0`
+        weak_trend = {
+            "Ticker": "WEAK_TREND",
+            "Company": "Moderate Corp",
+            "Sector": "Industrials",
+            "Industry": "Machinery",
+            "Index_Tag": "SP500",
+            "Close": 94.0,
+            "SMA_50": 100.0,
+            "Below_SMA50": True,
+            "SMA_200": 90.0,
+            "SMA_200_diff_pct": 4.4,
+            "BB40_lower": 88.0,
+            "BB40_upper": 104.0,
+            "BB40_pct_b": 0.38,
+            "BB20_pct_b": 0.32,
+            "Stock_RSI14": 43.0,
+            "Gross_Margin_Pct": 32.0,
+            "Oper_Margin_Pct": 14.0,
+            "Profit_Margin_Pct": 10.0,
+            "ROIC_Pct": 11.0,
+            "ROE_Pct": 13.0,
+            "Rev_YoY_Pct": 3.0,
+            "GM_YoY_Diff_Pct": 0.0,
+            "OM_YoY_Diff_Pct": 0.0,
+            "TTM_FCF_B": 2.0,
+            "EBITDA_YoY_Pct": 2.0,
+            "FCF_YoY_Pct": 2.0,
+            "EPS_Next_5Y_Pct": 7.0,
+            "EPS_Next_Y_Pct": 6.0,
+            "LT_Debt_Eq": 0.7,
+            "Debt_Eq": 1.2,
+            "Quick_Ratio": 0.9,
+            "Shares_3Y_Change_Pct": 0.5,
+            "Current_PER": 24.0,
+            "Fwd_PER": 22.6,
+            "Fwd_PEG": 3.2,
+            "PER_5Y_Median": 22.0,
+            "PER_1Y_Median": 23.0,
+            "PER_5Y_Discount_Pct": -9.1,
+            "PER_1Y_Discount_Pct": -4.3,
+            "Current_EV_EBITDA": 15.0,
+            "EV_EBITDA_5Y_Median": 14.0,
+            "EV_EBITDA_5Y_Discount_Pct": -7.1,
+        }
+
+        macro_early_def = {"macro_status": "RED", "tactical_action": "LOCK_DEFENSE", "position_scale": 0.0, "market_sell_mode": "DEFENSE_EARLY_10_15"}
+        sdf = scorer.score_universe(
+            pd.DataFrame([pltr_row, nvda_rebound, nvda_eps_cut, msft_first_buy, msft_falling, aapl_minor_trim, weak_trend]),
+            macro_dash=macro_early_def,
+        )
+        rmap = {r["Ticker"]: r for _, r in sdf.iterrows()}
+
+        # PLTR checks: 0 discount pts, OVERVALUED_HOT, SELL_TRIM_10_20, excluded from buy/Top5
+        self.assertEqual(rmap["PLTR_X"]["Score_Details"]["valuation"]["per_5y_discount"], 0.0)
+        self.assertEqual(rmap["PLTR_X"]["Score_Details"]["valuation"]["ev_ebitda_5y_discount"], 0.0)
+        self.assertEqual(rmap["PLTR_X"]["Bento_Bucket"], "OVERVALUED_HOT")
+        self.assertEqual(rmap["PLTR_X"]["Action_Signal"], config.ACTION_SIGNAL_LABELS["HOLD"])
+        self.assertEqual(rmap["PLTR_X"]["Sell_Signal_Code"], "SELL_TRIM_10_20")
+
+        # NVDA_REB -> STRONG_BUY & HOLD_KEEP_0; NVDA_EPSCUT -> blocked from STRONG_BUY & SELL_FUNDAMENTAL_EXIT
+        self.assertEqual(rmap["NVDA_REB"]["Action_Signal"], config.ACTION_SIGNAL_LABELS["STRONG_BUY"])
+        self.assertEqual(rmap["NVDA_REB"]["Bento_Bucket"], "STRONG_BUY")
+        self.assertEqual(rmap["NVDA_REB"]["Sell_Signal_Code"], "HOLD_KEEP_0")
+
+        self.assertNotEqual(rmap["NVDA_EPSCUT"]["Action_Signal"], config.ACTION_SIGNAL_LABELS["STRONG_BUY"])
+        self.assertEqual(rmap["NVDA_EPSCUT"]["Sell_Signal_Code"], "SELL_FUNDAMENTAL_EXIT")
+
+        # MSFT_FB -> FIRST_BUY; MSFT_FALL -> WATCHLIST_TOP5 (blocked from FIRST_BUY by FALLING_WAIT)
+        self.assertEqual(rmap["MSFT_FB"]["Action_Signal"], config.ACTION_SIGNAL_LABELS["FIRST_BUY"])
+        self.assertEqual(rmap["MSFT_FB"]["Bento_Bucket"], "FIRST_BUY")
+        self.assertEqual(rmap["MSFT_FB"]["Sell_Signal_Code"], "HOLD_KEEP_0")
+        self.assertNotEqual(rmap["MSFT_FALL"]["Action_Signal"], config.ACTION_SIGNAL_LABELS["FIRST_BUY"])
+
+        # AAPL_MINOR -> SELL_MINOR_5_10 (also verify FY1 implied target reached path)
+        self.assertEqual(rmap["AAPL_MINOR"]["Sell_Signal_Code"], "SELL_MINOR_5_10")
+        fy1_hit_sell = scorer.evaluate_stock_sell_signal(
+            dict(rmap["MSFT_FB"].to_dict(), Close=440.0, BB20_pct_b=0.84, Stock_RSI14=66.0, Implied_FY1_Target_Price=435.0)
+        )
+        self.assertEqual(fy1_hit_sell["Sell_Signal_Code"], "SELL_MINOR_5_10")
+
+        # WEAK_TREND: SELL_TRIM_10_20 under DEFENSE_EARLY_10_15, suppressed to HOLD_KEEP_0 under PANIC_SELL_BLOCK_0
+        self.assertLess(float(rmap["WEAK_TREND"]["Fundamental_Score"]), 55.0)
+        self.assertEqual(rmap["WEAK_TREND"]["Sell_Signal_Code"], "SELL_TRIM_10_20")
+        macro_panic_block = {"macro_status": "RED", "tactical_action": "LOCK_DEFENSE", "position_scale": 0.0, "market_sell_mode": "PANIC_SELL_BLOCK_0"}
+        panic_eval = scorer.evaluate_stock_sell_signal(rmap["WEAK_TREND"], macro_dash=macro_panic_block)
+        self.assertEqual(panic_eval["Sell_Signal_Code"], "HOLD_KEEP_0")
+
+        # Verify `ai_analyst._build_analyst_prompt` (`ai_report:v8:`) injects 4-stage sell verdict cleanly without raw enum codes
+        ai_p = ai_analyst._build_analyst_prompt(rmap["PLTR_X"].to_dict(), [], macro_context=macro_early_def)
+        self.assertIn("보유자 매도·익절 판정(4단계):", ai_p)
+        self.assertIn("분할 익절 · 비중 축소 10~20%", ai_p)
+        for raw_enum in ("SELL_TRIM_10_20", "SELL_FUNDAMENTAL_EXIT", "HOLD_KEEP_0", "DEFENSE_EARLY_10_15", "PANIC_SELL_BLOCK_0"):
+            self.assertNotIn(raw_enum, ai_p)
 
 
 if __name__ == "__main__":

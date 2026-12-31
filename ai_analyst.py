@@ -20,12 +20,12 @@ from config import (
     normalize_ticker,
 )
 from db_cache import SQLiteCacheManager, default_cache
-from scorer import evaluate_valuation_regime
+from scorer import evaluate_stock_sell_signal, evaluate_valuation_regime
 from stock_engine import compute_conservative_1y_target
 
 logger = logging.getLogger(__name__)
 
-AI_CACHE_PREFIX = "ai_report:v7:"
+AI_CACHE_PREFIX = "ai_report:v8:"
 NEWS_CACHE_PREFIX = "news:yf_v1:"
 
 
@@ -229,14 +229,14 @@ def _build_analyst_prompt(
             macro_kr = "안정(양호 · 기본 비중 100%)"
         elif macro_status_raw == "YELLOW":
             if caution_tier == "MILD":
-                macro_kr = "경미 주의(단일·완만 경보 · 기본 비중 75%)"
+                macro_kr = "경미 주의(단일·완만 경보 · 기본 비중 85%)"
             else:
-                macro_kr = "복합 주의(다중·강한 경보 · 기본 비중 50% 축소)"
+                macro_kr = "복합 주의(다중·강한 경보 · 기본 비중 60% 조절)"
         elif macro_status_raw == "RED":
-            if t_act == "BOTTOM_SCOUT" and scout_mode == "CONFIRMED_50":
-                macro_kr = "위험 구간 내 매크로 바닥 전환 확인(대바닥 분할매수 50% 개방)"
+            if t_act == "BOTTOM_SCOUT" and scout_mode.startswith("CONFIRMED"):
+                macro_kr = "위험 구간 내 매크로 바닥 전환 확인(대바닥 분할매수 100% 개방)"
             elif t_act == "BOTTOM_SCOUT":
-                macro_kr = "위험 구간 내 선행 바닥 정찰(일간 투매·피크아웃 기반 30% 선행 개방)"
+                macro_kr = "위험 구간 내 선행 바닥 정찰(일간 투매·피크아웃 기반 60% 선행 개방)"
             else:
                 macro_kr = "위험(신규 매수 전면 중단 0%)"
         else:
@@ -249,16 +249,25 @@ def _build_analyst_prompt(
             else:
                 tactical_extra = "\n- 2단계 세부 조건: S&P 500 RSI(14) 75 이상 단기 과열(신규 매수 전면 보류 0%)"
         elif t_act == "BOTTOM_SCOUT":
-            if scout_mode == "CONFIRMED_50":
-                tactical_extra = "\n- 2단계 세부 조건: 매크로 바닥 전환 확인 동반 대바닥 분할매수(평소 예산의 50%)"
+            if scout_mode.startswith("CONFIRMED"):
+                tactical_extra = f"\n- 2단계 세부 조건: 매크로 바닥 전환 확인 동반 대바닥 분할매수(평소 예산의 {scale_pct})"
             else:
-                tactical_extra = "\n- 2단계 세부 조건: 후행 월간 지표 전환 전 선행 바닥 정찰(평소 예산의 30% 한도)"
+                tactical_extra = f"\n- 2단계 세부 조건: 후행 월간 지표 전환 전 선행 바닥 정찰(평소 예산의 {scale_pct} 한도)"
+        elif t_act.startswith("BUY_STEP_") and pos_scale_f > 1.0:
+            tactical_extra = f"\n- 2단계 세부 조건: 조정 분할매수 가속 구간(100% 초과분은 보유 대기 현금 여유분 한도 내에서만 가속 집행)"
+
+        mkt_sell_guide = str(
+            macro_context.get("market_sell_pct_guide")
+            or td.get("market_sell_pct_guide")
+            or "0% 매도 · 우량주 보유 유지"
+        ).strip()
 
         action_badge = str(td.get("action_badge", "🟢 정상 구간 — 기존 보유 및 적립 유지 (100%)"))
         scale_label = str(td.get("position_scale_label", f"평소 예산의 {scale_pct}"))
         macro_block = (
             f"- 오늘의 투자 전략(1·2단계): {action_badge}\n"
             f"- 권장 매수 규모: {scale_label} (비율 {scale_pct})\n"
+            f"- 시장 보유·매도 원칙: {mkt_sell_guide}\n"
             f"- 1단계 거시경제 상태: {macro_kr} | 한 줄 안내: {td.get('one_line_guide', '')}"
             f"{tactical_extra}"
         )
@@ -388,6 +397,22 @@ def _build_analyst_prompt(
     else:
         idio_line = "해당 없음 (시장 지수 대비 비정상 단독 급락 미감지)"
 
+    # Phase 4: Individual Stock 4-Stage Hold/Sell Verdict (plain Korean, zero raw enum codes)
+    sell_eval = evaluate_stock_sell_signal(
+        stock_row,
+        macro_dash=macro_context,
+        rev_data=estimate_revision,
+    )
+    sell_lbl_kr = str(stock_row.get("Sell_Signal_Label") or sell_eval["Sell_Signal_Label"]).strip()
+    sell_pct_kr = str(stock_row.get("Sell_Pct_Guide") or sell_eval["Sell_Pct_Guide"]).strip()
+    sell_rsn_kr = str(stock_row.get("Sell_Reason") or sell_eval["Sell_Reason"]).strip()
+    if isinstance(estimate_revision, dict) and estimate_revision.get("available"):
+        # Prefer live revision-aware evaluation when fresh `estimate_revision` is passed
+        sell_lbl_kr = sell_eval["Sell_Signal_Label"]
+        sell_pct_kr = sell_eval["Sell_Pct_Guide"]
+        sell_rsn_kr = sell_eval["Sell_Reason"]
+    sell_verdict_line = f"{sell_lbl_kr} (권장 대응: {sell_pct_kr}) — {sell_rsn_kr}"
+
     return f"""당신은 월스트리트 기관급 미국 대형주 가치·퀄리티 전문 애널리스트입니다.
 아래 제공된 **{company} ({ticker})**의 1·2단계 거시·시장 전략, 3단계 정량 스코어카드, 단기 차트 시점 수치, 30일·90일 미래 실적 추정치 괴리 데이터 및 최신 뉴스 헤드라인을 종합해 투자자를 위한 핵심 정성 진단 리포트를 **간결하고 명확한 한국어 마크다운**으로 작성하세요.
 단, 응답 문장 안에 영문 내부 코드명(`NORMAL_HOLD`, `LOCK_DEFENSE` 등)은 절대 사용하지 말고, 금융 고유명사(`Forward PER`, `EV/EBITDA`, `FCF`, `ROIC`, `ROE`, `PEG`, `RSI`, `TTM` 등)는 괄호 번역 없이 영문 그대로 표기하며, 진입 가격 기준은 항상 `목표 매수가`로 통일하여 쉬운 한국어 투자 문장으로 작성하세요.
@@ -398,7 +423,8 @@ def _build_analyst_prompt(
 ### [3단계 종목 가치평가 및 목표 매수가]
 - 섹터 / 산업 / 평가 기준: {sector} / {industry} ({track})
 - 종합 점수: {_fmt_val(stock_row.get('Total_Score'), '점')} / 100점{w_note_p} (우량도 {_fmt_val(stock_row.get('Quality_Score'))}/{_fmt_val(q_max_p, decimals=0)} | 저평가 {_fmt_val(stock_row.get('Valuation_Score'))}/{_fmt_val(v_max_p, decimals=0)} | 목표 매수가 근접도 {_fmt_val(stock_row.get('Timing_Score'))}/{_fmt_val(t_max_p, decimals=0)})
-- 3단계 종목 분류: {raw_sig}
+- 3단계 종목 매수 분류: {raw_sig}
+- 보유자 매도·익절 판정(4단계): {sell_verdict_line}
 - 현재 주가: ${_fmt_val(stock_row.get('Close'))} (올해 수익률 {_fmt_val(ytd_for_prompt, '%')} | 52주 고점 대비 낙폭 {_fmt_val(dd_52w_p, '%')})
 - 시장 대비 단독 급락 여부: {idio_line}
 - 목표 매수가 기준: 200일 이동평균선(${_fmt_val(stock_row.get('Target_SMA200') or stock_row.get('SMA_200'))}, 이격도 {_fmt_val(stock_row.get('SMA_200_diff_pct'), '%')}) | 볼린저밴드(40,2) 하단(${_fmt_val(stock_row.get('Target_BB40_Lower') or stock_row.get('BB40_lower'))}, %B={_fmt_val(stock_row.get('BB40_pct_b'))})

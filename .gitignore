@@ -39,3 +39,4 @@ data/estimate_snapshots.csv
 data/local_watchlist*.json
 data/watchlist*.json
 BACKTEST_REPORT.md
+BACKTEST_TWOWAY_SUMMARY.md

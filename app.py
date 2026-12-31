@@ -85,6 +85,7 @@ sync_project_modules_on_change()
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
+    TARGET_UNIVERSE_SIZE,
     VALUATION_BASELINE_CAP_FIN_PBR,
     VALUATION_BASELINE_CAP_FIN_PER,
     VALUATION_BASELINE_CAP_STD_EV_EBITDA,
@@ -130,6 +131,7 @@ from scorer import (
     build_score_breakdown,
     classify_bento_bucket,
     detect_sector_concentration,
+    evaluate_stock_sell_signal,
     evaluate_valuation_regime,
     generate_rule_based_commentary,
     score_universe,
@@ -171,26 +173,39 @@ def load_core_screener_data(
     custom_tickers_str: str,
     force_flag: int,
     full_force: bool = False,
-    schema_ver: str = "phase3_v2",
+    schema_ver: str = "phase4_70_v1",
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
-    """Load universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
+    """Load 70-stock Method-B universe snapshots, 5Y technicals, and 5Y quarterly fundamentals (backed by SQLite TTL cache)."""
     _ = (force_flag, schema_ver)
     do_full = bool(full_force)
-    _, universe_df = build_universe(
-        custom_tickers=custom_tickers_str,
-        top_n=30,
-        force_refresh=do_full,
+    prog_bar = st.progress(
+        0.03,
+        text=f"S&P 500 · Nasdaq-100 핵심 {TARGET_UNIVERSE_SIZE}종목 유니버스 구성 중...",
     )
-    metrics_df, histories = build_universe_dataset(
-        universe_df=universe_df,
-        force_refresh=do_full,
-    )
+    try:
+        def _on_prog(frac: float, msg: str) -> None:
+            prog_bar.progress(max(0.0, min(1.0, float(frac))), text=msg)
+
+        _, universe_df = build_universe(
+            custom_tickers=custom_tickers_str,
+            target_size=TARGET_UNIVERSE_SIZE,
+            force_refresh=do_full,
+        )
+        metrics_df, histories = build_universe_dataset(
+            universe_df=universe_df,
+            force_refresh=do_full,
+            max_workers=4,
+            progress_callback=_on_prog,
+        )
+    finally:
+        prog_bar.empty()
     return metrics_df, histories
 
 
 ACTION_SIGNAL_DISPLAY: dict[str, str] = {
     ACTION_SIGNAL_LABELS["WARNING"]: "🔴 실적 하향 주의",
-    ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🟢 강력 분할매수 — 목표 매수가 도달",
+    ACTION_SIGNAL_LABELS["STRONG_BUY"]: "🟢 강력 분할매수 — 핵심 매수 구간",
+    ACTION_SIGNAL_LABELS["FIRST_BUY"]: "🔵 1차 분할매수 — 우량 주도주 눌림목",
     ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]: "👀 저평가 우량 Top 5 — 목표 매수가 대기",
     ACTION_SIGNAL_LABELS["HOLD"]: "⚪ 보유 · 관망",
 }
@@ -431,7 +446,7 @@ with st.sidebar:
         "티커 입력 (쉼표 구분, Enter 또는 적용 클릭)",
         key="custom_tickers_raw",
         placeholder="예: NKE, TSM, SNOW, DIS",
-        help="기본 45개 유니버스 외 미국 주식을 임시 분석 대상에 추가합니다. 영구 보관은 카드 우측 상단의 ☆ 버튼을 눌러 ⭐ 관심종목에 등록하세요.",
+        help=f"기본 {TARGET_UNIVERSE_SIZE}개 유니버스 외 미국 주식을 임시 분석 대상에 추가합니다. 영구 보관은 카드 우측 상단의 ☆ 버튼을 눌러 ⭐ 관심종목에 등록하세요.",
     )
     btn_apply_col, btn_clear_col = st.columns(2)
     with btn_apply_col:
@@ -489,6 +504,7 @@ with st.spinner("거시경제 지표·시장 타이밍 및 우량주 데이터�
     scored_df = score_universe(
         metrics_df,
         custom_weights={"quality": w_quality, "valuation": w_valuation, "timing": w_timing},
+        macro_dash=macro_dash,
     )
 
 if hard_refresh_now:
@@ -621,7 +637,7 @@ with st.container(key="masthead_shell"):
                     </div>
                 </div>
                 <div class="masthead-meta-row">
-                    <span class="masthead-pill">S&amp;P 500 · Nasdaq-100 상위 <b class="uv-num">{len(scored_df)}</b>종목</span>
+                    <span class="masthead-pill">S&amp;P 500 · Nasdaq-100 핵심 <b class="uv-num">{len(scored_df)}</b>종목</span>
                     <span class="masthead-pill">매크로 기준 <b class="uv-num">{macro_ts_str}</b> UTC</span>
                 </div>
             </div>
@@ -679,25 +695,25 @@ banner_cls = banner_color_map.get(str(tactical_details.get("action_color", "GREE
 
 TRIGGER_RULE_TIPS: dict[str, str] = {
     "BOTTOM_SCOUT": (
-        "<b>발동 조건</b><br/>1단계 Macro 위험(RED) 상태에서 ① 선행 정찰(30%): S&amp;P 500 -18.5% 이하 &amp; "
-        "(VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) / ② 확인 진입(50%): 매크로 바닥 전환 + (S&amp;P 500 -18.5% 이하 또는 VIX 35+ 피크아웃)"
+        "<b>발동 조건</b><br/>1단계 Macro 위험(RED) 상태에서 ① 선행 정찰(60%): S&amp;P 500 -18.5% 이하 &amp; "
+        "(VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) / ② 확인 진입(100%): 매크로 바닥 전환 + (S&amp;P 500 -18.5% 이하 또는 VIX 35+ 피크아웃)"
     ),
     "LOCK_DEFENSE": (
         "<b>발동 조건</b><br/>High Yield Spread·MOVE 위험(RED) 또는 그룹 B 위험 2개 이상 발생 시 신규 매수 중단(0%) "
-        "(단, Term Premium ≥1.0% 단독 발생 시에는 복합 주의 50%로 완화)"
+        "(단, Term Premium ≥1.0% 단독 발생 시에는 복합 주의 60%로 완화 · 낙폭 -12% 이하에서는 뒷북 패닉 매도 차단)"
     ),
     "OVERHEATED_CAUTION": (
         "<b>발동 조건</b><br/>1단계 비위험 상태에서 ① S&amp;P 500 RSI(14) 75 이상 시 전면 매수 보류(0%) / "
-        "② RSI 75 미만 &amp; (VIX 15 미만 &amp; SKEW 150 이상 단독) 시 목표 매수가 도달 종목에 한해 30% 선별 허용"
+        "② RSI 75 미만 &amp; (VIX 15 미만 &amp; SKEW 150 이상 단독) 시 목표 매수가 도달 소외 우량주에 한해 40% 선별 허용"
     ),
     "NORMAL_HOLD": (
-        "<b>발동 조건</b><br/>안정(100%) · 경미 주의(75%) · 복합 주의(50%) 구간에서 VIX·낙폭 분할매수 및 과열·SKEW 경보 미도달 평시 상태"
+        "<b>발동 조건</b><br/>안정(100%) · 경미 주의(85%) · 복합 주의(60%) 구간에서 VIX·낙폭 분할매수 및 과열·SKEW 경보 미도달 평시 상태"
     ),
 }
 if tactical_action.startswith("BUY_STEP_"):
     _stage_tip = (
-        "<b>발동 조건</b><br/>Macro 안정(100%)·경미 주의(75%)는 VIX 20+ 또는 S&amp;P -10% 도달 시, "
-        "복합 주의(50%)는 VIX 25+ 또는 S&amp;P -10% 도달 시 분할매수 1~4단계 가동"
+        "<b>발동 조건</b><br/>1단계 비위험 상태에서 VIX 20+ 또는 S&amp;P -10% 도달 시 분할매수 1~4단계 가속 가동 "
+        "(안정·경미 주의 100/120/140/160%, 복합 주의는 0.75배인 75/90/105/120% · 100% 초과분은 대기 현금 내 가속 투입)"
     )
 else:
     _stage_tip = TRIGGER_RULE_TIPS.get(tactical_action, "1·2단계 거시경제 및 시장 타이밍 종합 규칙")
@@ -724,14 +740,14 @@ strategy_briefing: dict[str, str] = (
 INDICATOR_THRESHOLDS_TIP: dict[str, str] = {
     "hy_spread": "안정 &lt;4.50% · 주의 4.50~5.50%(또는 5.50~7.50% &amp; 20일선 하회 진정) · 위험 ≥5.50%&amp;20일선 상회 또는 ≥7.50% · 바닥전환 60일고점≥6.0% 후 -0.5%p &amp; &lt;20일선",
     "move": "안정 &lt;100 · 주의 100~130 · 위험 ≥130",
-    "term_premium_10y": "안정 &lt;0.50% · 주의 0.50~1.00%(또는 21일 +0.30%p, +0.40%p 급등주의) · 위험 ≥1.00% (단독 시 복합 주의 50%)",
+    "term_premium_10y": "안정 &lt;0.50% · 주의 0.50~1.00%(또는 21일 +0.30%p, +0.40%p 급등주의) · 위험 ≥1.00% (단독 시 복합 주의 60%)",
     "nfci": "안정 &lt;-0.10 · 주의 -0.10~+0.20 · 위험 ≥+0.20 · 바닥전환 26주고점≥+0.15 후 -0.05p &amp; &lt;4주선",
     "sahm": "안정 &lt;0.30%p · 주의 0.30~0.50%p · 위험 ≥0.50%p",
     "inflation_cross": "안정 CPI&lt;3% &amp; PPI≤CPI · 위험 CPI≥3.5% &amp; PPI 상승",
-    "vix": "정상 &lt;20 · 분할매수 1단(20+) / 2단(25+) / 3단(30+) / 4단(40+)",
-    "sp500_drawdown": "정상 &gt;-5% · 초입 -5~-10% · 조정 -10~-20% · 약세 ≤-20% (대바닥 정찰 ≤-18.5%)",
-    "sp500_rsi14": "과매도 ≤30 · 중립 30~70 · 주의 70~75 · 과열 ≥75 (0% 보류)",
-    "skew": "VIX&lt;15일 때만 작동: 주의 140~150 · 경보 ≥150 (단독 시 목표가 종목만 30%)",
+    "vix": "정상 &lt;20 · 분할매수 1단(20+) / 2단(25+) / 3단(30+) / 4단(40+) — 단계별 100~160% 가속",
+    "sp500_drawdown": "정상 &gt;-5% · 초입 -5~-10% · 조정 -10~-20% · 약세 ≤-20% (패닉손절 차단 ≤-12%, 대바닥 정찰 ≤-18.5%)",
+    "sp500_rsi14": "과매도 ≤30 · 중립 30~70 · 주의 70~75 · 과열 ≥75 (0% 보류 · 고밸류 10~15% 익절)",
+    "skew": "VIX&lt;15일 때만 작동: 주의 140~150 · 경보 ≥150 (단독 시 목표가 종목만 40%)",
 }
 _STRIP_SHORT_NAMES: dict[str, str] = {
     "hy_spread": "HY Spread",
@@ -911,14 +927,14 @@ def _render_macro_environment_zone() -> None:
         t1_clean_txt, _ = strip_leading_status_emoji(header_badges["tier1_header_badge"])
         t2_clean_txt, _ = strip_leading_status_emoji(header_badges["tier2_header_badge"])
         if header_badges["tier1_badge_tone"] == "GREEN":
-            t1_tip_txt = "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 6개 지표 모두 안정 — 권장 매수 비중 100%"
+            t1_tip_txt = "<b>1단계 거시경제 안정</b><br/>채권·신용(그룹 A) 및 금융·고용·물가(그룹 B) 6개 지표 모두 안정 — 권장 기본 매수 비중 100%"
         elif header_badges["tier1_badge_tone"] == "YELLOW":
             if macro_caution_tier == "MILD":
-                t1_tip_txt = "<b>1단계 거시경제 경미 주의</b><br/>단일 지표 주의 또는 그룹 B 완만한 주의(그룹 A 안정) — 권장 매수 비중 75%"
+                t1_tip_txt = "<b>1단계 거시경제 경미 주의</b><br/>단일 지표 주의 또는 그룹 B 완만한 주의(그룹 A 안정) — 권장 기본 매수 비중 85%"
             else:
-                t1_tip_txt = "<b>1단계 거시경제 복합 주의</b><br/>Term Premium ≥1.0% 단독 위험, 그룹 B 위험 1개, 그룹 A 주의 2개+, 또는 그룹 A·B 동시 주의 — 권장 매수 비중 50% 축소"
+                t1_tip_txt = "<b>1단계 거시경제 복합 주의</b><br/>Term Premium ≥1.0% 단독 위험, 그룹 B 위험 1개, 그룹 A 주의 2개+, 또는 그룹 A·B 동시 주의 — 권장 기본 매수 비중 60%"
         else:
-            t1_tip_txt = "<b>1단계 거시경제 위험</b><br/>High Yield Spread·MOVE 위험 또는 그룹 B 위험 2개+ — 신규 매수 중단(대바닥 신호 시 30~50% 선별 개방)"
+            t1_tip_txt = "<b>1단계 거시경제 위험</b><br/>High Yield Spread·MOVE 위험 또는 그룹 B 위험 2개+ — 신규 매수 중단(대바닥 신호 시 60~100% 선별 개방)"
         t1_pill_html = _tip_html(
             f'<span class="tier-pill {t1_pill_cls}">{render_dot_html(header_badges["tier1_badge_tone"])}<span>{_esc_tip(t1_clean_txt)}</span></span>',
             t1_tip_txt,
@@ -928,7 +944,7 @@ def _render_macro_environment_zone() -> None:
         _raw_turn_lbl = str(header_badges.get("tier1_turn_badge") or "")
         _clean_turn_lbl = strip_leading_status_emoji(_raw_turn_lbl)[0].replace("🌟", "").strip()
         if "선행 바닥 정찰" in _clean_turn_lbl:
-            _turn_tip_txt = "<b>선행 바닥 정찰</b><br/>S&amp;P 500 -18.5% 이하 투매 + (VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) — 평소 예산의 30% 선행 개방"
+            _turn_tip_txt = "<b>선행 바닥 정찰</b><br/>S&amp;P 500 -18.5% 이하 투매 + (VIX 35+ 피크아웃 또는 그룹 A 일간 채권·신용 고점 통과) — 평소 예산의 60% 선행 개방"
         else:
             _turn_tip_txt = "<b>매크로 바닥 전환 신호</b><br/>그룹 B 중 2개 이상(또는 그룹 B 1개+ &amp; 그룹 A 2개+) 고점 통과·완화 반전 감지"
         turn_badge_html = (
@@ -994,7 +1010,8 @@ def _render_macro_environment_zone() -> None:
 
 
 _STAGE5_BADGE_MAP: dict[str, tuple[str, str, str, str]] = {
-    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "GREEN", "펀더멘털 55/80점+ &amp; 목표 매수가(200일선 아래·볼린저 하단) 도달"),
+    "STRONG_BUY": ("🟢 강력 분할매수", "stage5-green", "GREEN", "펀더멘털 55/80점+ &amp; 핵심 매수 구간(200일선 하회·BB하단 %B≤0.20 또는 깊은 조정 후 단기 반등 확인) 도달"),
+    "FIRST_BUY": ("🔵 1차 분할매수(눌림목)", "stage5-blue", "BLUE", "펀더멘털 60/80점+ 초우량 주도주 눌림목(200일선 -3~+4% 지지 또는 단기 BB(20,2) %B≤0.20) — 권장 예산 절반 1차 진입"),
     "QUALITY_WATCH": ("🔵 목표가 대기", "stage5-blue", "BLUE", "펀더멘털 55/80점+ 우량·저평가 구간 (목표 매수가 도달 대기)"),
     "NEUTRAL_HOLD": ("⚪ 중립 · 보유", "stage5-gray", "NEUTRAL", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간"),
     "OVERVALUED_HOT": ("🟠 고평가 · 과열 주의", "stage5-amber", "ORANGE", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간"),
@@ -1093,7 +1110,35 @@ def _format_valuation_discount_status(
     return f"할인 {_fmt_signed_pct(raw_disc_pct)}", d_cls, False
 
 
-def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str, str]:
+def _render_sell_signal_badge_html(
+    row: pd.Series | dict[str, Any],
+    macro_ctx: dict[str, Any] | None = None,
+    rev_ctx: dict[str, Any] | None = None,
+    align: str = "left",
+    down: bool = False,
+) -> str:
+    """Render 4-stage individual stock hold/sell verdict pill badge with rationale tooltip."""
+    if isinstance(rev_ctx, dict) or not row.get("Sell_Signal_Label"):
+        sv = evaluate_stock_sell_signal(row, macro_dash=macro_ctx, rev_data=rev_ctx)
+        s_lbl = sv["Sell_Signal_Label"]
+        s_pct = sv["Sell_Pct_Guide"]
+        s_rsn = sv["Sell_Reason"]
+        s_tone = sv["Sell_Signal_Tone"]
+    else:
+        s_lbl = str(row.get("Sell_Signal_Label") or "보유 유지 · 0% 매도")
+        s_pct = str(row.get("Sell_Pct_Guide") or "0% 매도 · 보유 유지")
+        s_rsn = str(row.get("Sell_Reason") or "실적 훼손 및 단기 과열 익절 기준 미해당")
+        s_tone = str(row.get("Sell_Signal_Tone") or "NEUTRAL")
+
+    pill_html = render_status_badge_html(f"매도판정 · {s_lbl}", tone=s_tone, pill=True, size="sm")
+    tip_body = f"<b>보유·매도 4단계 판정 ({_esc_tip(s_pct)})</b><br/>{_esc_tip(s_rsn)}"
+    return _tip_html(pill_html, tip_body, align=align, down=down)
+
+
+def _build_stock_card_metrics_html(
+    row: pd.Series | dict[str, Any],
+    extra_badge_html: str = "",
+) -> tuple[str, str]:
     """Return `(header_left_html, metrics_and_target_html)` for a STEP 03 stock card."""
     sym = str(row["Ticker"])
     track = str(row.get("Track", "Standard"))
@@ -1103,7 +1148,7 @@ def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str
     st5_lbl, st5_cls, st5_tone, st5_tip = _STAGE5_BADGE_MAP.get(bucket_code, _STAGE5_BADGE_MAP["NEUTRAL_HOLD"])
     stage5_pill_html = _tip_html(
         _render_stage5_pill_html(st5_lbl, st5_cls, st5_tone, margin_zero=True),
-        f"<b>5단계 판정</b><br/>{st5_tip}",
+        f"<b>종목 매수·위치 판정</b><br/>{st5_tip}",
         align="left",
     )
     idio_pill_html = _render_idiosyncratic_shock_badge_html(row, align="left")
@@ -1125,7 +1170,7 @@ def _build_stock_card_metrics_html(row: pd.Series | dict[str, Any]) -> tuple[str
                 <span class="pick-ticker">{_esc_tip(sym)}</span>
                 <span class="pick-company">{_esc_tip(row.get('Company', ''))}</span>
             </div>
-            <div class="pick-badge-row">{stage5_pill_html}{idio_pill_html}</div>
+            <div class="pick-badge-row">{stage5_pill_html}{idio_pill_html}{extra_badge_html}</div>
             <div class="pick-meta">
                 <span class="pick-meta-seg" style="white-space: nowrap;">{_esc_tip(sector_disp)}</span> · <span class="pick-meta-seg" style="white-space: nowrap;">{_esc_tip(idx_disp)}</span>{rank_seg}
             </div>
@@ -1230,7 +1275,19 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
     section_prefix = str(key_prefix)
     sym = str(row["Ticker"])
     is_starred = sym in persistent_wl_set
-    header_left_html, metrics_and_target_html = _build_stock_card_metrics_html(row)
+    extra_card_badge = ""
+    if card_kind == "fav":
+        extra_card_badge = _render_sell_signal_badge_html(row, macro_ctx=macro_dash, align="left")
+    elif str(row.get("Action_Signal", "")) == ACTION_SIGNAL_LABELS["FIRST_BUY"]:
+        extra_card_badge = _tip_html(
+            render_status_badge_html("권장 예산의 50% · 1차 진입", tone="BLUE", pill=True, size="sm"),
+            "<b>1차 분할매수(눌림목)</b><br/>200일선 지지(-3~+4%) 또는 단기 과매도(BB20 %B≤0.20) 구간이므로 권장 예산의 절반 규모로 1차 진입 후 추가 조정 시 비중을 확대합니다.",
+            align="left",
+        )
+    header_left_html, metrics_and_target_html = _build_stock_card_metrics_html(
+        row,
+        extra_badge_html=extra_card_badge,
+    )
 
     with st.container(key=f"pcard_{card_kind}_{section_prefix}_{sym}"):
         hdr_left_col, hdr_right_col = st.columns([1.26, 1.24], gap="small", vertical_alignment="top")
@@ -1350,7 +1407,8 @@ def build_view3_column_configs(
         "Index_Tag": st.column_config.TextColumn("지수", help="소속 지수 (BOTH/SP500/NDX100/CUSTOM)"),
         "Sector": st.column_config.TextColumn("섹터", help="산업 섹터"),
         "Track": st.column_config.TextColumn("트랙", help="평가 방식 (Standard 일반기업 / Financial 금융주)"),
-        "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널"),
+        "Action_Signal": st.column_config.TextColumn("투자 신호", help="현재 투자 분류 시그널 (강력 분할매수 / 1차 분할매수 / Top 5 대기 / 보유·관망 / 주의)"),
+        "Sell_Signal_Label": st.column_config.TextColumn("보유·매도 신호", help="보유자 관리용 4단계 매도·익절 판정 (보유 유지 / 소폭 익절 5~10% / 분할 익절 10~20% / 실적 훼손 50%+)"),
         "Total_Score": st.column_config.NumberColumn("총점", format="%.1f", help="100점 만점 종합 점수 (우량도 + 저평가 + 매수가근접 합계)"),
         "Quality_Score": st.column_config.NumberColumn(f"우량({q_max_s})", format="%.1f", help=f"우량도 및 실적 추세 환산 점수 ({q_max_s}점 만점)"),
         "Valuation_Score": st.column_config.NumberColumn(f"저평가({v_max_s})", format="%.1f", help=f"역사적 밸류에이션 할인 환산 점수 ({v_max_s}점 만점)"),
@@ -1385,6 +1443,8 @@ if active_view == "시그널 보드":
     _render_macro_environment_zone()
 
     strong_buys_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["STRONG_BUY"]].copy()
+    first_buys_df = scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["FIRST_BUY"]].copy()
+    active_buys_df = pd.concat([strong_buys_df, first_buys_df], ignore_index=True)
     watchlist_df = (
         scored_df[scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]]
         .sort_values(by=["Fundamental_Score", "Total_Score"], ascending=[False, False])
@@ -1403,7 +1463,8 @@ if active_view == "시그널 보드":
 
     step3_subtitle_ko = (
         f"분석 대상 총 {len(scored_df)}종목 · 강력 분할매수 {len(strong_buys_df)}종목 · "
-        f"상시 저평가 우량 Top 5 · 관심종목({active_profile_label}) {len(persistent_watchlist)}종목"
+        f"1차 분할매수(눌림목) {len(first_buys_df)}종목 · 상시 저평가 우량 Top 5 · "
+        f"관심종목({active_profile_label}) {len(persistent_watchlist)}종목"
     )
     _render_html('<div class="step3-zone-divider"></div>')
     render_major_step_header(
@@ -1482,23 +1543,26 @@ if active_view == "시그널 보드":
                 with u_cols[idx % 2]:
                     _render_stock_recommendation_card(u_row, card_kind="custom", key_prefix="custom")
 
-    sb_conc_info = detect_sector_concentration(strong_buys_df, min_total=3, min_same_sector=3)
+    sb_conc_info = detect_sector_concentration(active_buys_df, min_total=3, min_same_sector=3)
     sb_conc_badge_html = _render_sector_conc_badge_html(sb_conc_info, align="right")
     render_step3_sub_header(
-        f"강력 분할매수 — 목표 매수가 도달 ({len(strong_buys_df)}종목)",
+        f"분할매수 추천 후보 — 강력 분할매수 {len(strong_buys_df)} · 1차 분할매수(눌림목) {len(first_buys_df)} (총 {len(active_buys_df)}종목)",
         dot_tone="GREEN",
         right_badge_html=sb_conc_badge_html,
     )
-    st.caption("선정 기준: 실적 하향 경고 없음 + 기본 기업가치(우량도+저평가) 55점/80점 이상 + 200일선 아래이면서 볼린저밴드(40,2) 하단(%B ≤ 0.15) 도달")
+    st.caption(
+        "선정 기준: **강력 분할매수**(기본가치 55/80점+ & 200일선 하회·BB(40,2) %B ≤ 0.20 또는 깊은 조정 후 단기 반등 확인) · "
+        "**1차 분할매수(눌림목)**(기본가치 60/80점+ 초우량 주도주 & 200일선 -3~+4% 지지 또는 단기 BB(20,2) %B ≤ 0.20 — 권장 예산 절반 1차 진입)"
+    )
 
-    if strong_buys_df.empty:
+    if active_buys_df.empty:
         st.info(
-            "현재 목표 매수가(200일선 아래 & 볼린저밴드 하단 부근)까지 충분히 조정받은 종목이 없습니다. "
+            "현재 핵심 매수 구간(강력 분할매수)이나 초우량 주도주 눌림목(1차 분할매수)에 진입한 종목이 없습니다. "
             "아래 **상시 저평가 우량주 Top 5**의 목표 매수가에 가격 알림을 설정해 두세요."
         )
     else:
         sb_cols = st.columns(2)
-        for idx, (_, sb_row) in enumerate(strong_buys_df.iterrows()):
+        for idx, (_, sb_row) in enumerate(active_buys_df.iterrows()):
             with sb_cols[idx % 2]:
                 _render_stock_recommendation_card(sb_row, card_kind="buy", key_prefix="buy")
 
@@ -1676,6 +1740,7 @@ elif active_view == "밸류·마진 비교":
     all_sectors = sorted(scored_df["Sector"].dropna().unique().tolist())
     all_signals = [
         ACTION_SIGNAL_LABELS["STRONG_BUY"],
+        ACTION_SIGNAL_LABELS["FIRST_BUY"],
         ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"],
         ACTION_SIGNAL_LABELS["HOLD"],
         ACTION_SIGNAL_LABELS["WARNING"],
@@ -1902,6 +1967,7 @@ elif active_view == "밸류·마진 비교":
             "Sector",
             "Track",
             "Action_Signal",
+            "Sell_Signal_Label",
             "Total_Score",
             "Quality_Score",
             "Valuation_Score",
@@ -1939,8 +2005,10 @@ elif active_view == "밸류·마진 비교":
             s = str(val)
             if "강력 분할매수" in s:
                 return "background-color: rgba(16, 185, 129, 0.22); font-weight: 700;"
+            if "1차 분할매수" in s:
+                return "background-color: rgba(59, 130, 246, 0.22); font-weight: 700;"
             if "Top 5" in s:
-                return "background-color: rgba(59, 130, 246, 0.20); font-weight: 700;"
+                return "background-color: rgba(59, 130, 246, 0.16); font-weight: 700;"
             if "주의" in s:
                 return "background-color: rgba(244, 63, 94, 0.20); font-weight: 700;"
             return ""
@@ -2147,6 +2215,8 @@ else:
         stock_row=sel_dict,
         force_refresh=bool(hard_refresh_now),
     )
+    sel_sell_live = evaluate_stock_sell_signal(sel_dict, macro_dash=macro_dash, rev_data=sel_rev_data)
+    sel_dict.update(sel_sell_live)
     sel_short_timing = build_short_term_timing_summary(
         ticker=selected_ticker,
         price_df=sel_hist.get("price_df", pd.DataFrame()),
@@ -2310,7 +2380,8 @@ else:
                 ("OVERVALUED_HOT", "고평가·과열", "pg-seg-orange", "5년 중앙값 대비 할증(≤-15% 할인) 또는 단기 과열(BB%B ≥ 0.85) 구간", "center"),
                 ("NEUTRAL_HOLD", "중립·보유", "pg-seg-gray", "적정 밸류에이션 밴드에서 순항 중인 보유·관망 구간", "center"),
                 ("QUALITY_WATCH", "목표가 대기", "pg-seg-blue", "펀더멘털 55/80점 이상 우수·저평가이나 목표 매수가 미도달 구간", "center"),
-                ("STRONG_BUY", "강력 분할매수", "pg-seg-green", "펀더멘털 55/80점 이상 &amp; 200일선 하회 &amp; BB(40,2) %B ≤ 0.15 도달", "right"),
+                ("FIRST_BUY", "1차 매수(눌림)", "pg-seg-blue", "펀더멘털 60/80점 이상 초우량 주도주 눌림목(200일선 -3~+4% 또는 단기 BB20 %B≤0.20) — 권장 예산 절반 1차 진입", "center"),
+                ("STRONG_BUY", "강력 분할매수", "pg-seg-green", "펀더멘털 55/80점 이상 &amp; 핵심 매수 구간(200일선 하회·BB40 %B≤0.20 또는 깊은 조정 후 반등 확인) 도달", "right"),
             ]
             gauge_segs_html = ""
             for g_key, g_lbl, g_cls, g_tip, g_align in gauge_defs:
@@ -2354,6 +2425,13 @@ else:
                 else ""
             )
             sel_idio_badge_html = _render_idiosyncratic_shock_badge_html(sel_row, align="left", down=True)
+            sel_sell_badge_html = _render_sell_signal_badge_html(
+                sel_dict,
+                macro_ctx=macro_dash,
+                rev_ctx=sel_rev_data,
+                align="left",
+                down=True,
+            )
             sel_regime_banner_html = _render_valuation_regime_banner_html(sel_row)
             det_weight_pill_html = (
                 '<div style="text-align:right;margin-top:3px;"><span class="weight-adj-pill">⚖️ 가중치 환산 적용 중</span></div>'
@@ -2373,6 +2451,7 @@ else:
                             </div>
                             <div class="det-meta-badges">
                                 {_render_stage5_pill_html(st5_lbl_sel, st5_cls_sel, st5_tone_sel, margin_zero=True)}
+                                {sel_sell_badge_html}
                                 {sel_idio_badge_html}
                                 <span class="det-tag">{_esc_tip(sel_row.get('Sector', 'Unknown'))}</span>
                                 <span class="det-tag">{track_kr}</span>
@@ -3540,7 +3619,7 @@ else:
             if force_deep_ai:
                 with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션·30/90일 추정치 괴리 및 단기 시점을 재진단 중입니다..."):
                     st.session_state["ai_reports"][selected_ticker] = analyze_stock_with_gemini(
-                        sel_row,
+                        sel_dict,
                         news_items=news_items,
                         force_refresh=True,
                         macro_context=macro_dash,
@@ -3565,7 +3644,7 @@ else:
             if trigger_deep_ai:
                 with st.spinner(f"Gemini AI가 {selected_ticker}의 뉴스·재무·밸류에이션·30/90일 추정치 괴리 및 단기 시점을 심층 진단 중입니다..."):
                     st.session_state["ai_reports"][selected_ticker] = analyze_stock_with_gemini(
-                        sel_row,
+                        sel_dict,
                         news_items=news_items,
                         force_refresh=False,
                         macro_context=macro_dash,

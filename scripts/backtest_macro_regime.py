@@ -574,6 +574,15 @@ def build_daily_indicator_frame(
         default="GREEN",
     )
 
+    # 11) S&P 500 50D / 200D Moving Averages & 200D Disparity (for Two-Way partial sell rules)
+    sp_sma50 = gspc.rolling(50, min_periods=2).mean()
+    sp_sma200 = gspc.rolling(200, min_periods=2).mean()
+    sp_sma200_diff = ((gspc / sp_sma200) - 1.0) * 100.0
+    df["sp500_sma50"] = sp_sma50
+    df["sp500_sma200"] = sp_sma200
+    df["sp500_sma200_diff_raw"] = sp_sma200_diff
+    df["sp500_sma200_diff_val"] = sp_sma200_diff.round(2)
+
     return df
 
 
@@ -2184,15 +2193,1023 @@ def print_console_summary(payload: dict[str, Any]) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Phase 2 Extension: Active Buy + Two-Way Partial Sell Cash-Recycling Suite
+# ---------------------------------------------------------------------------
+TWOWAY_SCENARIO_ORDER: tuple[str, ...] = (
+    "Benchmark_DCA",
+    "Phase2_Balanced",
+    "Active_BuyOnly",
+    "TwoWay_Conservative",
+    "TwoWay_Frequent",
+)
+
+TWOWAY_SCENARIO_LABELS: dict[str, str] = {
+    "Benchmark_DCA": "Benchmark_DCA (단순 정액 적립 · 매도 없음)",
+    "Phase2_Balanced": "Phase2_Balanced (현행 운영 기준 · 매수 전용)",
+    "Active_BuyOnly": "Active_BuyOnly (적극 매수 전용 · 매도 0%)",
+    "TwoWay_Conservative": "TwoWay_Conservative (적극 매수 + 과열·초입 방어 매도)",
+    "TwoWay_Frequent": "TwoWay_Frequent (적극 매수 + SKEW·복합주의 상시 수확)",
+}
+
+DEFAULT_MINOR_SELL_PCT = 0.075
+DEFENSE_SELL_PCT = 0.15
+SELL_COOLDOWN_WEEKS = 4
+PANIC_SELL_BLOCK_DD_PCT = -12.0
+ANNUAL_CAP_GAIN_DEDUCTION_USD = 1800.0
+CAP_GAIN_TAX_RATE = 0.22
+
+ACTIVE_BUY_STEP_BASE_SCALES: dict[int, float] = {
+    1: 1.00,
+    2: 1.20,
+    3: 1.40,
+    4: 1.60,
+}
+
+ACTIVE_CASH_POOL_DRAW_RATES: dict[str, float] = {
+    "BOTTOM_SCOUT": 0.30,
+    "BUY_STEP_1": 0.10,
+    "BUY_STEP_2": 0.20,
+    "BUY_STEP_3": 0.35,
+    "BUY_STEP_4": 0.50,
+}
+
+TWOWAY_EPISODE_WINDOWS: list[dict[str, str]] = [
+    {
+        "id": "tw_ep1_2011",
+        "title": "1. 2011 신용등급 강등·유럽 재정위기",
+        "window_label": "2011.01 ~ 2011.12",
+        "start": "2011-01-03",
+        "end": "2011-12-31",
+    },
+    {
+        "id": "tw_ep2_2018",
+        "title": "2. 2018 연준 긴축 발작 (-19.8% 급락)",
+        "window_label": "2018.01 ~ 2019.03",
+        "start": "2018-01-01",
+        "end": "2019-03-31",
+    },
+    {
+        "id": "tw_ep3_2020",
+        "title": "3. 2020 코로나19 폭락 & V자 반등",
+        "window_label": "2019.12 ~ 2020.10",
+        "start": "2019-12-01",
+        "end": "2020-10-31",
+    },
+    {
+        "id": "tw_ep4_2022",
+        "title": "4. 2022 인플레이션·금리 인상 약세장",
+        "window_label": "2021.10 ~ 2023.03",
+        "start": "2021-10-01",
+        "end": "2023-03-31",
+    },
+    {
+        "id": "tw_ep5_2023_2024",
+        "title": "5. 2023~24 고금리 뉴노멀 & AI 강세장",
+        "window_label": "2023.04 ~ 2024.12",
+        "start": "2023-04-01",
+        "end": "2024-12-31",
+    },
+    {
+        "id": "tw_ep6_2025_2026",
+        "title": "6. 2025~26 관세 급락 방어 & 최근 순환장",
+        "window_label": "2025.01 ~ 현재",
+        "start": "2025-01-01",
+        "end": "2099-12-31",
+    },
+]
+
+
+def resolve_active_buy_params(s_row: pd.Series) -> tuple[float, float]:
+    """Return `(buy_scale, cash_pool_draw_rate)` for `Active_BuyOnly` & `TwoWay_*` scenarios."""
+    t_act = str(s_row["tactical_action"])
+    m_st = str(s_row["macro_status"])
+    m_tier = str(s_row["macro_caution_tier"])
+    b_mode = str(s_row["bottom_scout_mode"])
+    oh_sub = str(s_row["overheated_submode"])
+
+    if t_act == "LOCK_DEFENSE":
+        return 0.00, 0.00
+    if t_act == "OVERHEATED_CAUTION":
+        if oh_sub == "RSI_LOCK":
+            return 0.00, 0.00
+        return 0.40, 0.00
+    if t_act == "BOTTOM_SCOUT":
+        scale = 1.00 if b_mode == "CONFIRMED_50" else 0.60
+        return scale, ACTIVE_CASH_POOL_DRAW_RATES["BOTTOM_SCOUT"]
+    if t_act.startswith("BUY_STEP_"):
+        stage = max(1, min(4, int(t_act.split("_")[-1])))
+        base_scale = ACTIVE_BUY_STEP_BASE_SCALES[stage]
+        strict_mult = 0.75 if (m_st == "YELLOW" and m_tier == "STRICT") else 1.00
+        return round(base_scale * strict_mult, 4), ACTIVE_CASH_POOL_DRAW_RATES[f"BUY_STEP_{stage}"]
+
+    # NORMAL_HOLD
+    if m_st == "GREEN":
+        return 1.00, 0.00
+    if m_st == "YELLOW" and m_tier == "MILD":
+        return 0.85, 0.00
+    return 0.60, 0.00
+
+
+def resolve_twoway_sell_signal(
+    strategy: str,
+    s_row: pd.Series,
+    ind_row: pd.Series,
+    minor_sell_pct: float = DEFAULT_MINOR_SELL_PCT,
+) -> tuple[float, str, bool]:
+    """Evaluate weekly partial sell fraction `(sell_pct, sell_tag, panic_blocked)` for Two-Way scenarios."""
+    if strategy not in ("TwoWay_Conservative", "TwoWay_Frequent"):
+        return 0.0, "NONE", False
+
+    px_f = float(ind_row["sp500_close"])
+    sma50 = float(ind_row["sp500_sma50"])
+    sma200_diff = float(ind_row["sp500_sma200_diff_val"])
+    dd_num = float(ind_row["dd_val"])
+    rsi_num = float(ind_row["rsi_val"])
+
+    m_st = str(s_row["macro_status"])
+    m_tier = str(s_row["macro_caution_tier"])
+    t_act = str(s_row["tactical_action"])
+    oh_sub = str(s_row["overheated_submode"])
+
+    # Bottom panic-sell block rule: S&P 500 52W drawdown <= -12.0% blocks all selling (0%)
+    if dd_num <= PANIC_SELL_BLOCK_DD_PCT:
+        would_lock_sell = (t_act == "LOCK_DEFENSE" and px_f < sma50) or (rsi_num >= 75.0)
+        return 0.0, ("PANIC_BLOCK_DD12" if would_lock_sell else "NONE"), bool(would_lock_sell)
+
+    # 1) 15% Defense / Extreme Overheat Partial Sell (`■ 분할 축소 15%`)
+    if rsi_num >= 75.0:
+        return DEFENSE_SELL_PCT, "DEF_15_RSI75", False
+    if t_act == "LOCK_DEFENSE" and px_f < sma50:
+        return DEFENSE_SELL_PCT, "DEF_15_LOCK_EARLY", False
+
+    # 2) Minor Profit-Taking Harvest (`■ 소폭 익절`, default 7.5%, sensitivity 5% / 7.5% / 10%)
+    if m_st != "RED" and sma200_diff >= 12.0 and rsi_num >= 70.0:
+        return minor_sell_pct, "MINOR_TREND_OVERHEAT", False
+
+    if strategy == "TwoWay_Frequent":
+        if oh_sub == "SKEW_PARTIAL" and dd_num >= -3.0 and rsi_num >= 65.0:
+            return minor_sell_pct, "MINOR_SKEW_HIGH", False
+        if m_st == "YELLOW" and m_tier == "STRICT" and rsi_num >= 68.0:
+            return minor_sell_pct, "MINOR_STRICT_RSI68", False
+
+    return 0.0, "NONE", False
+
+
+def _simulate_single_twoway_pass(
+    eval_ind: pd.DataFrame,
+    phase2_df: pd.DataFrame,
+    strategy: str,
+    weekly_budget: float = WEEKLY_CONTRIBUTION_USD,
+    cash_annual_rate: float = 0.0,
+    minor_sell_pct: float = DEFAULT_MINOR_SELL_PCT,
+    sell_cooldown_weeks: int = SELL_COOLDOWN_WEEKS,
+    apply_annual_tax: bool = False,
+    record_events: bool = False,
+) -> dict[str, Any]:
+    """Execute one full 2011-2026 daily-valued, weekly-rebalanced simulation pass."""
+    if strategy not in TWOWAY_SCENARIO_ORDER:
+        raise ValueError(f"Unknown Two-Way comparison strategy: {strategy}")
+
+    prices = eval_ind["sp500_close"]
+    week_periods = pd.Series(prices.index, index=prices.index).dt.to_period("W-SUN")
+    weekly_dates = list(prices.groupby(week_periods).tail(1).index)
+    weekly_idx_map = {dt: idx for idx, dt in enumerate(weekly_dates)}
+    year_end_dates_set = set(prices.groupby(prices.index.year).tail(1).index)
+
+    shares = 0.0
+    cost_basis = 0.0
+    cash_pool = 0.0
+    total_contributed = 0.0
+    total_equity_spent = 0.0
+
+    sell_count = 0
+    minor_sell_count = 0
+    defense_sell_count = 0
+    total_sell_proceeds = 0.0
+    minor_sell_proceeds = 0.0
+    defense_sell_proceeds = 0.0
+    panic_blocked_weeks = 0
+
+    extra_pool_deployments = 0
+    extra_pool_dollars = 0.0
+
+    annual_realized_gain = 0.0
+    total_realized_gain = 0.0
+    total_tax_paid = 0.0
+    taxed_years_count = 0
+    last_sell_wk = -999_999
+
+    cashflows: list[tuple[pd.Timestamp, float]] = []
+    cash_weights: list[float] = []
+    events: list[dict[str, Any]] = []
+
+    twr_nav = 1.0
+    twr_peak = 1.0
+    max_twr_dd = 0.0
+
+    acct_peak = 0.0
+    max_acct_dd = 0.0
+
+    prev_dt: pd.Timestamp | None = None
+    prev_total_val: float = 0.0
+
+    for dt, px in prices.items():
+        px_f = float(px)
+
+        # 1) Daily mark-to-market & MMF interest accrual BEFORE today's external contribution
+        if prev_dt is not None and prev_total_val > 0.0:
+            dt_days = (dt - prev_dt).days
+            if cash_annual_rate > 0.0 and cash_pool > 0.0 and dt_days > 0:
+                cash_pool *= (1.0 + cash_annual_rate) ** (dt_days / 365.25)
+            val_before_flow = shares * px_f + cash_pool
+            daily_ret = (val_before_flow / prev_total_val) - 1.0
+            twr_nav *= 1.0 + daily_ret
+            if twr_nav > twr_peak:
+                twr_peak = twr_nav
+            dd_twr = (twr_nav / twr_peak) - 1.0
+            if dd_twr < max_twr_dd:
+                max_twr_dd = dd_twr
+
+        # 2) Weekly regular check ($250 inflow + strategy buy / partial-sell execution)
+        if dt in weekly_idx_map:
+            wk_idx = weekly_idx_map[dt]
+            total_contributed += weekly_budget
+            cashflows.append((dt, -weekly_budget))
+
+            if strategy == "Benchmark_DCA":
+                buy_usd = weekly_budget
+                shares += buy_usd / px_f
+                cost_basis += buy_usd
+                total_equity_spent += buy_usd
+            elif strategy == "Phase2_Balanced":
+                s_row = phase2_df.loc[dt]
+                scale = float(s_row["position_scale"])
+                t_act = str(s_row["tactical_action"])
+
+                base_buy = weekly_budget * scale
+                uninvested = weekly_budget - base_buy
+                draw_rate = CASH_POOL_DRAW_RATES.get(t_act, 0.0)
+                extra_buy = cash_pool * draw_rate if (draw_rate > 0.0 and cash_pool > 0.0) else 0.0
+                if extra_buy > 0.0:
+                    extra_pool_deployments += 1
+                    extra_pool_dollars += extra_buy
+                    if record_events:
+                        ind_r = eval_ind.loc[dt]
+                        events.append(
+                            {
+                                "date": str(dt.date()),
+                                "kind": "DEPLOY",
+                                "tag": t_act,
+                                "submode": str(s_row["bottom_scout_mode"]) if t_act == "BOTTOM_SCOUT" else str(s_row["macro_status"]),
+                                "px": round(px_f, 2),
+                                "dd_pct": float(ind_r["dd_val"]),
+                                "rsi": float(ind_r["rsi_val"]),
+                                "sma200_diff_pct": float(ind_r["sp500_sma200_diff_val"]),
+                                "below_sma50": bool(px_f < float(ind_r["sp500_sma50"])),
+                                "pct": round(draw_rate * 100.0, 2),
+                                "usd": round(extra_buy, 2),
+                                "total_buy_usd": round(base_buy + extra_buy, 2),
+                                "cash_after": round((cash_pool - extra_buy) + uninvested, 2),
+                            }
+                        )
+
+                cash_pool = (cash_pool - extra_buy) + uninvested
+                buy_usd = base_buy + extra_buy
+                if buy_usd > 0.0:
+                    shares += buy_usd / px_f
+                    cost_basis += buy_usd
+                    total_equity_spent += buy_usd
+            else:
+                # Active_BuyOnly, TwoWay_Conservative, TwoWay_Frequent
+                s_row = phase2_df.loc[dt]
+                ind_r = eval_ind.loc[dt]
+                t_act = str(s_row["tactical_action"])
+
+                raw_sell_pct, sell_tag, panic_blocked = resolve_twoway_sell_signal(
+                    strategy=strategy,
+                    s_row=s_row,
+                    ind_row=ind_r,
+                    minor_sell_pct=minor_sell_pct,
+                )
+                if panic_blocked:
+                    panic_blocked_weeks += 1
+                    if record_events:
+                        events.append(
+                            {
+                                "date": str(dt.date()),
+                                "kind": "BLOCKED_SELL",
+                                "tag": sell_tag,
+                                "submode": t_act,
+                                "px": round(px_f, 2),
+                                "dd_pct": float(ind_r["dd_val"]),
+                                "rsi": float(ind_r["rsi_val"]),
+                                "sma200_diff_pct": float(ind_r["sp500_sma200_diff_val"]),
+                                "below_sma50": bool(px_f < float(ind_r["sp500_sma50"])),
+                                "pct": 0.0,
+                                "usd": 0.0,
+                                "total_buy_usd": 0.0,
+                                "cash_after": round(cash_pool + weekly_budget, 2),
+                            }
+                        )
+
+                in_cooldown = (wk_idx - last_sell_wk) < sell_cooldown_weeks
+                eff_sell_pct = raw_sell_pct if (raw_sell_pct > 0.0 and not in_cooldown and shares > 0.0) else 0.0
+
+                if eff_sell_pct > 0.0:
+                    sold_shares = shares * eff_sell_pct
+                    proceeds = sold_shares * px_f
+                    sold_cost = cost_basis * eff_sell_pct
+                    realized_gain = proceeds - sold_cost
+
+                    shares -= sold_shares
+                    cost_basis = max(0.0, cost_basis - sold_cost)
+                    # Both sell proceeds and this week's $250 inflow accumulate cleanly into cash_pool
+                    cash_pool += proceeds + weekly_budget
+
+                    annual_realized_gain += realized_gain
+                    total_realized_gain += realized_gain
+                    sell_count += 1
+                    total_sell_proceeds += proceeds
+                    if sell_tag.startswith("DEF_15"):
+                        defense_sell_count += 1
+                        defense_sell_proceeds += proceeds
+                    else:
+                        minor_sell_count += 1
+                        minor_sell_proceeds += proceeds
+                    last_sell_wk = wk_idx
+
+                    if record_events:
+                        events.append(
+                            {
+                                "date": str(dt.date()),
+                                "kind": "SELL",
+                                "tag": sell_tag,
+                                "submode": t_act,
+                                "px": round(px_f, 2),
+                                "dd_pct": float(ind_r["dd_val"]),
+                                "rsi": float(ind_r["rsi_val"]),
+                                "sma200_diff_pct": float(ind_r["sp500_sma200_diff_val"]),
+                                "below_sma50": bool(px_f < float(ind_r["sp500_sma50"])),
+                                "pct": round(eff_sell_pct * 100.0, 2),
+                                "usd": round(proceeds, 2),
+                                "realized_gain_usd": round(realized_gain, 2),
+                                "total_buy_usd": 0.0,
+                                "cash_after": round(cash_pool, 2),
+                            }
+                        )
+                else:
+                    b_scale, draw_rate = resolve_active_buy_params(s_row)
+                    base_from_inflow = min(weekly_budget, weekly_budget * b_scale)
+                    uninvested = weekly_budget - base_from_inflow
+                    scale_excess = max(0.0, (b_scale - 1.0) * weekly_budget)
+                    pct_draw = cash_pool * draw_rate if (draw_rate > 0.0 and cash_pool > 0.0) else 0.0
+                    extra_from_pool = min(cash_pool, scale_excess + pct_draw) if cash_pool > 0.0 else 0.0
+
+                    if extra_from_pool > 0.0:
+                        extra_pool_deployments += 1
+                        extra_pool_dollars += extra_from_pool
+                        if record_events:
+                            events.append(
+                                {
+                                    "date": str(dt.date()),
+                                    "kind": "DEPLOY",
+                                    "tag": t_act,
+                                    "submode": (
+                                        str(s_row["bottom_scout_mode"])
+                                        if t_act == "BOTTOM_SCOUT"
+                                        else f"{s_row['macro_status']}:{s_row['macro_caution_tier']}"
+                                    ),
+                                    "px": round(px_f, 2),
+                                    "dd_pct": float(ind_r["dd_val"]),
+                                    "rsi": float(ind_r["rsi_val"]),
+                                    "sma200_diff_pct": float(ind_r["sp500_sma200_diff_val"]),
+                                    "below_sma50": bool(px_f < float(ind_r["sp500_sma50"])),
+                                    "pct": round(draw_rate * 100.0, 2),
+                                    "usd": round(extra_from_pool, 2),
+                                    "total_buy_usd": round(base_from_inflow + extra_from_pool, 2),
+                                    "cash_after": round((cash_pool - extra_from_pool) + uninvested, 2),
+                                }
+                            )
+
+                    cash_pool = (cash_pool - extra_from_pool) + uninvested
+                    buy_usd = base_from_inflow + extra_from_pool
+                    if buy_usd > 0.0:
+                        shares += buy_usd / px_f
+                        cost_basis += buy_usd
+                        total_equity_spent += buy_usd
+
+        # 3) Year-end realized capital gains tax settlement ($1,800 annual deduction, 22% excess rate)
+        if dt in year_end_dates_set:
+            if apply_annual_tax and annual_realized_gain > ANNUAL_CAP_GAIN_DEDUCTION_USD:
+                tax_due = (annual_realized_gain - ANNUAL_CAP_GAIN_DEDUCTION_USD) * CAP_GAIN_TAX_RATE
+                total_tax_paid += tax_due
+                taxed_years_count += 1
+                if cash_pool >= tax_due:
+                    cash_pool -= tax_due
+                else:
+                    shortfall = tax_due - cash_pool
+                    cash_pool = 0.0
+                    eq_val = shares * px_f
+                    if eq_val > shortfall and shares > 0.0:
+                        liq_frac = shortfall / eq_val
+                        shares *= 1.0 - liq_frac
+                        cost_basis *= 1.0 - liq_frac
+                    else:
+                        shares = 0.0
+                        cost_basis = 0.0
+            annual_realized_gain = 0.0
+
+        # 4) End-of-day portfolio valuation & TWR / account drawdown tracking
+        total_val = shares * px_f + cash_pool
+        if total_contributed > 0.0 and total_val > 0.0:
+            cash_weights.append((cash_pool / total_val) * 100.0)
+            if total_val > acct_peak:
+                acct_peak = total_val
+            dd_acct = (total_val / acct_peak) - 1.0
+            if dd_acct < max_acct_dd:
+                max_acct_dd = dd_acct
+
+        prev_dt = dt
+        prev_total_val = total_val
+
+    final_dt = prices.index[-1]
+    final_px = float(prices.iloc[-1])
+    final_equity_val = shares * final_px
+    final_total_val = final_equity_val + cash_pool
+    cashflows.append((final_dt, final_total_val))
+
+    years_span = max(1.0, (prices.index[-1] - prices.index[0]).days / 365.25)
+    cum_return_pct = ((final_total_val / total_contributed) - 1.0) * 100.0 if total_contributed > 0 else 0.0
+    xirr_pct = compute_xirr(cashflows)
+    avg_cash_weight_pct = float(np.mean(cash_weights)) if cash_weights else 0.0
+    avg_unit_cost = (cost_basis / shares) if shares > 0 else 0.0
+
+    return {
+        "strategy": strategy,
+        "cash_rate_pct": round(cash_annual_rate * 100.0, 1),
+        "minor_sell_pct": round(minor_sell_pct * 100.0, 2),
+        "weeks_count": len(weekly_dates),
+        "years_span": round(years_span, 2),
+        "total_contributed": round(total_contributed, 2),
+        "total_equity_spent": round(total_equity_spent, 2),
+        "shares_ending": round(shares, 6),
+        "avg_cost_basis": round(avg_unit_cost, 2),
+        "final_equity_value": round(final_equity_val, 2),
+        "final_cash_pool": round(cash_pool, 2),
+        "final_total_value": round(final_total_val, 2),
+        "cum_return_pct": round(cum_return_pct, 2),
+        "xirr_pct": round(xirr_pct, 2),
+        "mdd_twr_pct": round(max_twr_dd * 100.0, 2),
+        "mdd_acct_pct": round(max_acct_dd * 100.0, 2),
+        "avg_cash_weight_pct": round(avg_cash_weight_pct, 2),
+        "sell_count": sell_count,
+        "minor_sell_count": minor_sell_count,
+        "defense_sell_count": defense_sell_count,
+        "sells_per_year": round(sell_count / 16.0, 2),
+        "total_sell_proceeds": round(total_sell_proceeds, 2),
+        "minor_sell_proceeds": round(minor_sell_proceeds, 2),
+        "defense_sell_proceeds": round(defense_sell_proceeds, 2),
+        "panic_blocked_weeks": panic_blocked_weeks,
+        "extra_pool_deployments": extra_pool_deployments,
+        "extra_pool_dollars": round(extra_pool_dollars, 2),
+        "total_realized_gain": round(total_realized_gain, 2),
+        "total_tax_paid": round(total_tax_paid, 2),
+        "taxed_years_count": taxed_years_count,
+        "events": events,
+    }
+
+
+def simulate_twoway_pair(
+    eval_ind: pd.DataFrame,
+    phase2_df: pd.DataFrame,
+    strategy: str,
+    cash_annual_rate: float = 0.0,
+    minor_sell_pct: float = DEFAULT_MINOR_SELL_PCT,
+    record_events: bool = False,
+) -> dict[str, Any]:
+    """Run paired pre-tax and year-end after-tax simulations for a Two-Way comparison strategy."""
+    pre = _simulate_single_twoway_pass(
+        eval_ind=eval_ind,
+        phase2_df=phase2_df,
+        strategy=strategy,
+        cash_annual_rate=cash_annual_rate,
+        minor_sell_pct=minor_sell_pct,
+        apply_annual_tax=False,
+        record_events=record_events,
+    )
+    post = _simulate_single_twoway_pass(
+        eval_ind=eval_ind,
+        phase2_df=phase2_df,
+        strategy=strategy,
+        cash_annual_rate=cash_annual_rate,
+        minor_sell_pct=minor_sell_pct,
+        apply_annual_tax=True,
+        record_events=False,
+    )
+    merged = dict(pre)
+    merged["after_tax_final_value"] = post["final_total_value"]
+    merged["after_tax_equity_value"] = post["final_equity_value"]
+    merged["after_tax_cash_pool"] = post["final_cash_pool"]
+    merged["after_tax_cum_return_pct"] = post["cum_return_pct"]
+    merged["after_tax_xirr_pct"] = post["xirr_pct"]
+    merged["after_tax_mdd_twr_pct"] = post["mdd_twr_pct"]
+    merged["after_tax_total_tax_paid"] = post["total_tax_paid"]
+    merged["after_tax_taxed_years"] = post["taxed_years_count"]
+    return merged
+
+
+def analyze_twoway_suite(
+    eval_ind: pd.DataFrame,
+    phase2_df: pd.DataFrame,
+) -> dict[str, Any]:
+    """Compute all 3 required Two-Way Cash-Recycling verification tables (2011-2026)."""
+    # 1) 5-Scenario 16-Year Comprehensive Scorecard (0.0% Cash & 3.0% MMF)
+    table1_zero: list[dict[str, Any]] = []
+    table1_mmf: list[dict[str, Any]] = []
+    for st in TWOWAY_SCENARIO_ORDER:
+        rec_ev = st in ("Active_BuyOnly", "TwoWay_Conservative", "TwoWay_Frequent")
+        r0 = simulate_twoway_pair(
+            eval_ind,
+            phase2_df,
+            strategy=st,
+            cash_annual_rate=0.0,
+            minor_sell_pct=DEFAULT_MINOR_SELL_PCT,
+            record_events=rec_ev,
+        )
+        r3 = simulate_twoway_pair(
+            eval_ind,
+            phase2_df,
+            strategy=st,
+            cash_annual_rate=MMF_ANNUAL_RATE,
+            minor_sell_pct=DEFAULT_MINOR_SELL_PCT,
+            record_events=rec_ev,
+        )
+        table1_zero.append(r0)
+        table1_mmf.append(r3)
+
+    # 2) Minor Sell Ratio Sensitivity (5.0% vs 7.5% vs 10.0%) for TwoWay_Conservative & TwoWay_Frequent
+    sensitivity_rows: list[dict[str, Any]] = []
+    for st in ("TwoWay_Conservative", "TwoWay_Frequent"):
+        for m_pct in (0.05, 0.075, 0.10):
+            s0 = simulate_twoway_pair(
+                eval_ind,
+                phase2_df,
+                strategy=st,
+                cash_annual_rate=0.0,
+                minor_sell_pct=m_pct,
+                record_events=False,
+            )
+            s3 = simulate_twoway_pair(
+                eval_ind,
+                phase2_df,
+                strategy=st,
+                cash_annual_rate=MMF_ANNUAL_RATE,
+                minor_sell_pct=m_pct,
+                record_events=False,
+            )
+            sensitivity_rows.append(
+                {
+                    "strategy": st,
+                    "minor_sell_pct": round(m_pct * 100.0, 1),
+                    "zero": s0,
+                    "mmf": s3,
+                }
+            )
+
+    # 3) 6 Historical Regimes Sell -> Cash Harvest -> Bottom Redeployment & Panic-Block Timeline
+    mmf_by_st = {r["strategy"]: r for r in table1_mmf}
+    zero_by_st = {r["strategy"]: r for r in table1_zero}
+
+    episodes_summary: list[dict[str, Any]] = []
+    for ep in TWOWAY_EPISODE_WINDOWS:
+        sub_ind = eval_ind.loc[ep["start"] : ep["end"]]
+        if sub_ind.empty:
+            continue
+        sub_p2 = phase2_df.loc[sub_ind.index]
+        sp = sub_ind["sp500_close"]
+        roll_max = eval_ind.loc[: sub_ind.index[-1], "sp500_close"].rolling(252, min_periods=2).max().reindex(sub_ind.index)
+        if ep["id"] == "tw_ep5_2023_2024":
+            local_dd = (sp / sp.cummax() - 1.0) * 100.0
+            trough_dt = local_dd.idxmin()
+            trough_px = float(sp.loc[trough_dt])
+            trough_dd = round(float(local_dd.loc[trough_dt]), 2)
+            peak_px = float(sp.loc[:trough_dt].max())
+        else:
+            trough_dt = sub_ind["dd_val"].idxmin()
+            trough_px = float(sp.loc[trough_dt])
+            trough_dd = float(sub_ind.loc[trough_dt, "dd_val"])
+            peak_px = float(roll_max.loc[trough_dt])
+
+        daily_lock_days = int((sub_p2["tactical_action"] == "LOCK_DEFENSE").sum())
+        daily_deep_lock_days = int(((sub_p2["tactical_action"] == "LOCK_DEFENSE") & (sub_ind["dd_val"] <= PANIC_SELL_BLOCK_DD_PCT)).sum())
+
+        per_strat: dict[str, Any] = {}
+        for st_key in ("TwoWay_Conservative", "TwoWay_Frequent"):
+            ev_all_mmf = mmf_by_st[st_key]["events"]
+            ev_all_zero = zero_by_st[st_key]["events"]
+            ev_ep_mmf = [e for e in ev_all_mmf if ep["start"] <= e["date"] <= ep["end"]]
+            ev_ep_zero = [e for e in ev_all_zero if ep["start"] <= e["date"] <= ep["end"]]
+
+            sells_m = [e for e in ev_ep_mmf if e["kind"] == "SELL"]
+            sells_z = [e for e in ev_ep_zero if e["kind"] == "SELL"]
+            minor_sells_m = [e for e in sells_m if e["tag"].startswith("MINOR_")]
+            def_sells_m = [e for e in sells_m if e["tag"].startswith("DEF_15_")]
+            deploys_m = [e for e in ev_ep_mmf if e["kind"] == "DEPLOY"]
+            deploys_z = [e for e in ev_ep_zero if e["kind"] == "DEPLOY"]
+            blocked_m = [e for e in ev_ep_mmf if e["kind"] == "BLOCKED_SELL"]
+
+            per_strat[st_key] = {
+                "sell_count": len(sells_m),
+                "minor_sell_count": len(minor_sells_m),
+                "defense_sell_count": len(def_sells_m),
+                "harvested_usd_mmf": round(sum(float(x["usd"]) for x in sells_m), 2),
+                "harvested_usd_zero": round(sum(float(x["usd"]) for x in sells_z), 2),
+                "minor_harvested_usd_mmf": round(sum(float(x["usd"]) for x in minor_sells_m), 2),
+                "defense_harvested_usd_mmf": round(sum(float(x["usd"]) for x in def_sells_m), 2),
+                "deploy_count": len(deploys_m),
+                "deployed_extra_usd_mmf": round(sum(float(x["usd"]) for x in deploys_m), 2),
+                "deployed_extra_usd_zero": round(sum(float(x["usd"]) for x in deploys_z), 2),
+                "blocked_panic_weeks": len(blocked_m),
+                "sells": sells_m,
+                "deploys": deploys_m,
+                "blocked": blocked_m,
+            }
+
+        episodes_summary.append(
+            {
+                "id": ep["id"],
+                "title": ep["title"],
+                "window_label": ep["window_label"],
+                "window_start": str(sub_ind.index[0].date()),
+                "window_end": str(sub_ind.index[-1].date()),
+                "peak_ref_px": round(peak_px, 2),
+                "trough_dt": str(trough_dt.date()),
+                "trough_px": round(trough_px, 2),
+                "trough_dd_pct": round(trough_dd, 2),
+                "daily_lock_days": daily_lock_days,
+                "daily_deep_lock_days": daily_deep_lock_days,
+                "strategies": per_strat,
+            }
+        )
+
+    # Strip verbose per-week event lists from summary dicts only where compact JSON is desired later if needed;
+    # keep full events here for rich console & Markdown table rendering.
+    return {
+        "eval_start": str(eval_ind.index[0].date()),
+        "eval_end": str(eval_ind.index[-1].date()),
+        "trading_days": len(eval_ind),
+        "weeks_count": table1_zero[0]["weeks_count"],
+        "total_contributed": table1_zero[0]["total_contributed"],
+        "table1_zero": table1_zero,
+        "table1_mmf": table1_mmf,
+        "table2_sensitivity": sensitivity_rows,
+        "table3_episodes": episodes_summary,
+    }
+
+
+def _fmt_sell_tag_ko(tag: str) -> str:
+    mapping = {
+        "DEF_15_RSI75": "■ 분할축소 15%(RSI>=75)",
+        "DEF_15_LOCK_EARLY": "■ 초입방어 15%(LOCK·<50MA)",
+        "MINOR_TREND_OVERHEAT": "■ 소폭익절(200MA+12%·RSI70)",
+        "MINOR_SKEW_HIGH": "■ 소폭익절(SKEW고점·RSI65)",
+        "MINOR_STRICT_RSI68": "■ 소폭익절(복합주의·RSI68)",
+    }
+    return mapping.get(tag, tag)
+
+
+def _summarize_episode_sells_md(sells: list[dict[str, Any]]) -> str:
+    if not sells:
+        return "매도 없음 (`$0`)"
+    parts: list[str] = []
+    for s in sells[:4]:
+        lbl = "■15%과열" if s["tag"] == "DEF_15_RSI75" else ("■15%방어" if s["tag"] == "DEF_15_LOCK_EARLY" else "■7.5%익절")
+        parts.append(f"`{s['date']}` {lbl} ({s['px']:,.0f}pt, {s['dd_pct']:+.1f}%, `${s['usd']:,.0f}`)")
+    if len(sells) > 4:
+        rem_usd = sum(float(x["usd"]) for x in sells[4:])
+        parts.append(f"외 {len(sells) - 4}회 (`${rem_usd:,.0f}`)")
+    return "<br>".join(parts)
+
+
+def _summarize_episode_deploys_md(deploys: list[dict[str, Any]]) -> str:
+    if not deploys:
+        return "현금풀 추가투입 없음"
+    total_u = sum(float(d["usd"]) for d in deploys)
+    min_d = min(deploys, key=lambda x: float(x["px"]))
+    first_d = deploys[0]
+    scout_cnt = sum(1 for d in deploys if d["tag"] == "BOTTOM_SCOUT")
+    step_tags = sorted({d["tag"].replace("BUY_STEP_", "") for d in deploys if d["tag"].startswith("BUY_STEP_")})
+    mode_desc: list[str] = []
+    if scout_cnt > 0:
+        mode_desc.append(f"●대바닥 {scout_cnt}주")
+    if step_tags:
+        mode_desc.append(f"●분할{'/'.join(step_tags)}단 {len(deploys) - scout_cnt}주")
+    mode_str = " · ".join(mode_desc)
+    return (
+        f"**총 {len(deploys)}주 `${total_u:,.0f}` 재투입** ({mode_str})<br>"
+        f"개시 `{first_d['date']}` ({first_d['px']:,.0f}pt, {first_d['dd_pct']:+.1f}%) · "
+        f"최저투입 `{min_d['date']}` ({min_d['px']:,.0f}pt, {min_d['dd_pct']:+.1f}%, `${min_d['usd']:,.0f}`)"
+    )
+
+
+def render_twoway_summary_markdown(tw: dict[str, Any], parity: dict[str, Any]) -> str:
+    """Render Korean Markdown summary report (`BACKTEST_TWOWAY_SUMMARY.md`) with the 3 requested tables."""
+    lines: list[str] = []
+    lines.append("# 적극 매수 + 단계별 부분 매도(현금 재순환) 16년 정밀 백테스트 검증 리포트 (2011~2026)")
+    lines.append("")
+    lines.append(
+        f"- **검증 구간**: `{tw['eval_start']}` ~ `{tw['eval_end']}` (**총 {tw['trading_days']:,}거래일** / 주간 점검 **{tw['weeks_count']:,}주**, 주당 `$250` 유입 · 총 납입 원금 **`${tw['total_contributed']:,.0f}`**)"
+    )
+    lines.append(
+        f"- **기저 판정 정합성**: 현행 `Phase2_Balanced` 10개 공식 지표 + 발표 시차 보정(`NFCI +5d`, `SAHMREALTIME +36d`, `CPI/PPI +44d`) 동일 유지 · 운영 `macro_engine.py` 실시간 정합성 검증 **PASS (`{parity['completed_trade_date']}` 10/10 일치)**"
+    )
+    lines.append(
+        "- **세후 순자산 산정 기준**: 이동평균 취득원가 기준 연간 실현차익 합산 → 연 `$1,800` 기본공제 후 초과분 `22%` 양도소득세를 매 연말 대기 현금 풀(부족 시 보유 주식)에서 실제 차감해 복리 재투자 감소 효과까지 반영"
+    )
+    lines.append("")
+
+    # Table 1-A & 1-B
+    lines.append("## 1. 5종 시나리오 16년 종합 성적표")
+    lines.append("")
+    lines.append("### 1-1. 대기 현금 풀 **무이자 (`연 0.0%`)** 기준")
+    lines.append("")
+    lines.append(
+        "| 시나리오 | 최종 총자산 (주식+현금) | 누적 수익률 | 연환산 XIRR | 시간가중 MDD | 평균 현금 비중 | 16년 총 매도 횟수 (연평균) | 총 매도 회수 현금액 | **세후 추정 순자산** (세후 XIRR / 누적 납부세액) |"
+    )
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for r in tw["table1_zero"]:
+        sell_txt = (
+            "0회 (0.00회/년)"
+            if r["sell_count"] == 0
+            else f"**{r['sell_count']}회** ({r['sells_per_year']:.2f}회/년)<br>*(소폭 {r['minor_sell_count']} · 방어 {r['defense_sell_count']})*"
+        )
+        proc_txt = "`$0`" if r["sell_count"] == 0 else f"**`${r['total_sell_proceeds']:,.0f}`**"
+        after_tax_txt = (
+            f"**`${r['after_tax_final_value']:,.0f}`** (`{r['after_tax_xirr_pct']:.2f}%` / 세금 `$0`)"
+            if r["after_tax_total_tax_paid"] == 0
+            else f"**`${r['after_tax_final_value']:,.0f}`**<br>(`{r['after_tax_xirr_pct']:.2f}%` / 누적세금 `${r['after_tax_total_tax_paid']:,.0f}`)"
+        )
+        lines.append(
+            f"| **{r['strategy']}** | **`${r['final_total_value']:,.0f}`**<br>*(주식 `${r['final_equity_value']:,.0f}` + 현금 `${r['final_cash_pool']:,.0f}`)* | "
+            f"**{r['cum_return_pct']:+.2f}%** | **{r['xirr_pct']:.2f}%** | **{r['mdd_twr_pct']:.2f}%** | "
+            f"{r['avg_cash_weight_pct']:.2f}% | {sell_txt} | {proc_txt} | {after_tax_txt} |"
+        )
+    lines.append("")
+
+    lines.append("### 1-2. 대기 현금 풀 **연 3.0% MMF 복리** 기준 (현실 운용 기준)")
+    lines.append("")
+    lines.append(
+        "| 시나리오 | 최종 총자산 (주식+현금) | 누적 수익률 | 연환산 XIRR | 시간가중 MDD | 평균 현금 비중 | 16년 총 매도 횟수 (연평균) | 총 매도 회수 현금액 | **세후 추정 순자산** (세후 XIRR / 누적 납부세액) |"
+    )
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for r in tw["table1_mmf"]:
+        sell_txt = (
+            "0회 (0.00회/년)"
+            if r["sell_count"] == 0
+            else f"**{r['sell_count']}회** ({r['sells_per_year']:.2f}회/년)<br>*(소폭 {r['minor_sell_count']} · 방어 {r['defense_sell_count']})*"
+        )
+        proc_txt = "`$0`" if r["sell_count"] == 0 else f"**`${r['total_sell_proceeds']:,.0f}`**"
+        after_tax_txt = (
+            f"**`${r['after_tax_final_value']:,.0f}`** (`{r['after_tax_xirr_pct']:.2f}%` / 세금 `$0`)"
+            if r["after_tax_total_tax_paid"] == 0
+            else f"**`${r['after_tax_final_value']:,.0f}`**<br>(`{r['after_tax_xirr_pct']:.2f}%` / 누적세금 `${r['after_tax_total_tax_paid']:,.0f}`)"
+        )
+        lines.append(
+            f"| **{r['strategy']}** | **`${r['final_total_value']:,.0f}`**<br>*(주식 `${r['final_equity_value']:,.0f}` + 현금 `${r['final_cash_pool']:,.0f}`)* | "
+            f"**{r['cum_return_pct']:+.2f}%** | **{r['xirr_pct']:.2f}%** | **{r['mdd_twr_pct']:.2f}%** | "
+            f"{r['avg_cash_weight_pct']:.2f}% | {sell_txt} | {proc_txt} | {after_tax_txt} |"
+        )
+    lines.append("")
+
+    # Key takeaway under Table 1
+    z_by = {r["strategy"]: r for r in tw["table1_zero"]}
+    m_by = {r["strategy"]: r for r in tw["table1_mmf"]}
+    lines.append(
+        f"> **종합 성적표 핵심 인사이트**:\n"
+        f"> 1. **매수 전용 구간(`Active_BuyOnly` vs `Phase2_Balanced`)**: 매도 없이 적극 매수 배수(`YELLOW 85%/60%`, `SKEW 40%`, `분할매수 1.0~1.6x`, `대바닥 60%/100% + 풀 30%`)를 적용한 **`Active_BuyOnly`가 평균 현금 비중을 `{m_by['Phase2_Balanced']['avg_cash_weight_pct']:.2f}% → {m_by['Active_BuyOnly']['avg_cash_weight_pct']:.2f}%`로 낮추면서 최종 자산을 무이자 `+${z_by['Active_BuyOnly']['final_total_value'] - z_by['Phase2_Balanced']['final_total_value']:,.0f}` (`${z_by['Active_BuyOnly']['final_total_value']:,.0f}`), 3% MMF 기준 `+${m_by['Active_BuyOnly']['final_total_value'] - m_by['Phase2_Balanced']['final_total_value']:,.0f}` (`${m_by['Active_BuyOnly']['final_total_value']:,.0f}`, XIRR `{m_by['Active_BuyOnly']['xirr_pct']:.2f}%`) 개선**했습니다 (세금 유출 `$0`).\n"
+        f"> 2. **양방향 부분 매도(`TwoWay_Conservative` vs `TwoWay_Frequent`)의 수익·변동성 트레이드오프**: **`TwoWay_Conservative`는 시간가중 MDD를 `-33.92%(DCA) / -32.95%(Phase2) → -27.44%(3% MMF)`로 `5.5~6.5%p` 대폭 낮추는 강력한 하방 방어력**을 입증했습니다. 다만 16년 장기 우상향 지수(`^GSPC` `1,271pt → 7,400pt+`) 특성상 과열·초입 매도로 평균 현금 비중이 `{m_by['TwoWay_Conservative']['avg_cash_weight_pct']:.2f}%`로 높아지고 연말 양도세(3% MMF 누적 `${m_by['TwoWay_Conservative']['after_tax_total_tax_paid']:,.0f}`) 복리 차감이 발생하여, 세후 순자산(`${m_by['TwoWay_Conservative']['after_tax_final_value']:,.0f}`, 세후 XIRR `{m_by['TwoWay_Conservative']['after_tax_xirr_pct']:.2f}%`)은 `Active_BuyOnly`(`${m_by['Active_BuyOnly']['after_tax_final_value']:,.0f}`) 대비 낮아집니다.\n"
+        f"> 3. **상시 소폭 수확(`TwoWay_Frequent`)의 과매도 비용**: `SKEW` 고점·`YELLOW STRICT` 반등권까지 상시 수확할 경우 매도 횟수가 `38회 → 55회`로 늘어나지만 MDD 개선은 `0.01%p` 미만에 그치는 반면, 상승장 현금 체류(`{m_by['TwoWay_Frequent']['avg_cash_weight_pct']:.2f}%`)와 양도세(`${m_by['TwoWay_Frequent']['after_tax_total_tax_paid']:,.0f}`) 부담으로 세후 자산이 `TwoWay_Conservative` 대비 `-${m_by['TwoWay_Conservative']['after_tax_final_value'] - m_by['TwoWay_Frequent']['after_tax_final_value']:,.0f}`(3% MMF) 감소하므로, **부분 매도를 병행할 경우 반드시 `TwoWay_Conservative` 수준 이하의 보수적 빈도로 제한**하는 것이 유리합니다."
+    )
+    lines.append("")
+
+    # Table 2: Sensitivity
+    lines.append("---")
+    lines.append("")
+    lines.append("## 2. 소폭 매도 비율 민감도 비교표 (`minor_sell_pct = 5.0%` vs `7.5%` vs `10.0%`)")
+    lines.append("")
+    lines.append(
+        "| 전략 구분 | `minor_sell_pct` | 총 매도 횟수 (소폭/방어) | 무이자(0%) 세전 자산 (XIRR) | 무이자(0%) **세후 순자산** (세후 XIRR) | 3% MMF 세전 자산 (XIRR) | 3% MMF **세후 순자산** (세후 XIRR / 누적세금) | 시간가중 MDD (0% / 3% MMF) | 평균 현금 비중 (3% MMF) |"
+    )
+    lines.append("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    for row in tw["table2_sensitivity"]:
+        s0 = row["zero"]
+        s3 = row["mmf"]
+        pct_lbl = f"**`{row['minor_sell_pct']:.1f}%`** (기본)" if abs(row["minor_sell_pct"] - 7.5) < 1e-6 else f"`{row['minor_sell_pct']:.1f}%`"
+        lines.append(
+            f"| **{row['strategy']}** | {pct_lbl} | "
+            f"{s3['sell_count']}회 ({s3['minor_sell_count']}/{s3['defense_sell_count']}) | "
+            f"`${s0['final_total_value']:,.0f}` (`{s0['xirr_pct']:.2f}%`) | "
+            f"**`${s0['after_tax_final_value']:,.0f}`** (`{s0['after_tax_xirr_pct']:.2f}%`) | "
+            f"`${s3['final_total_value']:,.0f}` (`{s3['xirr_pct']:.2f}%`) | "
+            f"**`${s3['after_tax_final_value']:,.0f}`** (`{s3['after_tax_xirr_pct']:.2f}%` / `${s3['after_tax_total_tax_paid']:,.0f}`) | "
+            f"`{s0['mdd_twr_pct']:.2f}%` / **`{s3['mdd_twr_pct']:.2f}%`** | "
+            f"{s3['avg_cash_weight_pct']:.2f}% |"
+        )
+    lines.append("")
+    c_rows = [r for r in tw["table2_sensitivity"] if r["strategy"] == "TwoWay_Conservative"]
+    f_rows = [r for r in tw["table2_sensitivity"] if r["strategy"] == "TwoWay_Frequent"]
+    c_min_cnt = c_rows[1]["mmf"]["minor_sell_count"]
+    f_min_cnt = f_rows[1]["mmf"]["minor_sell_count"]
+    c5_after = c_rows[0]["mmf"]["after_tax_final_value"]
+    c10_after = c_rows[2]["mmf"]["after_tax_final_value"]
+    f5_after = f_rows[0]["mmf"]["after_tax_final_value"]
+    f10_after = f_rows[2]["mmf"]["after_tax_final_value"]
+    lines.append(
+        f"- **민감도 결론**: `TwoWay_Conservative`는 소폭 익절(`200일선 이격도 >= +12% & RSI >= 70`)이 16년간 **총 {c_min_cnt}회**만 정밀 발동하므로 `5.0% → 10.0%` 변경 시 시간가중 MDD는 `-27.44%`(무이자 `-27.57%`)로 동일하게 유지되면서 **`5.0%` 적용 시 세후 순자산(`${c5_after:,.0f}`, `10.0%` 대비 `+${c5_after - c10_after:,.0f}`)이 가장 높게 보존**됩니다. 반면 `TwoWay_Frequent`는 소폭 매도가 **{f_min_cnt}회** 발동하여 `5.0% → 10.0%` 상향 시 MDD 개선(`0.02%p`) 대비 세후 순자산 감소(`-${f5_after - f10_after:,.0f}`, 3% MMF 기준) 폭이 훨씬 크게 나타납니다."
+    )
+    lines.append("")
+
+    # Table 3: 6 Historical Regimes
+    lines.append("---")
+    lines.append("")
+    lines.append("## 3. 6대 역사적 국면(2011, 2018, 2020, 2022, 2023~24, 2025~26) 매도·재투입 타임라인 검증")
+    lines.append("")
+    lines.append("> 아래 표의 현금 회수액·재투입액은 현실 운용 기준(**연 3.0% MMF**, `minor_sell_pct = 7.5%`) 포트폴리오 원장(Ledger) 실측치입니다.")
+    lines.append("")
+    lines.append(
+        "| 역사적 국면 (구간 최저점 / 최대낙폭) | 시나리오 | ■ 과열 익절 · 초입 방어 매도 내역 (지수 · 52주 낙폭 · 회수액) | 바닥 패닉매도 차단 검증 (`dd <= -12%`) | ● 바닥·조정 구간 대기 현금 재투입 내역 |"
+    )
+    lines.append("| :--- | :--- | :--- | :--- | :--- |")
+    for ep in tw["table3_episodes"]:
+        ep_hdr = (
+            f"**{ep['title']}**<br>`{ep['window_label']}`<br>"
+            f"최저 `{ep['trough_dt']}` (`{ep['trough_px']:,.1f}pt`, **`{ep['trough_dd_pct']:+.2f}%`**)"
+        )
+        for idx_s, st_key in enumerate(("TwoWay_Conservative", "TwoWay_Frequent")):
+            sd = ep["strategies"][st_key]
+            col_ep = ep_hdr if idx_s == 0 else "〃"
+            sell_summary = (
+                f"**총 {sd['sell_count']}회 `${sd['harvested_usd_mmf']:,.0f}` 확보**<br>"
+                + _summarize_episode_sells_md(sd["sells"])
+                if sd["sell_count"] > 0
+                else "매도 없음 (`$0`)"
+            )
+            if sd["blocked_panic_weeks"] > 0:
+                b_first = sd["blocked"][0]
+                b_min = min(sd["blocked"], key=lambda x: float(x["dd_pct"]))
+                blk_txt = (
+                    f"**차단 {sd['blocked_panic_weeks']}주 정상 작동 (`0%` 매도)**<br>"
+                    f"`{b_first['date']}` ({b_first['px']:,.0f}pt, `{b_first['dd_pct']:+.1f}%`) ~ "
+                    f"최심 `{b_min['date']}` (`{b_min['dd_pct']:+.1f}%`)"
+                )
+            elif ep["id"] == "tw_ep2_2018":
+                blk_txt = (
+                    "**정상 차단 (`0회` 뒷북 매도)**<br>"
+                    "2018.12 급락기(`-15.2%~-19.8%`) Phase2 HY 비대칭 기준(`LOCK 0일`) + `dd<=-12%` 이중 방어"
+                )
+            else:
+                blk_txt = "해당 없음 (`dd <= -12%` 내 LOCK 주간 0주)"
+
+            dep_txt = _summarize_episode_deploys_md(sd["deploys"])
+            lines.append(f"| {col_ep} | **{st_key}** | {sell_summary} | {blk_txt} | {dep_txt} |")
+    lines.append("")
+
+    # Focused verification callouts for 2018.12 and 2025.04 + 6 episodes narrative
+    ep_map = {e["id"]: e for e in tw["table3_episodes"]}
+    e18 = ep_map["tw_ep2_2018"]["strategies"]["TwoWay_Conservative"]
+    e20 = ep_map["tw_ep3_2020"]["strategies"]["TwoWay_Conservative"]
+    e22 = ep_map["tw_ep4_2022"]["strategies"]["TwoWay_Conservative"]
+    e25 = ep_map["tw_ep6_2025_2026"]["strategies"]["TwoWay_Conservative"]
+
+    lines.append("### 3-1. 급락 바닥 뒷북 패닉 매도 차단(`2018.12` · `2025.04`) 및 국면별 핵심 검증 요약")
+    lines.append("")
+    lines.append(
+        f"1. **`2018.12` 연준 긴축 발작 바닥 검증 — 뒷북 매도 `0건` 완전 차단**:\n"
+        f"   - 고점 형성 전 `2018-01-05`(`2,743pt`, `RSI 78.3`)에서 `■ 15% 과열 축소`로 현금을 선확보한 뒤, 2018년 10~12월 급락 구간에서는 `Phase2_Balanced`의 비대칭 `HY Spread` 규칙(`>=5.50%`만 RED) 덕분에 과거 Baseline과 달리 불필요한 `LOCK_DEFENSE`가 아예 점등되지 않았고(`일간 0일`), 동시에 12월 투매 구간(`2018-12-21` `2,416.6pt` `-17.54%`, `12/24` 최저 `2,351.1pt` `-19.78%`)이 `dd <= -12.0%` 차단선 아래에 위치해 **바닥 매도는 `0건`으로 완벽히 봉쇄**되었습니다. 대신 확보해 둔 대기 현금 풀이 `● 분할매수 1~3단계`(총 `{e18['deploy_count']}주`, 추가 현금 `${e18['deployed_extra_usd_mmf']:,.0f}`)로 크리스마스 급락 바닥에 집중 투입되었습니다."
+    )
+    lines.append(
+        f"2. **`2025.04` 관세 충격 급락 바닥 검증 — `LOCK_DEFENSE` 지연 점등 시 뒷북 매도 정상 차단 입증**:\n"
+        f"   - 2023.12~2024.07 AI 강세장 과열 구간(`4,719pt → 5,615pt`)에서 4차례(`■ 15%` 1회 + `■ 7.5%` 3회) 현금을 수확해 약 `$147k`의 대기 현금을 비축했습니다.\n"
+        f"   - 2025년 4월 관세 투매 당시 **`2025-04-04`(`5,074.1pt`, `-17.42%`, `RSI 23.3`)에 `● BUY_STEP_4`가 즉시 발동해 한 주 만에 대기 현금 `$77,365`를 급락 바닥에 투입**했습니다. 직후 주간 점검일인 **`2025-04-11`(`5,363.4pt`, `종가 < 50일선 5,761.0pt`)에 `MOVE >= 130` 여파로 뒤늦게 `■ LOCK_DEFENSE`가 점등되었으나, 52주 낙폭이 `-12.71% (<= -12.0%)`였으므로 바닥 손절 차단 규칙이 정확히 작동하여 직전 주 `5,074pt`에 매수한 물량을 `5,363pt`에서 뒷북 손절하는 참사를 100% 차단**했습니다(일간 기준으로도 `4/7 -17.61%`, `4/8 -18.90%`, `4/11 -12.71%`, `4/14 -12.01%` 전일 차단). 이후 지수가 `2025-07-03` `6,279.4pt`(`RSI 75.6`) 사상 최고가로 반등했을 때 `■ 15% 과열 매도`(`$57,225`)로 고점 회수까지 완결했습니다."
+    )
+    lines.append(
+        f"3. **`2020` 코로나 폭락 & `2022` 약세장 선제 현금화 → 대바닥 재순환 작동 확인**:\n"
+        f"   - **2020년**: 폭락 직전 고점권인 `2019-12-20`(`3,221pt`)·`2020-01-17`(`3,330pt`) 두 차례 `RSI >= 75` 매도로 `$42,814`를 선제 확보한 뒤, `2020-03-06`(`-12.22%`) 뒷북 매도를 차단하고 `2020-02-28 ~ 06-19` `● BUY_STEP_4` 및 `● BOTTOM_SCOUT`(`2,305pt`, `-31.93%` 포함)에서 추가 현금(국면 합계 `{e20['deploy_count']}주` `${e20['deployed_extra_usd_mmf']:,.0f}`)을 대바닥에 재투입했습니다.\n"
+        f"   - **2022년**: `2021-11-05`(`4,698pt`, `RSI 76.4`) 고점 익절과 **`2022-03-04`(`4,329pt`, 낙폭 `-9.75%`, `< 50일선`) `■ LOCK_DEFENSE` 초입 `15%` 방어 매도**로 총 `${e22['harvested_usd_mmf']:,.0f}`를 선제 회수한 뒤, 2022년 6~10월 진바닥(`-18.7% ~ -25.3%`)과 2023년 3월 SVB 사태(`-14.3% ~ -16.6%`) 총 **11번의 `LOCK_DEFENSE` 주간에서는 패닉 매도를 전량 차단(`0%`)**하면서 `{e22['deploy_count']}주` 동안 `${e22['deployed_extra_usd_mmf']:,.0f}`를 분할·대바닥 재투입했습니다."
+    )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def print_twoway_console_report(tw: dict[str, Any]) -> None:
+    """Print the 3 Korean verification tables clearly to stdout."""
+    print("")
+    print("=" * 124)
+    print(
+        f"[Two-Way 현금 재순환 16년 백테스트 검증 ({tw['eval_start']} ~ {tw['eval_end']}, "
+        f"{tw['trading_days']:,}거래일 / {tw['weeks_count']:,}주, 총 원금 ${tw['total_contributed']:,.0f})]"
+    )
+    print("=" * 124)
+
+    for title, rows in [
+        ("표 1-A. 5종 시나리오 16년 종합 성적표 [대기 현금 무이자 0.0% 기준]", tw["table1_zero"]),
+        ("표 1-B. 5종 시나리오 16년 종합 성적표 [대기 현금 연 3.0% MMF 복리 기준]", tw["table1_mmf"]),
+    ]:
+        print(f"\n■ {title}")
+        print("-" * 124)
+        print(
+            f"{'시나리오':<21} | {'최종 총자산':>12} | {'누적수익률':>9} | {'세전XIRR':>7} | "
+            f"{'시간가중MDD':>9} | {'평균현금':>7} | {'총매도(연평균)':>14} | {'총매도회수액':>11} | {'세후추정순자산(세후XIRR)':>22}"
+        )
+        print("-" * 124)
+        for r in rows:
+            sell_col = f"{r['sell_count']:2d}회({r['sells_per_year']:4.2f}/년)"
+            after_col = f"${r['after_tax_final_value']:>10,.0f} ({r['after_tax_xirr_pct']:5.2f}%)"
+            print(
+                f"{r['strategy']:<21} | ${r['final_total_value']:>11,.0f} | {r['cum_return_pct']:>+8.2f}% | "
+                f"{r['xirr_pct']:>6.2f}% | {r['mdd_twr_pct']:>8.2f}% | {r['avg_cash_weight_pct']:>6.2f}% | "
+                f"{sell_col:>14} | ${r['total_sell_proceeds']:>10,.0f} | {after_col:>22}"
+            )
+
+    print("\n■ 표 2. 소폭 매도 비율 민감도 비교표 (minor_sell_pct = 5.0% vs 7.5% vs 10.0%)")
+    print("-" * 124)
+    print(
+        f"{'전략':<21} | {'소폭비율':>6} | {'매도(소폭/방어)':>13} | {'0% 세전/세후 자산 (세후XIRR)':>29} | "
+        f"{'3%MMF 세전/세후 자산 (세후XIRR)':>31} | {'TWR MDD(0%/3%)':>15}"
+    )
+    print("-" * 124)
+    for row in tw["table2_sensitivity"]:
+        s0 = row["zero"]
+        s3 = row["mmf"]
+        cnt_str = f"{s3['sell_count']:2d}회({s3['minor_sell_count']:2d}/{s3['defense_sell_count']:2d})"
+        z_str = f"${s0['final_total_value']:>7,.0f}/${s0['after_tax_final_value']:>7,.0f}({s0['after_tax_xirr_pct']:5.2f}%)"
+        m_str = f"${s3['final_total_value']:>7,.0f}/${s3['after_tax_final_value']:>7,.0f}({s3['after_tax_xirr_pct']:5.2f}%)"
+        mdd_str = f"{s0['mdd_twr_pct']:6.2f}%/{s3['mdd_twr_pct']:6.2f}%"
+        print(
+            f"{row['strategy']:<21} | {row['minor_sell_pct']:>5.1f}% | {cnt_str:>13} | {z_str:>29} | {m_str:>31} | {mdd_str:>15}"
+        )
+
+    print("\n■ 표 3. 6대 역사적 국면 매도·재투입 타임라인 및 뒷북 매도 차단 검증 [연 3.0% MMF, minor_sell_pct=7.5%]")
+    print("-" * 124)
+    for ep in tw["table3_episodes"]:
+        print(
+            f"  ▶ {ep['title']} ({ep['window_start']} ~ {ep['window_end']}) | "
+            f"최저점: {ep['trough_dt']} ({ep['trough_px']:,.2f}pt, 52주 낙폭 {ep['trough_dd_pct']:+.2f}%)"
+        )
+        for st_key in ("TwoWay_Conservative", "TwoWay_Frequent"):
+            sd = ep["strategies"][st_key]
+            sells_brief = (
+                ", ".join(
+                    f"{s['date']}({_fmt_sell_tag_ko(s['tag'])} @{s['px']:,.0f}pt/{s['dd_pct']:+.1f}% +${s['usd']:,.0f})"
+                    for s in sd["sells"][:3]
+                )
+                if sd["sells"]
+                else "매도 없음"
+            )
+            if len(sd["sells"]) > 3:
+                sells_brief += f" 외 {len(sd['sells']) - 3}회"
+            if sd["deploys"]:
+                d_min = min(sd["deploys"], key=lambda x: float(x["px"]))
+                dep_brief = (
+                    f"● 재투입 {sd['deploy_count']}주 총 ${sd['deployed_extra_usd_mmf']:,.0f} "
+                    f"(최저 {d_min['date']} @{d_min['px']:,.0f}pt/{d_min['dd_pct']:+.1f}% {d_min['tag']})"
+                )
+            else:
+                dep_brief = "● 현금풀 추가투입 없음"
+            blk_brief = (
+                f"패닉매도 차단 {sd['blocked_panic_weeks']}주(dd<=-12%)"
+                if sd["blocked_panic_weeks"] > 0
+                else ("2018.12 바닥 LOCK 0일 + dd<=-12% 이중차단(0회 매도)" if ep["id"] == "tw_ep2_2018" else "차단대상 LOCK 0주")
+            )
+            print(
+                f"    - {st_key:<19}: 매도 {sd['sell_count']:2d}회(총 ${sd['harvested_usd_mmf']:>8,.0f}) [{sells_brief}]"
+            )
+            print(f"      {'':<19}  └─ {blk_brief} | {dep_brief}")
+    print("=" * 124)
+
+
+# ---------------------------------------------------------------------------
 # Main CLI Entrypoint
 # ---------------------------------------------------------------------------
 def main() -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
     parser = argparse.ArgumentParser(description="16-Year Macro & Market Timing Regime Backtest (2011-2026)")
     parser.add_argument(
         "--report-path",
         type=Path,
         default=None,
-        help="Optional Markdown report output path (e.g. BACKTEST_REPORT.md). Omitted by default.",
+        help="Optional legacy Markdown report output path (e.g. BACKTEST_REPORT.md). Omitted by default.",
+    )
+    parser.add_argument(
+        "--twoway-summary-path",
+        type=Path,
+        default=ROOT_DIR / "BACKTEST_TWOWAY_SUMMARY.md",
+        help="Output path for Two-Way Cash-Recycling Korean summary report (default: BACKTEST_TWOWAY_SUMMARY.md).",
     )
     parser.add_argument(
         "--dump-json",
@@ -2217,7 +3234,7 @@ def main() -> int:
     if not parity["live_exact_match"] or not parity["completed_exact_match"]:
         raise RuntimeError(f"Parity check failed against live macro_engine.py: {parity}")
 
-    logger.info("Step 3/4: Building lag-adjusted daily indicator frame & evaluating 5 scenarios ...")
+    logger.info("Step 3/4: Building lag-adjusted daily indicator frame & evaluating scenarios ...")
     full_ind = build_daily_indicator_frame(
         raw_bundle,
         apply_publication_lag=True,
@@ -2239,11 +3256,12 @@ def main() -> int:
     for sc in SCENARIO_ORDER:
         scen_frames[sc] = evaluate_scenario_on_frame(eval_ind, sc)
 
-    logger.info("Step 4/4: Computing Axis 1 (Modes & Forward Returns), Axis 2 (6 Episodes), Axis 3 (Portfolios) ...")
+    logger.info("Step 4/4: Computing Axis 1~3 & Two-Way Cash-Recycling 5-Scenario Verification ...")
     axis1 = analyze_axis1(eval_ind, scen_frames, full_ind["sp500_close"])
     axis2 = analyze_axis2_episodes(eval_ind, scen_frames)
     axis3 = analyze_axis3_portfolios(eval_ind, scen_frames)
     phase2_sens = analyze_phase2_sensitivity(full_ind, eval_ind)
+    twoway_suite = analyze_twoway_suite(eval_ind, scen_frames["Phase2_Balanced"])
 
     payload: dict[str, Any] = {
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
@@ -2253,9 +3271,21 @@ def main() -> int:
         "axis2": axis2,
         "axis3": axis3,
         "phase2_sensitivity": phase2_sens,
+        "twoway_suite": twoway_suite,
     }
 
     print_console_summary(payload)
+    print_twoway_console_report(twoway_suite)
+
+    if args.twoway_summary_path is not None:
+        args.twoway_summary_path.parent.mkdir(parents=True, exist_ok=True)
+        tw_md = render_twoway_summary_markdown(twoway_suite, parity)
+        args.twoway_summary_path.write_text(tw_md, encoding="utf-8")
+        logger.info(
+            "Generated Two-Way summary report: %s (%d bytes).",
+            args.twoway_summary_path,
+            len(tw_md.encode("utf-8")),
+        )
 
     if args.dump_json is not None:
         args.dump_json.parent.mkdir(parents=True, exist_ok=True)

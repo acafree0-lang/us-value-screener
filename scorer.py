@@ -16,6 +16,7 @@ from config import (
     EXTREME_VAL_HOT_BB_MIN,
     EXTREME_VAL_HOT_SMA200_DIFF_MIN,
     QUALITY_THRESHOLDS,
+    SELL_SIGNAL_LABELS,
     SIGNAL_THRESHOLDS,
     VALUATION_BASELINE_CAP_FIN_PBR,
     VALUATION_BASELINE_CAP_FIN_PER,
@@ -860,6 +861,7 @@ def _check_earnings_downtrend_warning(row: pd.Series | dict[str, Any], fin_track
 
 BENTO_BUCKET_KEYS: tuple[str, ...] = (
     "STRONG_BUY",
+    "FIRST_BUY",
     "QUALITY_WATCH",
     "NEUTRAL_HOLD",
     "OVERVALUED_HOT",
@@ -867,43 +869,35 @@ BENTO_BUCKET_KEYS: tuple[str, ...] = (
 )
 
 
-def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
-    """Classify a scored stock into 1 of 5 UI Bento summary buckets without changing core scoring."""
-    sig = str(row.get("Action_Signal", "") or "")
-    if bool(row.get("Is_Earnings_Warning", False)) or sig == ACTION_SIGNAL_LABELS["WARNING"] or "실적 하향 주의" in sig:
-        return "EARNINGS_WARNING"
+def _is_overvalued_hot_candidate(
+    row: pd.Series | dict[str, Any],
+    fin_track: bool | None = None,
+    val_regime: str | None = None,
+) -> bool:
+    """Return True if a non-Top-5 stock meets historical premium or upper-band technical overheat criteria."""
+    if fin_track is None:
+        fin_track = str(row.get("Track", "Standard")) == "Financial"
 
-    track = str(row.get("Track", "Standard"))
-    fin_track = track == "Financial"
     bb40_pct_b = _safe(row.get("BB40_pct_b"))
     sma_diff = _safe(row.get("SMA_200_diff_pct"))
     per_disc = _safe(row.get("PER_5Y_Discount_Pct"))
     sec_disc = _safe(row.get("PBR_5Y_Discount_Pct")) if fin_track else _safe(row.get("EV_EBITDA_5Y_Discount_Pct"))
 
-    # Extreme absolute valuation guard (e.g. PLTR 146x PER / 158x EV/EBITDA):
-    # - Upper technical overheat (`BB40_pct_b >= 0.85` or `SMA_200_diff_pct >= +25%`) or 5Y premium -> OVERVALUED_HOT
-    # - Neutral / pullback chart -> NEUTRAL_HOLD (never QUALITY_WATCH / Top 5)
     if is_extreme_high_multiple(row, fin_track=fin_track):
-        is_extreme_chart_hot = (
+        return bool(
             (pd.notna(bb40_pct_b) and bb40_pct_b >= EXTREME_VAL_HOT_BB_MIN)
             or (pd.notna(sma_diff) and sma_diff >= EXTREME_VAL_HOT_SMA200_DIFF_MIN)
             or (pd.notna(per_disc) and per_disc <= -15.0)
             or (pd.notna(sec_disc) and sec_disc <= -15.0)
         )
-        return "OVERVALUED_HOT" if is_extreme_chart_hot else "NEUTRAL_HOLD"
-
-    if sig == ACTION_SIGNAL_LABELS["STRONG_BUY"] or "강력 분할매수" in sig:
-        return "STRONG_BUY"
-
-    is_watch_top5 = (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]) or ("Top 5" in sig)
 
     val_raw = _safe(row.get("Valuation_Raw"))
     if pd.isna(val_raw):
         val_raw = _safe(row.get("Valuation_Score"))
 
-    val_regime = str(row.get("Valuation_Regime") or "").strip().upper()
-    if not val_regime:
-        val_regime = str(evaluate_valuation_regime(row).get("regime", "NORMAL")).upper()
+    eff_reg = str(val_regime or row.get("Valuation_Regime") or "").strip().upper()
+    if not eff_reg:
+        eff_reg = str(evaluate_valuation_regime(row).get("regime", "NORMAL")).upper()
 
     is_extreme_5y_prem = pd.notna(per_disc) and per_disc < -35.0
     is_bb_hot = pd.notna(bb40_pct_b) and bb40_pct_b >= 0.85
@@ -914,14 +908,37 @@ def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
         or (pd.notna(val_raw) and val_raw < 14.0)
     )
     is_tech_hot = is_bb_hot or (pd.notna(sma_diff) and sma_diff >= 15.0)
-
     is_rerating_exempt = (
-        val_regime == "RERATING_GROWTH"
+        eff_reg == "RERATING_GROWTH"
         and (not is_extreme_5y_prem)
         and (not is_bb_hot)
     )
+    return bool((not is_rerating_exempt) and (is_overvalued_5y or is_tech_hot))
 
-    if (not is_watch_top5) and (not is_rerating_exempt) and (is_overvalued_5y or is_tech_hot):
+
+def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
+    """Classify a scored stock into 1 of 6 UI Bento summary buckets without changing core scoring."""
+    sig = str(row.get("Action_Signal", "") or "")
+    if bool(row.get("Is_Earnings_Warning", False)) or sig == ACTION_SIGNAL_LABELS["WARNING"] or "실적 하향 주의" in sig:
+        return "EARNINGS_WARNING"
+
+    track = str(row.get("Track", "Standard"))
+    fin_track = track == "Financial"
+
+    # Extreme absolute valuation guard (e.g. PLTR 146x PER / 158x EV/EBITDA):
+    # - Upper technical overheat (`BB40_pct_b >= 0.85` or `SMA_200_diff_pct >= +25%`) or 5Y premium -> OVERVALUED_HOT
+    # - Neutral / pullback chart -> NEUTRAL_HOLD (never QUALITY_WATCH / Top 5 / FIRST_BUY / STRONG_BUY)
+    if is_extreme_high_multiple(row, fin_track=fin_track):
+        return "OVERVALUED_HOT" if _is_overvalued_hot_candidate(row, fin_track=fin_track) else "NEUTRAL_HOLD"
+
+    if sig == ACTION_SIGNAL_LABELS["STRONG_BUY"] or "강력 분할매수" in sig:
+        return "STRONG_BUY"
+
+    if sig == ACTION_SIGNAL_LABELS["FIRST_BUY"] or "1차 분할매수" in sig:
+        return "FIRST_BUY"
+
+    is_watch_top5 = (sig == ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]) or ("Top 5" in sig)
+    if (not is_watch_top5) and _is_overvalued_hot_candidate(row, fin_track=fin_track):
         return "OVERVALUED_HOT"
 
     fund_score = _safe(row.get("Fundamental_Score"))
@@ -930,6 +947,220 @@ def classify_bento_bucket(row: pd.Series | dict[str, Any]) -> str:
         return "QUALITY_WATCH"
 
     return "NEUTRAL_HOLD"
+
+
+def _is_short_chart_rebound_confirmed(row: pd.Series | dict[str, Any]) -> bool:
+    """Return True if a row's short-term chart state is `단기 반등 확인` (`REBOUND_CONFIRMED`)."""
+    st_code = str(row.get("Short_Chart_Code") or "").strip().upper()
+    if st_code:
+        return st_code == "REBOUND_CONFIRMED"
+
+    above_sma5 = bool(row.get("Above_SMA5", False))
+    rsi_up = bool(row.get("RSI_Turning_Up", False))
+    if not (above_sma5 and rsi_up):
+        return False
+
+    bb20 = _safe(row.get("BB20_pct_b"))
+    rsi14 = _safe(row.get("Stock_RSI14"))
+    if pd.notna(bb20) and bb20 >= 0.95 and pd.notna(rsi14) and rsi14 >= 70.0:
+        return False
+    if bool(row.get("Below_SMA5", False)) and bool(row.get("Below_SMA20", False)) and bool(row.get("MACD_Neg_Expanding", False)):
+        return False
+    return True
+
+
+def _is_short_chart_falling_wait(row: pd.Series | dict[str, Any]) -> bool:
+    """Return True if a row's short-term chart state is `하락 진행 중` (`FALLING_WAIT`)."""
+    st_code = str(row.get("Short_Chart_Code") or "").strip().upper()
+    if st_code:
+        return st_code == "FALLING_WAIT"
+    return bool(
+        bool(row.get("Below_SMA5", False))
+        and bool(row.get("Below_SMA20", False))
+        and bool(row.get("MACD_Neg_Expanding", False))
+    )
+
+
+def _extract_eps_rev_and_fy1_target(
+    row: pd.Series | dict[str, Any],
+    rev_data: dict[str, Any] | None = None,
+) -> tuple[float, float, float]:
+    """Extract `(eps_rev_30d_pct, eps_rev_90d_pct, fy1_target_price)` from live `rev_data` or cached row fields."""
+    rev30 = _safe(row.get("EPS_Rev_30D_Pct"))
+    rev90 = _safe(row.get("EPS_Rev_90D_Pct"))
+    fy1_target = _safe(row.get("Implied_FY1_Target_Price"))
+    if pd.isna(fy1_target):
+        fy1_target = _safe(row.get("FY1_Target_Price"))
+
+    if isinstance(rev_data, dict):
+        if rev_data.get("available"):
+            v30 = rev_data.get("verdict_30d") or {}
+            v90 = rev_data.get("verdict_90d") or {}
+            d30 = _safe(v30.get("delta_eps_pct"))
+            if pd.notna(d30):
+                rev30 = d30
+            elif "적자전환" in str(v30.get("delta_eps_display", "")):
+                rev30 = -100.0
+
+            d90 = _safe(v90.get("delta_eps_pct"))
+            if pd.notna(d90):
+                rev90 = d90
+            elif "적자전환" in str(v90.get("delta_eps_display", "")):
+                rev90 = -100.0
+
+        cons_t = rev_data.get("consensus_target") or {}
+        if isinstance(cons_t, dict):
+            for p_item in cons_t.get("periods") or []:
+                if isinstance(p_item, dict) and (p_item.get("period") == "FY1" or p_item.get("period_key") == "0y"):
+                    imp_p = _safe(p_item.get("implied_price"))
+                    if pd.notna(imp_p) and imp_p > 0:
+                        fy1_target = imp_p
+                    break
+
+    return rev30, rev90, fy1_target
+
+
+def evaluate_stock_sell_signal(
+    row: pd.Series | dict[str, Any],
+    macro_dash: dict[str, Any] | None = None,
+    rev_data: dict[str, Any] | None = None,
+) -> dict[str, str]:
+    """Classify individual stock into 4-stage hold/sell verdict (`Sell_Signal_Code`, `Sell_Signal_Label`, `Sell_Pct_Guide`, `Sell_Reason`).
+
+    1) `SELL_FUNDAMENTAL_EXIT` (`실적 훼손 · 비중 축소/교체 50%+`):
+       `Bento_Bucket in ("EARNINGS_WARNING", "VALUE_TRAP")` OR (`EPS 30d/90d revision <= -5.0%` & `Close < SMA_200`).
+    2) `SELL_TRIM_10_20` (`분할 익절 · 비중 축소 10~20%`):
+       (`Bento_Bucket == "OVERVALUED_HOT"` & `(BB(20,2) %B >= 0.85 OR Close < SMA_5)`)
+       OR (`market_sell_mode == "DEFENSE_EARLY_10_15"` & `Close < SMA_50` & `Fundamental_Score < 55.0`).
+       (During `PANIC_SELL_BLOCK_0`, pure trend-break selling is suppressed unless fundamental impairment.)
+    3) `SELL_MINOR_5_10` (`소폭 익절 · 현금 충전 5~10% 이내`):
+       Not fundamental exit, AND (`(BB(20,2) %B >= 0.90 & Stock RSI(14) >= 70)` OR `(Close >= FY1 Target Price & BB(20,2) %B >= 0.80)`).
+    4) `HOLD_KEEP_0` (`보유 유지 · 0% 매도`):
+       All remaining normal hold cases.
+    """
+    bucket = str(row.get("Bento_Bucket") or "").strip().upper()
+    if not bucket:
+        bucket = classify_bento_bucket(row)
+
+    is_warn = bool(row.get("Is_Earnings_Warning", False)) or bucket in ("EARNINGS_WARNING", "VALUE_TRAP")
+
+    close_v = _safe(row.get("Close"))
+    sma200_v = _safe(row.get("Target_SMA200"))
+    if pd.isna(sma200_v):
+        sma200_v = _safe(row.get("SMA_200"))
+    sma200_diff = _safe(row.get("SMA_200_diff_pct"))
+    below_sma200 = bool(
+        (pd.notna(close_v) and pd.notna(sma200_v) and close_v < sma200_v)
+        or (pd.notna(sma200_diff) and sma200_diff < 0.0)
+    )
+
+    sma5_v = _safe(row.get("SMA_5"))
+    if "Below_SMA5" in row and row.get("Below_SMA5") is not None and not pd.isna(row.get("Below_SMA5")):
+        below_sma5 = bool(row.get("Below_SMA5"))
+    elif pd.notna(close_v) and pd.notna(sma5_v):
+        below_sma5 = bool(close_v < sma5_v)
+    else:
+        below_sma5 = False
+
+    sma50_v = _safe(row.get("SMA_50"))
+    if "Below_SMA50" in row and row.get("Below_SMA50") is not None and not pd.isna(row.get("Below_SMA50")):
+        below_sma50 = bool(row.get("Below_SMA50"))
+    elif pd.notna(close_v) and pd.notna(sma50_v):
+        below_sma50 = bool(close_v < sma50_v)
+    else:
+        below_sma50 = False
+
+    bb20 = _safe(row.get("BB20_pct_b"))
+    rsi14 = _safe(row.get("Stock_RSI14"))
+    fund_score = _safe(row.get("Fundamental_Score"))
+
+    rev30, rev90, fy1_target = _extract_eps_rev_and_fy1_target(row, rev_data=rev_data)
+    eps_cut_30 = pd.notna(rev30) and rev30 <= -5.0
+    eps_cut_90 = pd.notna(rev90) and rev90 <= -5.0
+
+    td_macro = (macro_dash or {}).get("tactical_details") or {} if isinstance(macro_dash, dict) else {}
+    market_sell_mode = str(
+        (macro_dash or {}).get("market_sell_mode")
+        or td_macro.get("market_sell_mode")
+        or ""
+    ).strip().upper()
+    is_panic_block = market_sell_mode == "PANIC_SELL_BLOCK_0"
+
+    # 1) SELL_FUNDAMENTAL_EXIT
+    if is_warn or ((eps_cut_30 or eps_cut_90) and below_sma200):
+        if is_warn:
+            w_rsn = str(row.get("Warning_Reason") or "매출·마진·선행 EPS 동반 역성장").strip()
+            reason = f"실적 하향 주의({w_rsn}) 해당 — 보유 비중 축소 및 우량주 교체 우선"
+        else:
+            cut_str = f"30일 {rev30:+.1f}%" if eps_cut_30 else f"90일 {rev90:+.1f}%"
+            reason = f"추정 EPS 급락({cut_str} ≤ -5.0%) 및 200일선 하회 동반 — 실적 훼손 경계 비중 축소"
+        return {
+            "Sell_Signal_Code": "SELL_FUNDAMENTAL_EXIT",
+            "Sell_Signal_Label": SELL_SIGNAL_LABELS["SELL_FUNDAMENTAL_EXIT"],
+            "Sell_Pct_Guide": "50%+ 비중 축소/교체",
+            "Sell_Reason": reason,
+            "Sell_Signal_Tone": "RED",
+        }
+
+    # 2) SELL_TRIM_10_20
+    is_ov_upper = pd.notna(bb20) and bb20 >= 0.85
+    is_ov_break = below_sma5 and (not is_panic_block)
+    cond_ov_trim = (bucket == "OVERVALUED_HOT") and (is_ov_upper or is_ov_break)
+    cond_def_early = (
+        market_sell_mode == "DEFENSE_EARLY_10_15"
+        and below_sma50
+        and pd.notna(fund_score)
+        and fund_score < 55.0
+    )
+    if cond_ov_trim or cond_def_early:
+        if cond_ov_trim:
+            sub_trigger = f"단기 BB(20,2) %B {bb20:.2f} 과열" if is_ov_upper else "고밸류 구간 5일선 하향 이탈"
+            reason = f"고평가 · 과열 주의 구간에서 {sub_trigger} — 10~20% 분할 익절로 현금 확보 권장"
+        else:
+            reason = f"시장 하락 초입 방어 구간에서 50일선 하회 및 기본 가치점수({fund_score:.1f}/80점) 미달 — 10~20% 선제 축소"
+        return {
+            "Sell_Signal_Code": "SELL_TRIM_10_20",
+            "Sell_Signal_Label": SELL_SIGNAL_LABELS["SELL_TRIM_10_20"],
+            "Sell_Pct_Guide": "10~20% 분할 축소",
+            "Sell_Reason": reason,
+            "Sell_Signal_Tone": "ORANGE",
+        }
+
+    # 3) SELL_MINOR_5_10
+    cond_short_hot = pd.notna(bb20) and bb20 >= 0.90 and pd.notna(rsi14) and rsi14 >= 70.0
+    cond_fy1_reached = (
+        pd.notna(fy1_target)
+        and fy1_target > 0.0
+        and pd.notna(close_v)
+        and close_v >= fy1_target
+        and pd.notna(bb20)
+        and bb20 >= 0.80
+    )
+    if cond_short_hot or cond_fy1_reached:
+        if cond_short_hot:
+            reason = f"단기 볼린저 상단(%B {bb20:.2f} ≥ 0.90) 및 종목 RSI({rsi14:.1f} ≥ 70) 단기 과열 — 5~10% 소폭 익절 현금 충전"
+        else:
+            reason = f"올해(FY1) 예상 주가(${fy1_target:,.2f}) 도달 및 단기 밴드 상단(%B {bb20:.2f} ≥ 0.80) — 5~10% 소폭 익절"
+        return {
+            "Sell_Signal_Code": "SELL_MINOR_5_10",
+            "Sell_Signal_Label": SELL_SIGNAL_LABELS["SELL_MINOR_5_10"],
+            "Sell_Pct_Guide": "5~10% 이내 소폭 익절",
+            "Sell_Reason": reason,
+            "Sell_Signal_Tone": "YELLOW",
+        }
+
+    # 4) HOLD_KEEP_0
+    if is_panic_block:
+        hold_reason = "시장 깊은 하락(-12% 이하) 뒷북 손절 차단 구간 — 실적 훼손 없는 추세 이탈 매도를 억제하고 보유 유지"
+    else:
+        hold_reason = "실적 훼손 및 단기 과열 익절 기준 미해당 — 기존 우량주 보유 유지 (0% 매도)"
+    return {
+        "Sell_Signal_Code": "HOLD_KEEP_0",
+        "Sell_Signal_Label": SELL_SIGNAL_LABELS["HOLD_KEEP_0"],
+        "Sell_Pct_Guide": "0% 매도 · 보유 유지",
+        "Sell_Reason": hold_reason,
+        "Sell_Signal_Tone": "NEUTRAL",
+    }
 
 
 def _fmt_score_raw_num(val: Any, prefix: str = "", suffix: str = "", decimals: int = 1, signed: bool = False) -> str:
@@ -1404,7 +1635,9 @@ def generate_rule_based_commentary(
         growth_phrase = "실적 체력이 유지되고 있어"
 
     if "강력 분할매수" in sig:
-        act_phrase = "거시 환경 허용 시 목표 매수가 분할 진입을 검토할 구간입니다."
+        act_phrase = "거시 환경 허용 시 핵심 목표 매수가 분할 진입을 검토할 구간입니다."
+    elif "1차 분할매수" in sig:
+        act_phrase = "우량 주도주 눌림목 지지 구간으로 권장 예산의 절반 규모 1차 분할 진입을 검토할 자리입니다."
     elif "Top 5" in sig or (pd.notna(_safe(row.get("Fundamental_Score"))) and _safe(row.get("Fundamental_Score")) >= float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])):
         trig = _safe(row.get("Mechanical_Buy_Trigger"))
         trig_txt = f"(${trig:,.2f})" if pd.notna(trig) else ""
@@ -1419,8 +1652,9 @@ def generate_rule_based_commentary(
 def score_universe(
     metrics_df: pd.DataFrame,
     custom_weights: dict[str, float] | None = None,
+    macro_dash: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
-    """Compute 2-track 100-point scores, target entry prices, and action signal tags for the entire universe."""
+    """Compute 2-track 100-point scores, target entry prices, 2-tier buy signals, and 4-stage stock sell verdicts."""
     if metrics_df is None or metrics_df.empty:
         return pd.DataFrame()
 
@@ -1609,28 +1843,77 @@ def score_universe(
         np.nan,
     ).round(2)
 
-    # Action Signal Classification (SPEC.md Section 4)
-    min_fund = SIGNAL_THRESHOLDS["strong_buy_min_fundamental"]  # 55.0 / 80
-    max_pct_b = SIGNAL_THRESHOLDS["strong_buy_max_pct_b"]       # 0.15
-    top_n = int(SIGNAL_THRESHOLDS["watchlist_top_n"])           # 5
+    # Action Signal Classification (2-Tier Buy: STRONG_BUY + FIRST_BUY, plus WATCHLIST_TOP5)
+    min_fund = float(SIGNAL_THRESHOLDS["strong_buy_min_fundamental"])           # 55.0 / 80
+    max_pct_b = float(SIGNAL_THRESHOLDS["strong_buy_max_pct_b"])                # 0.20
+    reb_sma_max = float(SIGNAL_THRESHOLDS["strong_buy_rebound_sma200_max"])     # -8.0
+    reb_dd_max = float(SIGNAL_THRESHOLDS["strong_buy_rebound_dd52w_max"])       # -25.0
+    reb_pct_b_max = float(SIGNAL_THRESHOLDS["strong_buy_rebound_max_pct_b"])    # 0.45
+
+    first_min_fund = float(SIGNAL_THRESHOLDS["first_buy_min_fundamental"])      # 60.0 / 80
+    first_sma_min = float(SIGNAL_THRESHOLDS["first_buy_sma200_min"])            # -3.0
+    first_sma_max = float(SIGNAL_THRESHOLDS["first_buy_sma200_max"])            # +4.0
+    first_bb20_max = float(SIGNAL_THRESHOLDS["first_buy_max_bb20_pct_b"])       # 0.20
+    top_n = int(SIGNAL_THRESHOLDS["watchlist_top_n"])                           # 5
 
     signals = pd.Series(ACTION_SIGNAL_LABELS["HOLD"], index=df.index, dtype="object")
 
-    warn_mask = df["Is_Earnings_Warning"].fillna(False)
+    warn_mask = df["Is_Earnings_Warning"].fillna(False).astype(bool)
     extreme_mask = df["Is_Extreme_Multiple"].fillna(False).astype(bool)
     signals.loc[warn_mask] = ACTION_SIGNAL_LABELS["WARNING"]
 
+    sma_diff_s = pd.to_numeric(df["SMA_200_diff_pct"], errors="coerce") if "SMA_200_diff_pct" in df.columns else pd.Series(np.nan, index=df.index)
+    bb40_s = pd.to_numeric(df["BB40_pct_b"], errors="coerce") if "BB40_pct_b" in df.columns else pd.Series(np.nan, index=df.index)
+    bb20_s = pd.to_numeric(df["BB20_pct_b"], errors="coerce") if "BB20_pct_b" in df.columns else pd.Series(np.nan, index=df.index)
+    dd52_col = "High_52W_Drawdown_Pct" if "High_52W_Drawdown_Pct" in df.columns else ("High_52W_DD_Pct" if "High_52W_DD_Pct" in df.columns else None)
+    dd52_s = pd.to_numeric(df[dd52_col], errors="coerce") if dd52_col else pd.Series(np.nan, index=df.index)
+    below_sma200_mask = ((df["Close"] < df["SMA_200"]) if {"Close", "SMA_200"}.issubset(df.columns) else pd.Series(False, index=df.index)) | (sma_diff_s < 0.0)
+
+    rebound_confirmed_mask = pd.Series([_is_short_chart_rebound_confirmed(r) for _, r in df.iterrows()], index=df.index, dtype=bool)
+    falling_wait_mask = pd.Series([_is_short_chart_falling_wait(r) for _, r in df.iterrows()], index=df.index, dtype=bool)
+    overvalued_hot_mask = pd.Series([_is_overvalued_hot_candidate(r) for _, r in df.iterrows()], index=df.index, dtype=bool)
+
+    eps_rev30_s = pd.to_numeric(df["EPS_Rev_30D_Pct"], errors="coerce") if "EPS_Rev_30D_Pct" in df.columns else pd.Series(np.nan, index=df.index)
+    eps_rev90_s = pd.to_numeric(df["EPS_Rev_90D_Pct"], errors="coerce") if "EPS_Rev_90D_Pct" in df.columns else pd.Series(np.nan, index=df.index)
+    severe_eps_cut_mask = (eps_rev30_s <= -5.0).fillna(False) | (eps_rev90_s <= -5.0).fillna(False)
+
+    # 1) STRONG_BUY (`강력 분할매수 — 핵심 매수 구간`): Path 1 (BB40 <= 0.20 below SMA200) OR Path 2 (Deep pullback + Rebound confirmed)
+    sb_path1 = below_sma200_mask & (bb40_s <= max_pct_b)
+    sb_path2 = (
+        ((sma_diff_s <= reb_sma_max) | (dd52_s <= reb_dd_max))
+        & (bb40_s <= reb_pct_b_max)
+        & rebound_confirmed_mask
+        & (~severe_eps_cut_mask)
+    )
     strong_buy_mask = (
         (~warn_mask)
         & (~extreme_mask)
         & (df["Fundamental_Score"] >= min_fund)
-        & (df["Close"] < df["SMA_200"])
-        & (df["BB40_pct_b"] <= max_pct_b)
+        & (sb_path1 | sb_path2)
     )
     signals.loc[strong_buy_mask] = ACTION_SIGNAL_LABELS["STRONG_BUY"]
 
-    # Top 5 Watchlist among non-warning, non-extreme-multiple stocks not yet in STRONG_BUY, ranked by (Quality + Valuation)
-    watch_candidates = df.loc[(~warn_mask) & (~extreme_mask) & (~strong_buy_mask)].sort_values(
+    # 2) FIRST_BUY (`1차 분할매수 — 우량 주도주 눌림목`): Fundamental >= 60, SMA200 support [-3%, +4%] or BB20 <= 0.20, not falling
+    first_buy_zone = ((sma_diff_s >= first_sma_min) & (sma_diff_s <= first_sma_max)) | (bb20_s <= first_bb20_max)
+    first_buy_mask = (
+        (~warn_mask)
+        & (~extreme_mask)
+        & (~strong_buy_mask)
+        & (~overvalued_hot_mask)
+        & (df["Fundamental_Score"] >= first_min_fund)
+        & first_buy_zone
+        & (~falling_wait_mask)
+    )
+    signals.loc[first_buy_mask] = ACTION_SIGNAL_LABELS["FIRST_BUY"]
+
+    # 3) Top 5 Watchlist among non-warning, non-extreme-multiple quality stocks (Fundamental_Score >= 55) not yet in STRONG_BUY / FIRST_BUY
+    watch_candidates = df.loc[
+        (~warn_mask)
+        & (~extreme_mask)
+        & (~strong_buy_mask)
+        & (~first_buy_mask)
+        & (df["Fundamental_Score"] >= min_fund)
+    ].sort_values(
         by=["Fundamental_Score", "Total_Score"],
         ascending=[False, False],
     )
@@ -1639,6 +1922,15 @@ def score_universe(
 
     df["Action_Signal"] = signals
     df["Bento_Bucket"] = [classify_bento_bucket(r) for _, r in df.iterrows()]
+
+    # 4) Individual Stock 4-Stage Hold/Sell Signal Verdict
+    sell_verdicts = [evaluate_stock_sell_signal(r, macro_dash=macro_dash) for _, r in df.iterrows()]
+    df["Sell_Signal_Code"] = [sv["Sell_Signal_Code"] for sv in sell_verdicts]
+    df["Sell_Signal_Label"] = [sv["Sell_Signal_Label"] for sv in sell_verdicts]
+    df["Sell_Pct_Guide"] = [sv["Sell_Pct_Guide"] for sv in sell_verdicts]
+    df["Sell_Reason"] = [sv["Sell_Reason"] for sv in sell_verdicts]
+    df["Sell_Signal_Tone"] = [sv["Sell_Signal_Tone"] for sv in sell_verdicts]
+
     df = df.sort_values(by=["Total_Score", "Fundamental_Score"], ascending=[False, False]).reset_index(drop=True)
     df["Rank"] = np.arange(1, len(df) + 1)
     return df
@@ -1723,7 +2015,9 @@ def select_top_watchlist_stocks(
     )
     if "Action_Signal" in scored_df.columns:
         warn_mask = warn_mask | (scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["WARNING"])
-        sb_mask = scored_df["Action_Signal"] == ACTION_SIGNAL_LABELS["STRONG_BUY"]
+        sb_mask = scored_df["Action_Signal"].isin(
+            [ACTION_SIGNAL_LABELS["STRONG_BUY"], ACTION_SIGNAL_LABELS["FIRST_BUY"]]
+        )
     else:
         sb_mask = pd.Series(False, index=scored_df.index)
 

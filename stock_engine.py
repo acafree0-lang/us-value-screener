@@ -106,10 +106,11 @@ def fetch_batch_prices(
     tickers: list[str],
     force_refresh: bool = False,
     cache: SQLiteCacheManager | None = None,
+    chunk_size: int = 35,
 ) -> dict[str, pd.DataFrame]:
-    """Fetch 5-year daily OHLCV + technicals for all tickers using batch yf.download and 12h SQLite cache."""
+    """Fetch 5-year daily OHLCV + technicals for all tickers using chunked batch yf.download and 12h SQLite cache."""
     cache_mgr = cache or default_cache
-    norm_tickers = [normalize_ticker(t) for t in tickers if normalize_ticker(t)]
+    norm_tickers = list(dict.fromkeys(normalize_ticker(t) for t in tickers if normalize_ticker(t)))
     results: dict[str, pd.DataFrame] = {}
     missing: list[str] = []
 
@@ -124,54 +125,60 @@ def fetch_batch_prices(
         missing = list(norm_tickers)
 
     if missing:
-        try:
-            raw = yf.download(
-                missing,
-                period="5y",
-                group_by="ticker",
-                auto_adjust=False,
-                progress=False,
-                threads=True,
-            )
-        except Exception as exc:
-            logger.warning("Batch yf.download failed (%s); falling back to per-ticker download.", exc)
-            raw = pd.DataFrame()
+        eff_chunk = max(1, int(chunk_size or 35))
+        for start in range(0, len(missing), eff_chunk):
+            chunk_syms = missing[start : start + eff_chunk]
+            try:
+                raw = yf.download(
+                    chunk_syms,
+                    period="5y",
+                    group_by="ticker",
+                    auto_adjust=False,
+                    progress=False,
+                    threads=True,
+                )
+            except Exception as exc:
+                logger.warning("Batch yf.download chunk failed (%s); falling back to per-ticker download.", exc)
+                raw = pd.DataFrame()
 
-        has_multi = isinstance(raw.columns, pd.MultiIndex) if raw is not None and not raw.empty else False
+            has_multi = isinstance(raw.columns, pd.MultiIndex) if raw is not None and not raw.empty else False
 
-        for sym in missing:
-            sub = pd.DataFrame()
-            if raw is not None and not raw.empty:
-                if has_multi:
-                    lvl0 = raw.columns.get_level_values(0)
-                    lvl_last = raw.columns.get_level_values(-1)
-                    if sym in lvl0:
-                        sub = raw[sym].dropna(how="all").copy()
-                    elif sym in lvl_last:
-                        sub = raw.xs(sym, axis=1, level=-1).dropna(how="all").copy()
-                elif len(missing) == 1:
-                    sub = raw.dropna(how="all").copy()
+            for sym in chunk_syms:
+                sub = pd.DataFrame()
+                if raw is not None and not raw.empty:
+                    if has_multi:
+                        lvl0 = raw.columns.get_level_values(0)
+                        lvl_last = raw.columns.get_level_values(-1)
+                        if sym in lvl0:
+                            sub = raw[sym].dropna(how="all").copy()
+                        elif sym in lvl_last:
+                            sub = raw.xs(sym, axis=1, level=-1).dropna(how="all").copy()
+                    elif len(chunk_syms) == 1:
+                        sub = raw.dropna(how="all").copy()
 
-            # Single-ticker retry if batch missed one symbol
-            if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
-                try:
-                    sub = yf.Ticker(sym).history(period="5y", auto_adjust=False)
-                except Exception as exc:
-                    logger.warning("Single-ticker price retry failed for %s: %s", sym, exc)
-                    sub = pd.DataFrame()
+                # Single-ticker retry if batch missed one symbol
+                if sub.empty or "Close" not in sub.columns or sub["Close"].dropna().empty:
+                    try:
+                        sub = yf.Ticker(sym).history(period="5y", auto_adjust=False)
+                    except Exception as exc:
+                        logger.warning("Single-ticker price retry failed for %s: %s", sym, exc)
+                        sub = pd.DataFrame()
 
-            if not sub.empty and "Close" in sub.columns and not sub["Close"].dropna().empty:
-                keep_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in sub.columns]
-                clean_ohlcv = sub[keep_cols].copy()
-                if isinstance(clean_ohlcv.index, pd.DatetimeIndex) and clean_ohlcv.index.tz is not None:
-                    clean_ohlcv.index = clean_ohlcv.index.tz_localize(None)
-                clean_ohlcv.index.name = "Date"
-                cache_mgr.set(f"{PRICE_CACHE_PREFIX}{sym}", clean_ohlcv, ttl_seconds=TTL_DAILY_DATA)
-                results[sym] = compute_technical_indicators(clean_ohlcv)
-            else:
-                stale = cache_mgr.get(f"{PRICE_CACHE_PREFIX}{sym}", allow_stale=True)
-                if isinstance(stale, pd.DataFrame) and not stale.empty:
-                    results[sym] = compute_technical_indicators(stale)
+                if not sub.empty and "Close" in sub.columns and not sub["Close"].dropna().empty:
+                    keep_cols = [c for c in ["Open", "High", "Low", "Close", "Volume"] if c in sub.columns]
+                    clean_ohlcv = sub[keep_cols].copy()
+                    if isinstance(clean_ohlcv.index, pd.DatetimeIndex) and clean_ohlcv.index.tz is not None:
+                        clean_ohlcv.index = clean_ohlcv.index.tz_localize(None)
+                    clean_ohlcv.index.name = "Date"
+                    cache_mgr.set(f"{PRICE_CACHE_PREFIX}{sym}", clean_ohlcv, ttl_seconds=TTL_DAILY_DATA)
+                    results[sym] = compute_technical_indicators(clean_ohlcv)
+                else:
+                    stale = cache_mgr.get(f"{PRICE_CACHE_PREFIX}{sym}", allow_stale=True)
+                    if isinstance(stale, pd.DataFrame) and not stale.empty:
+                        results[sym] = compute_technical_indicators(stale)
+
+            if start + eff_chunk < len(missing):
+                time.sleep(0.35)
 
     return results
 
@@ -1240,9 +1247,10 @@ def build_ticker_analytics(
     industry = str(snap_row.get("Industry", "Unknown"))
     fin_track = is_financial_track(sym, sector, industry)
 
-    # Latest Price, Technicals, Relative Returns & Idiosyncratic Crash Lag Check
+    # Latest Price, Technicals, Short-Term Timing Indicators, Relative Returns & Idiosyncratic Crash Lag Check
     p_stats = _compute_price_return_stats(price_df)
     idio_info = compute_idiosyncratic_shock(price_df, sp500_price_df)
+    st_ind = compute_short_term_indicators(price_df)
     if price_df is not None and not price_df.empty:
         last_p = price_df.iloc[-1]
         close_price = float(last_p["Close"])
@@ -1255,6 +1263,26 @@ def build_ticker_analytics(
     else:
         close_price = float(snap_row.get("Price", np.nan))
         sma_200 = sma_200_diff = bb40_mid = bb40_upper = bb40_lower = bb40_pct_b = np.nan
+
+    # Pure chart-level short-term state (`Short_Chart_Code`) without top-level macro lock override
+    st_bb20 = st_ind.get("bb20_pct_b")
+    st_rsi14 = st_ind.get("rsi14")
+    st_in_zone = bool(
+        (pd.notna(close_price) and pd.notna(sma_200) and close_price < sma_200)
+        or (pd.notna(sma_200_diff) and sma_200_diff < 0.0)
+        or (pd.notna(bb40_pct_b) and bb40_pct_b <= 0.25)
+        or (pd.notna(p_stats["high_52w_dd_pct"]) and p_stats["high_52w_dd_pct"] <= -25.0 and pd.notna(bb40_pct_b) and bb40_pct_b <= 0.45)
+    )
+    if st_bb20 is not None and pd.notna(st_bb20) and float(st_bb20) >= 0.95 and st_rsi14 is not None and pd.notna(st_rsi14) and float(st_rsi14) >= 70.0:
+        short_chart_code = "SHORT_OVERHEATED"
+    elif bool(st_ind.get("below_sma5")) and bool(st_ind.get("below_sma20")) and bool(st_ind.get("macd_neg_expanding")):
+        short_chart_code = "FALLING_WAIT"
+    elif st_in_zone and bool(st_ind.get("above_sma5")) and bool(st_ind.get("rsi_turning_up")):
+        short_chart_code = "REBOUND_CONFIRMED"
+    elif st_in_zone and st_rsi14 is not None and pd.notna(st_rsi14) and float(st_rsi14) <= 35.0 and bool(st_ind.get("macd_downside_slowing")):
+        short_chart_code = "BASE_BUILDING"
+    else:
+        short_chart_code = "NEUTRAL_WAIT"
 
     snap_ytd = pd.to_numeric(snap_row.get("Perf_YTD_Pct"), errors="coerce")
     eff_ytd = float(p_stats["ytd_pct"]) if pd.notna(p_stats["ytd_pct"]) else (float(snap_ytd) if pd.notna(snap_ytd) else np.nan)
@@ -1505,13 +1533,26 @@ def build_ticker_analytics(
         "Rel_SP500_10D_Pct": round(float(idio_info["rel_10d_pct"]), 2) if pd.notna(idio_info["rel_10d_pct"]) else np.nan,
         "Idiosyncratic_Shock": bool(idio_info["idiosyncratic_shock"]),
         "Idiosyncratic_Shock_Summary": str(idio_info["summary"]),
-        # Technicals
+        # Technicals (Long-term 200D/BB40 + Short-term 5D/20D/50D/BB20/RSI14/MACD state)
         "SMA_200": round(sma_200, 2) if pd.notna(sma_200) else np.nan,
         "SMA_200_diff_pct": round(sma_200_diff, 2) if pd.notna(sma_200_diff) else np.nan,
         "BB40_mid": round(bb40_mid, 2) if pd.notna(bb40_mid) else np.nan,
         "BB40_upper": round(bb40_upper, 2) if pd.notna(bb40_upper) else np.nan,
         "BB40_lower": round(bb40_lower, 2) if pd.notna(bb40_lower) else np.nan,
         "BB40_pct_b": round(bb40_pct_b, 4) if pd.notna(bb40_pct_b) else np.nan,
+        "SMA_5": st_ind.get("sma5") if st_ind.get("sma5") is not None else np.nan,
+        "SMA_20": st_ind.get("sma20") if st_ind.get("sma20") is not None else np.nan,
+        "SMA_50": st_ind.get("sma50") if st_ind.get("sma50") is not None else np.nan,
+        "Above_SMA5": bool(st_ind.get("above_sma5", False)),
+        "Below_SMA5": bool(st_ind.get("below_sma5", False)),
+        "Below_SMA20": bool(st_ind.get("below_sma20", False)),
+        "Below_SMA50": bool(st_ind.get("below_sma50", False)),
+        "BB20_pct_b": st_ind.get("bb20_pct_b") if st_ind.get("bb20_pct_b") is not None else np.nan,
+        "Stock_RSI14": st_ind.get("rsi14") if st_ind.get("rsi14") is not None else np.nan,
+        "RSI_Turning_Up": bool(st_ind.get("rsi_turning_up", False)),
+        "MACD_Neg_Expanding": bool(st_ind.get("macd_neg_expanding", False)),
+        "MACD_Downside_Slowing": bool(st_ind.get("macd_downside_slowing", False)),
+        "Short_Chart_Code": short_chart_code,
         # Quality & Earnings Trend
         "Gross_Margin_Pct": round(eff_gm, 2) if pd.notna(eff_gm) else np.nan,
         "Oper_Margin_Pct": round(eff_om, 2) if pd.notna(eff_om) else np.nan,
@@ -1589,11 +1630,13 @@ def compute_short_term_indicators(price_df: pd.DataFrame | None) -> dict[str, An
         "close": None,
         "sma5": None,
         "sma20": None,
+        "sma50": None,
         "sma20_diff_pct": None,
         "above_sma5": False,
         "below_sma5": False,
         "above_sma20": False,
         "below_sma20": False,
+        "below_sma50": False,
         "ma_position_label": "이평선 데이터 부족",
         "bb20_upper": None,
         "bb20_lower": None,
@@ -1639,16 +1682,19 @@ def compute_short_term_indicators(price_df: pd.DataFrame | None) -> dict[str, An
     curr_close = float(close.iloc[-1])
     prev_close = float(close.iloc[-2]) if len(close) >= 2 else curr_close
 
-    # 1) Short-term Moving Averages (5D & 20D)
+    # 1) Short/Medium-term Moving Averages (5D, 20D & 50D)
     sma5_s = close.rolling(5, min_periods=min(3, len(close))).mean()
     sma20_s = close.rolling(20, min_periods=min(10, len(close))).mean()
+    sma50_s = close.rolling(50, min_periods=min(20, len(close))).mean()
     sma5_val = float(sma5_s.iloc[-1]) if pd.notna(sma5_s.iloc[-1]) else np.nan
     sma20_val = float(sma20_s.iloc[-1]) if pd.notna(sma20_s.iloc[-1]) else np.nan
+    sma50_val = float(sma50_s.iloc[-1]) if pd.notna(sma50_s.iloc[-1]) else np.nan
     sma20_diff = ((curr_close / sma20_val - 1.0) * 100.0) if (pd.notna(sma20_val) and sma20_val > 0) else np.nan
     above_sma5 = bool(pd.notna(sma5_val) and curr_close > sma5_val)
     below_sma5 = bool(pd.notna(sma5_val) and curr_close < sma5_val)
     above_sma20 = bool(pd.notna(sma20_val) and curr_close > sma20_val)
     below_sma20 = bool(pd.notna(sma20_val) and curr_close < sma20_val)
+    below_sma50 = bool(pd.notna(sma50_val) and curr_close < sma50_val)
 
     if pd.notna(sma5_val) and pd.notna(sma20_diff):
         ma_position_label = f"5일선 {'회복' if above_sma5 else '하회'} · 20일선 {sma20_diff:+.1f}%"
@@ -1787,11 +1833,13 @@ def compute_short_term_indicators(price_df: pd.DataFrame | None) -> dict[str, An
         "close": round(curr_close, 2),
         "sma5": round(sma5_val, 2) if pd.notna(sma5_val) else None,
         "sma20": round(sma20_val, 2) if pd.notna(sma20_val) else None,
+        "sma50": round(sma50_val, 2) if pd.notna(sma50_val) else None,
         "sma20_diff_pct": round(sma20_diff, 2) if pd.notna(sma20_diff) else None,
         "above_sma5": above_sma5,
         "below_sma5": below_sma5,
         "above_sma20": above_sma20,
         "below_sma20": below_sma20,
+        "below_sma50": below_sma50,
         "ma_position_label": ma_position_label,
         "bb20_upper": round(bb20_upper, 2) if pd.notna(bb20_upper) else None,
         "bb20_lower": round(bb20_lower, 2) if pd.notna(bb20_lower) else None,
@@ -1987,12 +2035,21 @@ def evaluate_short_term_timing(
     bb40_pct_b = pd.to_numeric(row_dict.get("BB40_pct_b"), errors="coerce")
 
     is_strong_buy = (sig == ACTION_SIGNAL_LABELS["STRONG_BUY"]) or ("강력 분할매수" in sig)
+    dd_52w_val = pd.to_numeric(row_dict.get("High_52W_Drawdown_Pct"), errors="coerce")
+    if pd.isna(dd_52w_val):
+        dd_52w_val = pd.to_numeric(row_dict.get("High_52W_DD_Pct"), errors="coerce")
     below_sma200 = (
         (pd.notna(close_val) and pd.notna(sma200_val) and float(close_val) < float(sma200_val))
         or (pd.notna(sma200_diff) and float(sma200_diff) < 0.0)
     )
     near_bb40_lower = pd.notna(bb40_pct_b) and float(bb40_pct_b) <= 0.25
-    in_target_or_near_zone = bool(is_strong_buy or below_sma200 or near_bb40_lower)
+    deep_dd_zone = (
+        pd.notna(dd_52w_val)
+        and float(dd_52w_val) <= -25.0
+        and pd.notna(bb40_pct_b)
+        and float(bb40_pct_b) <= 0.45
+    )
+    in_target_or_near_zone = bool(is_strong_buy or below_sma200 or near_bb40_lower or deep_dd_zone)
 
     is_overvalued = _is_overvalued_vs_5y(row_dict)
 
@@ -3619,32 +3676,148 @@ def build_financial_statement_tables(
 # ---------------------------------------------------------------------------
 # 5. Universe-Wide Batch Pipeline Entry Point
 # ---------------------------------------------------------------------------
+def _enrich_metrics_from_cached_estimates(
+    metrics: dict[str, Any],
+    price_df: pd.DataFrame | None,
+    cache_mgr: SQLiteCacheManager,
+    history_df: pd.DataFrame | None,
+) -> None:
+    """Populate `EPS_Rev_30D_Pct`, `EPS_Rev_90D_Pct`, and `Implied_FY1_Target_Price` from local SQLite/CSV caches (zero HTTP calls)."""
+    sym = normalize_ticker(str(metrics.get("Ticker", "")))
+    metrics.setdefault("EPS_Rev_30D_Pct", np.nan)
+    metrics.setdefault("EPS_Rev_90D_Pct", np.nan)
+    metrics.setdefault("Implied_FY1_Target_Price", np.nan)
+    if not sym:
+        return
+
+    cached_raw = cache_mgr.get(f"{ESTIMATE_REV_CACHE_PREFIX}{sym}", max_age_seconds=TTL_DAILY_DATA)
+    if isinstance(cached_raw, dict) and ("earnings_est" in cached_raw or "eps_trend" in cached_raw):
+        try:
+            payload = _assemble_estimate_revision_payload(
+                sym=sym,
+                raw_bundle=cached_raw,
+                price_df=price_df,
+                stock_row=metrics,
+                cache_mgr=cache_mgr,
+                history_df=None,
+            )
+            v30 = payload.get("verdict_30d") or {}
+            v90 = payload.get("verdict_90d") or {}
+            if v30.get("delta_eps_pct") is not None:
+                metrics["EPS_Rev_30D_Pct"] = float(v30["delta_eps_pct"])
+            elif "적자전환" in str(v30.get("delta_eps_display", "")):
+                metrics["EPS_Rev_30D_Pct"] = -100.0
+
+            if v90.get("delta_eps_pct") is not None:
+                metrics["EPS_Rev_90D_Pct"] = float(v90["delta_eps_pct"])
+            elif "적자전환" in str(v90.get("delta_eps_display", "")):
+                metrics["EPS_Rev_90D_Pct"] = -100.0
+
+            cons_t = payload.get("consensus_target") or {}
+            for p_item in cons_t.get("periods") or []:
+                if isinstance(p_item, dict) and (p_item.get("period") == "FY1" or p_item.get("period_key") == "0y"):
+                    if p_item.get("implied_price") is not None:
+                        metrics["Implied_FY1_Target_Price"] = float(p_item["implied_price"])
+                    break
+        except Exception as exc:
+            logger.debug("Cached estimate enrichment skipped for %s: %s", sym, exc)
+
+    if not isinstance(history_df, pd.DataFrame) or history_df.empty:
+        return
+
+    sub_h = history_df[history_df["ticker"] == sym]
+    if sub_h.empty:
+        return
+
+    # Fallback FY1 implied target price from accumulated daily snapshot CSV when uncached
+    if pd.isna(metrics.get("Implied_FY1_Target_Price")):
+        sub_0y = sub_h[sub_h["period"] == "0y"].copy()
+        if not sub_0y.empty and "eps_avg" in sub_0y.columns:
+            sub_0y["eps_num"] = pd.to_numeric(sub_0y["eps_avg"], errors="coerce")
+            sub_0y = sub_0y.dropna(subset=["eps_num"]).sort_values("date")
+            if not sub_0y.empty:
+                eps_0y = float(sub_0y["eps_num"].iloc[-1])
+                per_5y = _clean_opt_float(metrics.get("PER_5Y_Median"))
+                curr_c = _clean_opt_float(metrics.get("Close"))
+                fwd_pe_s = _clean_opt_float(metrics.get("Fwd_PER"))
+                ttm_eps_s = _clean_opt_float(metrics.get("TTM_EPS"))
+                if (
+                    eps_0y > 0.0
+                    and per_5y is not None
+                    and per_5y > 0.0
+                    and not is_dual_class_unit_contaminated(curr_c, eps_0y, snapshot_fwd_pe=fwd_pe_s, ttm_eps=ttm_eps_s)
+                ):
+                    metrics["Implied_FY1_Target_Price"] = round(min(per_5y, CONSENSUS_PER_CAP) * round(eps_0y, 2), 2)
+
+    # Fallback 30D / 90D EPS revision % from accumulated daily snapshot CSV (same fiscal_ref guard)
+    if pd.isna(metrics.get("EPS_Rev_30D_Pct")) or pd.isna(metrics.get("EPS_Rev_90D_Pct")):
+        for pk_cand in ("+1y", "0y"):
+            sub_p = sub_h[sub_h["period"] == pk_cand].copy()
+            if len(sub_p) < 2 or "eps_avg" not in sub_p.columns:
+                continue
+            sub_p["eps_num"] = pd.to_numeric(sub_p["eps_avg"], errors="coerce")
+            sub_p = sub_p.dropna(subset=["date", "eps_num"]).sort_values("date")
+            if len(sub_p) < 2:
+                continue
+            last_dt = pd.Timestamp(sub_p["date"].iloc[-1])
+            last_eps = float(sub_p["eps_num"].iloc[-1])
+            last_fref = str(sub_p["fiscal_ref"].iloc[-1] or "").strip() if "fiscal_ref" in sub_p.columns else ""
+            same_fy = sub_p[sub_p["fiscal_ref"].fillna("").astype(str).str.strip() == last_fref] if last_fref else sub_p
+            if len(same_fy) < 2:
+                continue
+
+            if pd.isna(metrics.get("EPS_Rev_30D_Pct")):
+                past_30 = same_fy[same_fy["date"] <= (last_dt - pd.Timedelta(days=25))]
+                if not past_30.empty:
+                    chg30 = compute_eps_revision_change(last_eps, float(past_30["eps_num"].iloc[-1]))
+                    if chg30.get("eff_pct") is not None:
+                        metrics["EPS_Rev_30D_Pct"] = round(float(chg30["eff_pct"]), 2)
+
+            if pd.isna(metrics.get("EPS_Rev_90D_Pct")):
+                past_90 = same_fy[same_fy["date"] <= (last_dt - pd.Timedelta(days=75))]
+                if not past_90.empty:
+                    chg90 = compute_eps_revision_change(last_eps, float(past_90["eps_num"].iloc[-1]))
+                    if chg90.get("eff_pct") is not None:
+                        metrics["EPS_Rev_90D_Pct"] = round(float(chg90["eff_pct"]), 2)
+            break
+
+
 def build_universe_dataset(
     universe_df: pd.DataFrame,
     force_refresh: bool = False,
     max_workers: int = 4,
     cache: SQLiteCacheManager | None = None,
+    progress_callback: Any = None,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
     """Fetch 5Y prices + 5Y quarterly financials for all stocks in `universe_df` and compute TTM & valuation medians.
 
-    Returns:
-        tuple[pd.DataFrame, dict[str, dict[str, pd.DataFrame]]]:
-            - Summary metrics DataFrame (1 row per ticker, ready for `scorer.py`).
-            - Per-ticker time-series dictionary (`price_df`, `quarterly_ttm_df`, `valuation_ts_df`) for Tab 3 Deep-Dive charts.
+    Enforces `max_workers <= 4` and chunked `yf.download` to prevent Yahoo Finance HTTP 429 / SEC rate limits.
     """
     cache_mgr = cache or default_cache
     _ensure_edgar_identity()
+    safe_workers = max(1, min(int(max_workers or 4), 4))
+
+    def _notify(frac: float, msg: str) -> None:
+        if callable(progress_callback):
+            try:
+                progress_callback(max(0.0, min(1.0, float(frac))), msg)
+            except Exception:
+                pass
 
     tickers = [normalize_ticker(t) for t in universe_df["Ticker"].tolist()]
+    total_n = max(1, len(tickers))
+    _notify(0.08, f"5년 일봉 주가 및 기술적 지표 배치 수집 중 ({len(tickers)}종목)...")
     fetch_syms = list(dict.fromkeys(tickers + ["^GSPC"]))
-    price_map = fetch_batch_prices(fetch_syms, force_refresh=force_refresh, cache=cache_mgr)
+    price_map = fetch_batch_prices(fetch_syms, force_refresh=force_refresh, cache=cache_mgr, chunk_size=35)
     sp500_df = price_map.get("^GSPC", pd.DataFrame())
     sp500_stats = _compute_price_return_stats(sp500_df)
     sp500_ret_1y_pct = sp500_stats["return_1y_pct"]
 
-    # Fetch 5Y quarterly financials concurrently (4 workers stays politely within SEC 10 req/s rate limit)
+    # Fetch 5Y quarterly financials concurrently (capped at <= 4 workers for SEC/Yahoo rate-limit safety)
     fin_map: dict[str, pd.DataFrame] = {}
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+    done_cnt = 0
+    _notify(0.25, f"5년 분기 재무제표(SEC XBRL / yfinance) 수집 중 (0/{len(tickers)})...")
+    with ThreadPoolExecutor(max_workers=safe_workers) as pool:
         fut_to_sym = {
             pool.submit(
                 fetch_ticker_quarterly_financials,
@@ -3661,20 +3834,40 @@ def build_universe_dataset(
             except Exception as exc:
                 logger.error("Financial extraction failed for %s: %s", sym, exc)
                 fin_map[sym] = pd.DataFrame()
+            done_cnt += 1
+            if done_cnt == len(tickers) or done_cnt % 5 == 0:
+                _notify(
+                    0.25 + 0.55 * (done_cnt / float(total_n)),
+                    f"5년 분기 재무제표 및 밸류에이션 밴드 수집 중 ({done_cnt}/{len(tickers)})...",
+                )
 
+    history_df: pd.DataFrame | None = None
+    try:
+        history_df = load_accumulated_estimate_history(force_refresh=False, cache=cache_mgr)
+    except Exception:
+        history_df = None
+
+    _notify(0.85, f"역사적 멀티플 중앙값 및 단기 차트 지표 통합 계산 중 ({len(tickers)}종목)...")
     rows: list[dict[str, Any]] = []
     histories: dict[str, dict[str, pd.DataFrame]] = {}
 
     for _, snap_series in universe_df.iterrows():
         snap_dict = snap_series.to_dict()
         sym = normalize_ticker(snap_dict["Ticker"])
+        p_df_sym = price_map.get(sym, pd.DataFrame())
         bundle = build_ticker_analytics(
             ticker=sym,
             snap_row=snap_dict,
-            price_df=price_map.get(sym, pd.DataFrame()),
+            price_df=p_df_sym,
             q_fin_df=fin_map.get(sym, pd.DataFrame()),
             sp500_ret_1y_pct=sp500_ret_1y_pct,
             sp500_price_df=sp500_df,
+        )
+        _enrich_metrics_from_cached_estimates(
+            metrics=bundle["metrics"],
+            price_df=bundle["price_df"],
+            cache_mgr=cache_mgr,
+            history_df=history_df,
         )
         rows.append(bundle["metrics"])
         histories[sym] = {
@@ -3683,6 +3876,7 @@ def build_universe_dataset(
             "valuation_ts_df": bundle["valuation_ts_df"],
         }
 
+    _notify(1.0, "데이터 수집 및 정량 지표 계산 완료")
     metrics_df = pd.DataFrame(rows)
     return metrics_df, histories
 

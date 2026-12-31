@@ -1,4 +1,4 @@
-"""Dynamic S&P 500 Top 30 + Nasdaq-100 Top 30 universe builder and Finviz snapshot fetcher."""
+"""Method-B 70-Stock Sector-Balanced S&P 500 + Nasdaq-100 universe builder and Finviz snapshot fetcher."""
 
 from __future__ import annotations
 
@@ -15,10 +15,16 @@ from finvizfinance.screener.performance import Performance
 from finvizfinance.screener.valuation import Valuation
 
 from config import (
+    CORE_NDX100_TOP_N,
+    CORE_SP500_TOP_N,
     FALLBACK_NDX100_TOP30,
     FALLBACK_SP500_TOP30,
     FALLBACK_TICKER_METADATA,
+    FALLBACK_UNIVERSE,
+    SECTOR_MIN_QUOTAS,
+    TARGET_UNIVERSE_SIZE,
     TTL_DAILY_DATA,
+    canonical_sector_for_quota,
     is_financial_track,
     normalize_ticker,
 )
@@ -26,7 +32,7 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-BASE_UNIVERSE_CACHE_KEY = "universe:base_snapshot_v1"
+BASE_UNIVERSE_CACHE_KEY = "universe:base_snapshot_v2"
 
 
 # ---------------------------------------------------------------------------
@@ -110,25 +116,12 @@ def parse_custom_tickers(custom_tickers: list[str] | str | None) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Finviz Screener Batch Fetchers
+# Finviz Screener Batch Fetchers & Method-B 70-Stock Selector
 # ---------------------------------------------------------------------------
-def _fetch_index_top_overview(index_name: str, top_n: int = 30) -> pd.DataFrame:
-    """Fetch top `top_n` unique companies (after dual-class consolidation) from Finviz Overview."""
-    # Request slightly more rows (e.g., 38 -> 2 Finviz pages) so dual-class consolidation
-    # (GOOGL + GOOG -> GOOGL) never leaves us short of `top_n` unique companies.
-    fetch_limit = max(top_n + 8, 38)
-    screener = Overview()
-    screener.set_filter(filters_dict={"Index": index_name})
-    raw_df = screener.screener_view(
-        order="Market Cap.",
-        limit=fetch_limit,
-        ascend=False,
-        verbose=0,
-        sleep_sec=0,
-    )
+def _clean_and_rank_overview_df(raw_df: pd.DataFrame, top_n: int | None = None) -> pd.DataFrame:
+    """Normalize tickers, consolidate dual-class shares (GOOG -> GOOGL), parse Market Cap, and sort descending."""
     if raw_df is None or raw_df.empty:
-        raise RuntimeError(f"Finviz Overview returned empty DataFrame for {index_name}")
-
+        return pd.DataFrame()
     df = raw_df.copy()
     df["Raw_Ticker"] = df["Ticker"].astype(str)
     df["Ticker"] = df["Ticker"].map(normalize_ticker)
@@ -141,15 +134,181 @@ def _fetch_index_top_overview(index_name: str, top_n: int = 30) -> pd.DataFrame:
         ascending=[False, False],
         kind="mergesort",
     )
-    df = df.drop_duplicates(subset=["Ticker"], keep="first").head(top_n).reset_index(drop=True)
+    df = df.drop_duplicates(subset=["Ticker"], keep="first")
+    if top_n is not None and top_n > 0:
+        df = df.head(top_n)
+    df = df.reset_index(drop=True)
     df["Rank"] = np.arange(1, len(df) + 1)
     return df.drop(columns=["Raw_Ticker", "_is_preferred_class"], errors="ignore")
+
+
+def _fetch_index_top_overview(index_name: str, top_n: int = 30) -> pd.DataFrame:
+    """Fetch top `top_n` unique companies (after dual-class consolidation) from Finviz Overview."""
+    fetch_limit = max(top_n + 12, 38)
+    screener = Overview()
+    screener.set_filter(filters_dict={"Index": index_name})
+    raw_df = screener.screener_view(
+        order="Market Cap.",
+        limit=fetch_limit,
+        ascend=False,
+        verbose=0,
+        sleep_sec=0,
+    )
+    if raw_df is None or raw_df.empty:
+        raise RuntimeError(f"Finviz Overview returned empty DataFrame for {index_name}")
+
+    return _clean_and_rank_overview_df(raw_df, top_n=top_n)
+
+
+def _fetch_sector_top_overview(index_name: str, finviz_sector: str, top_n: int = 8) -> pd.DataFrame:
+    """Fetch top `top_n` companies by Market Cap within a specific Finviz `Index` + `Sector`."""
+    fetch_limit = max(top_n + 6, 20)
+    screener = Overview()
+    screener.set_filter(filters_dict={"Index": index_name, "Sector": finviz_sector})
+    raw_df = screener.screener_view(
+        order="Market Cap.",
+        limit=fetch_limit,
+        ascend=False,
+        verbose=0,
+        sleep_sec=0,
+    )
+    if raw_df is None or raw_df.empty:
+        return pd.DataFrame()
+    return _clean_and_rank_overview_df(raw_df, top_n=top_n)
+
+
+def select_method_b_universe(
+    sp_pool_df: pd.DataFrame,
+    ndx_top_df: pd.DataFrame,
+    target_size: int = TARGET_UNIVERSE_SIZE,
+    core_sp_n: int = CORE_SP500_TOP_N,
+    core_ndx_n: int = CORE_NDX100_TOP_N,
+) -> pd.DataFrame:
+    """Select exact `target_size` (70) sector-balanced universe via Method B 3-stage algorithm:
+
+    1) Step 1 Market-Cap Core: `S&P 500 Top 42` + `Nasdaq-100 Top 30` union (dual-class consolidated).
+    2) Step 2 Sector Minimum Quotas: Ensure 7 major sectors >= 5 stocks and 4 minor sectors >= 3 stocks
+       from the S&P 500 market-cap pool.
+    3) Step 3 Exact `target_size` Lock:
+       - If `< target_size`: fill with highest market-cap remaining S&P 500 stocks.
+       - If `> target_size`: trim lowest market-cap stocks from sectors strictly above minimum quota,
+         removing non-core (Step 2 additions) first, then core stocks if still `> target_size`.
+    """
+    sp_clean = _clean_and_rank_overview_df(sp_pool_df) if (sp_pool_df is not None and not sp_pool_df.empty) else pd.DataFrame()
+    ndx_clean = _clean_and_rank_overview_df(ndx_top_df) if (ndx_top_df is not None and not ndx_top_df.empty) else pd.DataFrame()
+
+    if sp_clean.empty and ndx_clean.empty:
+        return pd.DataFrame()
+
+    # Step 1: Market-Cap Core (`S&P 500 Top 42` + `Nasdaq-100 Top 30`)
+    sp_core = sp_clean.head(core_sp_n).copy()
+    ndx_core = ndx_clean.head(core_ndx_n).copy()
+    core_df = (
+        pd.concat([sp_core, ndx_core], ignore_index=True)
+        .sort_values(by="Market Cap", ascending=False, na_position="last", kind="mergesort")
+        .drop_duplicates(subset=["Ticker"], keep="first")
+        .reset_index(drop=True)
+    )
+    core_df["_is_core"] = True
+    core_df["_canon_sector"] = core_df.get("Sector", pd.Series("Unknown", index=core_df.index)).map(canonical_sector_for_quota)
+
+    sp_candidates = sp_clean.copy()
+    if not sp_candidates.empty:
+        sp_candidates["_canon_sector"] = sp_candidates.get("Sector", pd.Series("Unknown", index=sp_candidates.index)).map(canonical_sector_for_quota)
+    ndx_candidates = ndx_clean.copy()
+    if not ndx_candidates.empty:
+        ndx_candidates["_canon_sector"] = ndx_candidates.get("Sector", pd.Series("Unknown", index=ndx_candidates.index)).map(canonical_sector_for_quota)
+
+    selected = core_df.copy()
+    selected_set: set[str] = set(selected["Ticker"].tolist())
+
+    # Step 2: Sector Minimum Quota Supplementation (when target_size can accommodate all quotas = 47)
+    total_quota_floor = sum(SECTOR_MIN_QUOTAS.values())
+    if target_size >= total_quota_floor and not sp_candidates.empty:
+        for canon_sec, min_quota in SECTOR_MIN_QUOTAS.items():
+            curr_cnt = int((selected["_canon_sector"] == canon_sec).sum())
+            need = min_quota - curr_cnt
+            if need <= 0:
+                continue
+            pool_sec = sp_candidates[
+                (sp_candidates["_canon_sector"] == canon_sec)
+                & (~sp_candidates["Ticker"].isin(selected_set))
+            ].sort_values(by="Market Cap", ascending=False, na_position="last", kind="mergesort")
+            if pool_sec.empty:
+                continue
+            add_rows = pool_sec.head(need).copy()
+            add_rows["_is_core"] = False
+            selected = pd.concat([selected, add_rows], ignore_index=True)
+            selected_set.update(add_rows["Ticker"].tolist())
+
+    # Step 3A: Fill up to `target_size` from next-largest S&P 500 stocks (fallback to remaining NDX100)
+    if len(selected) < target_size:
+        need_fill = target_size - len(selected)
+        rem_sp = (
+            sp_candidates[~sp_candidates["Ticker"].isin(selected_set)]
+            .sort_values(by="Market Cap", ascending=False, na_position="last", kind="mergesort")
+            .copy()
+            if not sp_candidates.empty
+            else pd.DataFrame()
+        )
+        if not rem_sp.empty:
+            take_sp = rem_sp.head(need_fill).copy()
+            take_sp["_is_core"] = False
+            selected = pd.concat([selected, take_sp], ignore_index=True)
+            selected_set.update(take_sp["Ticker"].tolist())
+
+        if len(selected) < target_size and not ndx_candidates.empty:
+            need_ndx = target_size - len(selected)
+            rem_ndx = (
+                ndx_candidates[~ndx_candidates["Ticker"].isin(selected_set)]
+                .sort_values(by="Market Cap", ascending=False, na_position="last", kind="mergesort")
+                .head(need_ndx)
+                .copy()
+            )
+            if not rem_ndx.empty:
+                rem_ndx["_is_core"] = False
+                selected = pd.concat([selected, rem_ndx], ignore_index=True)
+                selected_set.update(rem_ndx["Ticker"].tolist())
+
+    # Step 3B: Trim down to exact `target_size`, preserving sector minimum quotas and preferring non-core trims first
+    if len(selected) > target_size:
+        work = selected.reset_index(drop=True).copy()
+        work["_mcap_num"] = pd.to_numeric(work["Market Cap"], errors="coerce").fillna(-1.0)
+        work["_core_int"] = work["_is_core"].astype(int)
+
+        while len(work) > target_size:
+            sec_counts = work["_canon_sector"].value_counts().to_dict()
+            if target_size >= total_quota_floor:
+                trimmable_mask = work["_canon_sector"].map(
+                    lambda s: sec_counts.get(s, 0) > SECTOR_MIN_QUOTAS.get(s, 0)
+                )
+            else:
+                trimmable_mask = pd.Series(True, index=work.index)
+
+            candidates = work[trimmable_mask] if trimmable_mask.any() else work
+            # Sort so non-core (`_core_int == 0`) and lowest Market Cap (`_mcap_num` ascending) comes first
+            drop_order = candidates.sort_values(
+                by=["_core_int", "_mcap_num"],
+                ascending=[True, True],
+                kind="mergesort",
+            )
+            drop_idx = drop_order.index[0]
+            work = work.drop(index=drop_idx).reset_index(drop=True)
+
+        selected = work.drop(columns=["_mcap_num", "_core_int"], errors="ignore")
+
+    selected = (
+        selected.sort_values(by="Market Cap", ascending=False, na_position="last", kind="mergesort")
+        .drop(columns=["_is_core", "_canon_sector"], errors="ignore")
+        .reset_index(drop=True)
+    )
+    return selected
 
 
 def _fetch_screener_for_tickers(
     screener_cls: type,
     tickers: list[str],
-    chunk_size: int = 40,
+    chunk_size: int = 35,
 ) -> pd.DataFrame:
     """Batch-fetch a Finviz screener tab (Overview / Valuation / Financial / Performance) for a ticker list."""
     if not tickers:
@@ -309,28 +468,38 @@ def _standardize_snapshot_dataframe(
     out["Earnings_Date"] = df.get("Earnings", pd.Series("", index=df.index)).fillna("").astype(str)
     out["Universe_Source"] = source_label
 
-    out = out.sort_values(by="Market_Cap", ascending=False, na_position="last").reset_index(drop=True)
+    out = out.sort_values(by="Market_Cap", ascending=False, na_position="last", kind="mergesort").reset_index(drop=True)
     return out
 
 
-def _build_fallback_dataframe(top_n: int = 30) -> pd.DataFrame:
-    """Construct a valid universe DataFrame from config.py backup lists when Finviz is unavailable."""
-    sp_list = [normalize_ticker(t) for t in FALLBACK_SP500_TOP30][:top_n]
-    ndx_list = [normalize_ticker(t) for t in FALLBACK_NDX100_TOP30][:top_n]
-
-    sp500_ranks = {t: idx + 1 for idx, t in enumerate(sp_list)}
-    ndx100_ranks = {t: idx + 1 for idx, t in enumerate(ndx_list)}
-
+def _build_fallback_dataframe(target_size: int = TARGET_UNIVERSE_SIZE) -> pd.DataFrame:
+    """Construct a valid 70-stock sector-balanced universe DataFrame from config.py backup lists when Finviz is unavailable."""
     seen: set[str] = set()
     ordered_tickers: list[str] = []
-    for t in sp_list + ndx_list:
+    for raw in FALLBACK_UNIVERSE:
+        t = normalize_ticker(raw)
         if t and t not in seen:
             seen.add(t)
             ordered_tickers.append(t)
+            if target_size > 0 and len(ordered_tickers) >= target_size:
+                break
+
+    sp500_ranks: dict[str, int] = {}
+    ndx100_ranks: dict[str, int] = {}
+    sp_counter = 1
+    ndx_counter = 1
 
     rows: list[dict[str, Any]] = []
     for t in ordered_tickers:
         meta = FALLBACK_TICKER_METADATA.get(t, {})
+        idx_tag = str(meta.get("Index_Tag", "SP500")).upper()
+        if idx_tag in ("BOTH", "SP500"):
+            sp500_ranks[t] = sp_counter
+            sp_counter += 1
+        if idx_tag in ("BOTH", "NDX100"):
+            ndx100_ranks[t] = ndx_counter
+            ndx_counter += 1
+
         rows.append(
             {
                 "Ticker": t,
@@ -364,53 +533,77 @@ def _build_fallback_dataframe(top_n: int = 30) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def build_universe(
     custom_tickers: list[str] | str | None = None,
-    top_n: int = 30,
+    target_size: int = TARGET_UNIVERSE_SIZE,
+    top_n: int | None = None,
     force_refresh: bool = False,
     cache: SQLiteCacheManager | None = None,
 ) -> tuple[list[str], pd.DataFrame]:
-    """Build the deduplicated S&P 500 Top `top_n` + Nasdaq-100 Top `top_n` universe (+ optional custom tickers).
+    """Build the Method-B `target_size` (70) sector-balanced S&P 500 + Nasdaq-100 universe (+ optional custom tickers).
 
     Returns:
         tuple[list[str], pd.DataFrame]:
-            - Final ordered list of unique normalized tickers (e.g. ~42-46 base tickers).
+            - Final ordered list of unique normalized tickers (70 base tickers + custom tickers).
             - Cleaned Finviz snapshot DataFrame containing Sector, Industry, Index_Tag, Track,
               valuation multiples, profitability margins, and balance-sheet metrics.
     """
+    eff_target = int(target_size if target_size and target_size > 0 else TARGET_UNIVERSE_SIZE)
+    _ = top_n  # Legacy signature compatibility; Method B governs exact base universe size (`eff_target`)
     cache_mgr = cache or default_cache
-    cache_key = f"{BASE_UNIVERSE_CACHE_KEY}:top{top_n}"
+    cache_key = f"{BASE_UNIVERSE_CACHE_KEY}:b{eff_target}"
 
     base_df: pd.DataFrame | None = None
     if not force_refresh:
         cached = cache_mgr.get(cache_key, max_age_seconds=TTL_DAILY_DATA)
         if isinstance(cached, pd.DataFrame) and not cached.empty:
             base_df = cached.copy()
-            # Ensure nullable integer rank dtypes survive JSON round-trip cleanly
             for rank_col in ("SP500_Rank", "NDX100_Rank"):
                 if rank_col in base_df.columns:
                     base_df[rank_col] = pd.to_numeric(base_df[rank_col], errors="coerce").astype("Int64")
 
     if base_df is None:
         try:
-            sp_overview = _fetch_index_top_overview("S&P 500", top_n=top_n)
-            ndx_overview = _fetch_index_top_overview("NASDAQ 100", top_n=top_n)
+            sp_fetch_n = max(220, eff_target * 3, CORE_SP500_TOP_N + 40)
+            sp_pool = _fetch_index_top_overview("S&P 500", top_n=sp_fetch_n)
+            ndx_overview = _fetch_index_top_overview("NASDAQ 100", top_n=max(CORE_NDX100_TOP_N, 30))
 
-            sp500_ranks = dict(zip(sp_overview["Ticker"], sp_overview["Rank"].astype(int)))
+            # Ensure S&P 500 pool covers every sector's minimum quota even if a smaller sector sits outside Top 220
+            if eff_target >= sum(SECTOR_MIN_QUOTAS.values()):
+                sp_canon_counts = sp_pool["Sector"].map(canonical_sector_for_quota).value_counts().to_dict()
+                extra_sec_frames: list[pd.DataFrame] = []
+                for canon_sec, min_quota in SECTOR_MIN_QUOTAS.items():
+                    if sp_canon_counts.get(canon_sec, 0) < min_quota:
+                        try:
+                            sec_df = _fetch_sector_top_overview("S&P 500", canon_sec, top_n=min_quota + 3)
+                            if not sec_df.empty:
+                                extra_sec_frames.append(sec_df)
+                        except Exception as sec_exc:
+                            logger.warning("Sector quota supplement fetch skipped for %s: %s", canon_sec, sec_exc)
+                if extra_sec_frames:
+                    sp_pool = _clean_and_rank_overview_df(
+                        pd.concat([sp_pool, *extra_sec_frames], ignore_index=True)
+                    )
+
+            sp500_ranks = dict(zip(sp_pool["Ticker"], sp_pool["Rank"].astype(int)))
             ndx100_ranks = dict(zip(ndx_overview["Ticker"], ndx_overview["Rank"].astype(int)))
 
-            merged_overview = (
-                pd.concat([sp_overview, ndx_overview], ignore_index=True)
-                .sort_values(by="Market Cap", ascending=False)
-                .drop_duplicates(subset=["Ticker"], keep="first")
-                .reset_index(drop=True)
+            selected_overview = select_method_b_universe(
+                sp_pool_df=sp_pool,
+                ndx_top_df=ndx_overview,
+                target_size=eff_target,
+                core_sp_n=CORE_SP500_TOP_N,
+                core_ndx_n=CORE_NDX100_TOP_N,
             )
-            base_tickers = merged_overview["Ticker"].tolist()
+            if selected_overview.empty:
+                raise RuntimeError("Method B universe selection returned empty DataFrame")
 
-            valuation_df = _fetch_screener_for_tickers(Valuation, base_tickers)
-            financial_df = _fetch_screener_for_tickers(Financial, base_tickers)
-            performance_df = _fetch_screener_for_tickers(Performance, base_tickers)
+            base_tickers = selected_overview["Ticker"].tolist()
+
+            valuation_df = _fetch_screener_for_tickers(Valuation, base_tickers, chunk_size=35)
+            financial_df = _fetch_screener_for_tickers(Financial, base_tickers, chunk_size=35)
+            performance_df = _fetch_screener_for_tickers(Performance, base_tickers, chunk_size=35)
 
             base_df = _standardize_snapshot_dataframe(
-                overview_df=merged_overview,
+                overview_df=selected_overview,
                 valuation_df=valuation_df,
                 financial_df=financial_df,
                 performance_df=performance_df,
@@ -426,7 +619,7 @@ def build_universe(
                 base_df = stale_df.copy()
                 base_df["Universe_Source"] = "Finviz_StaleCache"
             else:
-                base_df = _build_fallback_dataframe(top_n=top_n)
+                base_df = _build_fallback_dataframe(target_size=eff_target)
 
     # Append user-specified custom watchlist tickers if provided
     extra_custom = [
@@ -524,21 +717,33 @@ def build_universe(
 
 def get_universe_dataframe(
     custom_tickers: list[str] | str | None = None,
-    top_n: int = 30,
+    target_size: int = TARGET_UNIVERSE_SIZE,
+    top_n: int | None = None,
     force_refresh: bool = False,
 ) -> pd.DataFrame:
     """Convenience wrapper returning only the snapshot DataFrame."""
-    _, df = build_universe(custom_tickers=custom_tickers, top_n=top_n, force_refresh=force_refresh)
+    _, df = build_universe(
+        custom_tickers=custom_tickers,
+        target_size=target_size,
+        top_n=top_n,
+        force_refresh=force_refresh,
+    )
     return df
 
 
 def get_universe_tickers(
     custom_tickers: list[str] | str | None = None,
-    top_n: int = 30,
+    target_size: int = TARGET_UNIVERSE_SIZE,
+    top_n: int | None = None,
     force_refresh: bool = False,
 ) -> list[str]:
     """Convenience wrapper returning only the normalized unique ticker list."""
-    tickers, _ = build_universe(custom_tickers=custom_tickers, top_n=top_n, force_refresh=force_refresh)
+    tickers, _ = build_universe(
+        custom_tickers=custom_tickers,
+        target_size=target_size,
+        top_n=top_n,
+        force_refresh=force_refresh,
+    )
     return tickers
 
 

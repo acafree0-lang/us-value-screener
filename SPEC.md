@@ -2,11 +2,12 @@
 
 ## 1. Goal & Target Universe
 - Build an on-demand interactive **Streamlit** dashboard in Python that evaluates and recommends high-quality yet historically undervalued US stocks, governed by a **zero-scraping, 100% official-API 3-Tier Top-Down Macro & Market Tactical framework** and on-demand Gemini AI qualitative diagnosis.
-- **Target Universe**: Top 30 S&P 500 stocks by Market Cap + Top 30 Nasdaq-100 stocks by Market Cap.
-  - Deduplicate overlapping tickers.
-  - Consolidate dual-class shares of the same company (`GOOGL` and `GOOG` -> keep `GOOGL` only).
-  - Normalize ticker formats across sources (`BRK.B` -> `BRK-B`).
-  - Expected unique universe size: ~42 to 46 stocks, plus temporary outside-universe analysis tickers entered in the sidebar (`+ 분석 티커 수동 추가 (유니버스 외)`) and persistent cloud-synced `⭐ 관심종목` tickers (`watchlist_store.py`).
+- **Target Universe (`TARGET_UNIVERSE_SIZE = 70`, Method B Sector-Balanced Core)**:
+  1. **Step 1 Market-Cap Core**: Union of **S&P 500 Top 42** by Market Cap + **Nasdaq-100 Top 30** by Market Cap (`GOOGL`/`GOOG` consolidated into `GOOGL`; `BRK.B` normalized to `BRK-B`).
+  2. **Step 2 Sector Minimum Quotas**: Supplemented from the S&P 500 Market-Cap pool so all 7 major sectors (`Technology`, `Healthcare`, `Financials`/`Financial`, `Industrials`, `Consumer Cyclical`, `Consumer Defensive`, `Communication Services`) contain **>= 5 stocks** and all 4 smaller sectors (`Energy`, `Utilities`, `Real Estate`, `Basic Materials`) contain **>= 3 stocks**.
+  3. **Step 3 Exact 70-Stock Lock**: Filled with next-largest S&P 500 stocks if `< 70`, or trimmed from sectors exceeding minimum quotas (non-core additions trimmed first by lowest Market Cap) if `> 70`.
+  - Static 70-stock sector-balanced `FALLBACK_UNIVERSE` in `config.py` guarantees identical 70-stock sector balance even during Finviz rate-limits.
+  - Per-profile persistent `⭐ 관심종목` (`watchlist_store.py`) and temporary sidebar `+ 분석 티커 수동 추가 (유니버스 외)` tickers are automatically appended on top of the 70-stock base universe.
 
 ## 2. Directory Structure
 ```text
@@ -42,15 +43,15 @@ us-value-screener/
    - **Important v6+ API Rule**: Use `cash_flow_statement()` (NOT `cashflow_statement()`).
    - **ADR / Foreign Filer Fallback**: If a ticker (e.g., `ASML`, `AZN`, `ARM`, `PDD`, `LIN`) lacks standardized quarterly 10-Q/10-K XBRL rows in `edgartools`, automatically fall back to `yfinance` (`Ticker.quarterly_income_stmt`, `quarterly_balance_sheet`, `quarterly_cashflow`, `income_stmt`) so no ticker crashes the pipeline.
 2. **Finviz Batching (`finvizfinance`)**:
-   - Use `finvizfinance.screener.overview.Overview()`, `Valuation()`, `Financial()`, and `Performance()` with `filters_dict={'Index': 'S&P 500'}` and `{'Index': 'NASDAQ 100'}`, ordered by Market Cap descending, to dynamically extract Top 30 unique companies per index AND retrieve snapshot metrics in minimal HTTP calls.
-   - Maintain a hardcoded fallback list of S&P 500 Top 30 + Nasdaq-100 Top 30 tickers in `config.py` in case Finviz rate-limits.
-3. **Price & Technical Batching (`yfinance`)**:
-   - Fetch 5-year daily OHLCV for all ~45 universe tickers + `^GSPC` using batch `yf.download(..., period="5y", group_by="ticker", threads=True)` in `stock_engine.py` (while 2-year daily series for `^MOVE`, `^VIX`, `^GSPC`, and `^SKEW` are batch-downloaded in `macro_engine.py`).
-   - Compute `SMA_200`, `SMA_200_diff_pct`, and **Bollinger Bands (window=40, num_std=2)**: `BB40_mid`, `BB40_upper`, `BB40_lower`, and `%B = (Close - BB40_lower) / (BB40_upper - BB40_lower)`.
+   - Use `finvizfinance.screener.overview.Overview()`, `Valuation()`, `Financial()`, and `Performance()` ordered by Market Cap descending (chunked at `chunk_size=35`) to dynamically extract the Method-B **70-stock sector-balanced universe** AND retrieve snapshot metrics in minimal HTTP calls.
+   - Maintain a hardcoded 70-stock sector-balanced `FALLBACK_UNIVERSE` in `config.py` in case Finviz rate-limits.
+3. **Price & Technical Batching (`yfinance`, HTTP 429 Resilient)**:
+   - Fetch 5-year daily OHLCV for all 70+ universe tickers + `^GSPC` using chunked batch `yf.download(..., period="5y", group_by="ticker", threads=True)` (`chunk_size=35` with SQLite cache reuse) and cap concurrent financial workers at `max_workers <= 4` with cold-start `st.progress` status feedback in `app.py`.
+   - Compute long-term `SMA_200`, `SMA_200_diff_pct`, and **Bollinger Bands (window=40, num_std=2)** (`BB40_mid`, `BB40_upper`, `BB40_lower`, `%B`), plus short-term `SMA_5`, `SMA_20`, `SMA_50`, `BB(20,2) %B`, `Stock_RSI14`, `MACD(12,26,9)` momentum, and `Short_Chart_Code`.
 4. **5-Year & 1-Year Historical Valuation Medians (No Web Scraping)**:
    - Combine quarterly TTM EPS, TTM EBITDA, TTM FCF, Book Value, Net Debt, and Shares Outstanding with 5-year daily Close prices using `pandas.merge_asof` (backward match by quarter end + 45-day filing lag to prevent look-ahead bias).
    - Calculate 5-year Median and 1-year Median for `PER`, `EV/EBITDA`, `P/FCF`, and `PBR` (exclude negative multiples when computing medians).
-5. **Zero-Scraping 3-Tier Macro & Market Tactical Engine (`fredapi` + `yfinance` ONLY, SQLite Key `macro:official_3tier_v6`)**:
+5. **Zero-Scraping 3-Tier Macro & Market Tactical Engine (`fredapi` + `yfinance` ONLY, SQLite Key `macro:official_3tier_v7`)**:
    - **No scraping, no unofficial JSON/CSV/Excel downloads, and no manual inputs**: Use strictly **6 official FRED series** (`BAMLH0A0HYM2`, `THREEFYTP10`, `NFCI`, `SAHMREALTIME`, `PPIFIS`, `CPIAUCSL`) and **4 standard `yfinance` indices** (`^MOVE`, `^VIX`, `^GSPC`, `^SKEW`).
    - **Pre-Market Derivative Desync Guard**: Aligns all 4 `yfinance` series (`^MOVE`, `^VIX`, `^GSPC`, `^SKEW`) to `^GSPC` trading dates (`<= last_gspc_date`, dropping genuine NaNs before `ffill(limit=5)`) so pre-market CBOE global session `^VIX` ticks ahead of `^GSPC` never alter the prior regular close's verdict before US cash market open.
    - **Separate `risk_level` (`"GREEN"` | `"YELLOW"` | `"RED"` | `"ORANGE"`) and `is_bottom_signal` (`bool`)** on every indicator so bottom-turn signals never overwrite active risk warnings.
@@ -66,26 +67,34 @@ us-value-screener/
        6. **Inflation Pressure Cross** (`FRED: PPIFIS` YoY % vs `FRED: CPIAUCSL` YoY %, Monthly via 3Y+ `pct_change(12)*100`): `CPI<3.0 & PPI<=CPI` GREEN / `CPI>=3.5 & PPI>prev_PPI` RED / else YELLOW. Bottom (`🔵`): 12M max `CPI>=3.0` AND `PPI<CPI` AND `curr_CPI < CPI_3m_ago`.
      - *Composite `macro_status`, `macro_caution_tier`, and `macro_base_scale`*:
        - `RED` (`macro_base_scale = 0.0`): `High Yield Spread == "RED"` OR `MOVE == "RED"` OR `Group B RED >= 2` (sole `Term Premium >= 1.0%` without `HY/MOVE RED` or `Group B RED >= 2` routes to `YELLOW STRICT`).
-       - `GREEN` (`macro_base_scale = 1.0`): Not `RED` and all 6 indicators `GREEN`.
+       - `GREEN` (`macro_base_scale = 1.00`): Not `RED` and all 6 indicators `GREEN`.
        - `YELLOW` — 2-tier split:
-         - `STRICT` (`macro_base_scale = 0.50`): Not `RED` and (`Term Premium == "RED"` OR `Group B RED == 1` OR `Group A YELLOW >= 2` OR `(Group A YELLOW >= 1 & Group B YELLOW >= 1)`).
-         - `MILD` (`macro_base_scale = 0.75`): All other mild/single-group caution states (e.g., `PPI > CPI` sole caution or single `YELLOW`).
+         - `STRICT` (`macro_base_scale = 0.60`): Not `RED` and (`Term Premium == "RED"` OR `Group B RED == 1` OR `Group A YELLOW >= 2` OR `(Group A YELLOW >= 1 & Group B YELLOW >= 1)`).
+         - `MILD` (`macro_base_scale = 0.85`): All other mild/single-group caution states (e.g., `PPI > CPI` sole caution or single `YELLOW`).
      - *Composite `macro_bottom_turn`*: `(Group B bottoms >= 2) OR (Group B bottoms >= 1 AND Group A bottoms >= 2)`.
    - **Tier-2 Market Tactical Timing (4 Indicators via `yfinance`)**:
      7. **VIX** (`^VIX`, Daily): `<15` GREEN (자만 구간) / `15~20` GREEN (정상) / `>=20` BLUE split-buy candidate (`20+: 1단`, `25+: 2단`, `30+: 3단`, `40+: 4단`). `vix_peaked_out`: `<= -8%` from 5D high OR 2 consecutive daily declines (adds 1~2 week cooldown notice).
      8. **S&P 500 52W Drawdown** (`^GSPC`, % vs 252D max close): `0~-5%` GREEN / `-5~-10%` YELLOW / `-10~-20%` BLUE / `<=-20%` RED/BLUE. Stages: `-10~-15%`(1단), `-15~-20%`(2단), `-20~-30%`(3단), `<=-30%`(4단).
      9. **S&P 500 Wilder's RSI(14)** (`^GSPC` daily close): `<=30` BLUE (`<=25` 투매 극점) / `30~70` GREEN / `70~75` YELLOW / `>=75` ORANGE (추격매수 금지).
      10. **SKEW** (`^SKEW`, VIX composite only): `VIX<15 & SKEW>=150` ORANGE / `VIX<15 & 140<=SKEW<150` YELLOW / all else GREEN.
-   - **Strict 5-Branch Priority Tree (`tactical_action`)**:
+   - **Strict 5-Branch Priority Tree (`tactical_action`, 16Y `Active_BuyOnly` Validated Scales)**:
      1. `BOTTOM_SCOUT` (`🟣`): In `macro_status=="RED"`, two sub-modes (`bottom_scout_mode`):
-        - `CONFIRMED_50` (`position_scale=0.50`): `macro_bottom_turn==True` & (`SP500<=-18.5%` OR `(VIX>=35 & vix_peaked_out)`).
-        - `EARLY_30` (`position_scale=0.30`): `macro_bottom_turn==False` & `SP500<=-18.5%` & (`(VIX>=35 & vix_peaked_out)` OR `Group A bottoms >= 1`).
-     2. `LOCK_DEFENSE` (`🔴`, `position_scale=0.0`): all other `macro_status=="RED"`.
-     3. `BUY_STEP_1~4` (`🔵`, `position_scale=macro_base_scale`: `1.00` GREEN, `0.75` YELLOW MILD, `0.50` YELLOW STRICT): (`GREEN` or `YELLOW MILD` with `VIX>=20` or `SP500<=-10%`) OR (`YELLOW STRICT` with `VIX>=25` or `SP500<=-10%`). Stage = `max(vix_stage, dd_stage)`.
+        - `CONFIRMED` (`position_scale=1.00`, `100%`): `macro_bottom_turn==True` & (`SP500<=-18.5%` OR `(VIX>=35 & vix_peaked_out)`).
+        - `EARLY` (`position_scale=0.60`, `60%`): `macro_bottom_turn==False` & `SP500<=-18.5%` & (`(VIX>=35 & vix_peaked_out)` OR `Group A bottoms >= 1`).
+     2. `LOCK_DEFENSE` (`🔴`, `position_scale=0.00`): all other `macro_status=="RED"`.
+     3. `BUY_STEP_1~4` (`🔵`): In `macro_status!="RED"` with `VIX>=20` or `SP500<=-10%`, stage = `max(vix_stage, dd_stage)`:
+        - `GREEN` or `YELLOW MILD`: **`1.00 / 1.20 / 1.40 / 1.60` (`100% / 120% / 140% / 160%` — `>100%` portion accelerated within cash reserves)**.
+        - `YELLOW STRICT`: Does NOT skip Step 1; applies `0.75` multiplier -> **`0.75 / 0.90 / 1.05 / 1.20` (`75% / 90% / 105% / 120%`)**.
      4. `OVERHEATED_CAUTION` (`🟠`): In `macro_status!="RED"`, two sub-modes (`overheated_submode`):
-        - `RSI_LOCK` (`position_scale=0.0`): `RSI14 >= 75`.
-        - `SKEW_PARTIAL` (`position_scale=min(macro_base_scale, 0.30)`): `RSI14 < 75` & `(VIX<15 & SKEW>=150)` (selective 30% cap exclusively for Stage-3 target-price undervalued picks).
-     5. `NORMAL_HOLD` (`🟢` `1.00` / `🟡` `0.75` MILD · `0.50` STRICT): all remaining states (with sub-tags for `YELLOW STRICT` VIX 20~25 Step-1 skip and SP500 `-5~-10%`).
+        - `RSI_LOCK` (`position_scale=0.00`): `RSI14 >= 75`.
+        - `SKEW_PARTIAL` (`position_scale=min(macro_base_scale, 0.40)` = `40%`): `RSI14 < 75` & `(VIX<15 & SKEW>=150)` (selective 40% cap exclusively for Stage-3 target-price undervalued picks).
+     5. `NORMAL_HOLD` (`🟢` `1.00` / `🟡` `0.85` MILD · `0.60` STRICT): all remaining states.
+   - **Selective Market-Level Sell Action Codes (`market_sell_mode`, `market_sell_pct_guide`, 16Y `TwoWay_Conservative` Validated)**:
+     - `HOLD_0` (`0% 매도 · 우량주 보유 유지`): Normal/accumulation states (`GREEN`, `YELLOW MILD`, `BUY_STEP_1~4`, `BOTTOM_SCOUT`, and `LOCK_DEFENSE` while `DD > -12%` & `Close >= SMA50`).
+     - `TRIM_MINOR_5_10` (`고밸류·단기 과열 종목만 5~10% 이내 소폭 익절`): `SKEW_PARTIAL`, OR (`Macro != RED` & `S&P 500 200D SMA disparity >= +12%` & `RSI >= 70`), OR (`YELLOW STRICT` & `RSI >= 68`).
+     - `TRIM_OVERHEAT_10_15` (`급등·고밸류 종목 10~15% 분할 익절`): `RSI_LOCK` (`S&P 500 RSI >= 75`).
+     - `DEFENSE_EARLY_10_15` (`추세 이탈·고밸류 종목 10~15% 선제 비중 축소`): `LOCK_DEFENSE` with `S&P 500 52W DD > -12.0%` AND `Close < 50D SMA`.
+     - `PANIC_SELL_BLOCK_0` (`0% 매도 · 깊은 하락 구간 뒷북 패닉 손절 금지`): `LOCK_DEFENSE` with `S&P 500 52W DD <= -12.0%` (blocks late capitulation selling; only fundamental-impairment stocks reviewed on rebounds).
    - **Dynamic Narrative Strategy Briefing (`build_strategy_briefing`)**:
      - Computed inside `evaluate_priority_tree()` (and automatically backfilled on legacy cached `macro:official_3tier_v6` entries), returning `strategy_briefing` with 3 Korean narrative fields using exact English financial proper nouns (`High Yield Spread`, `MOVE`, `10년물 Term Premium`, `NFCI`, `Sahm Rule`, `PPI`, `CPI`, `VIX`, `S&P 500`, `RSI`, `SKEW`) without redundant parenthetical translations:
        - `situation_summary` (2~3 sentences): cites the exact active caution/risk/overheat/bottom indicators and live values explaining why today's strategy mode and budget ratio are proposed.
@@ -93,7 +102,7 @@ us-value-screener/
        - `sell_hold_guidance` (1~2 sentences): provides balanced two-way portfolio guidance across all 5 priority modes (maintaining core quality compounders, partial profit-taking on `고평가 · 과열 주의` and short-term spiked holdings to secure dry powder, reducing weight in `실적 하향 주의` holdings, and avoiding panic-selling in extreme fear zones).
 6. **Gemini API (`google-genai` SDK)**:
    - Use `from google import genai` (`google-genai` package), supporting `.env` and `st.secrets`.
-   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v7:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers).
+   - Fixed `gemini-4-neon` model (`GEMINI_MODEL_NAME`), exponential backoff retry on transient `429`/`5xx`, on-demand execution, and 24-hour SQLite caching (`ai_report:v8:` via shared `get_ai_report_cache_key()` / `get_cached_ai_report()` helpers, injecting 4-stage stock hold/sell verdicts and selective market sell guidance in plain Korean).
    - Injects **both 30-day and 90-day** price vs forward EPS changes, 7-way divergence verdicts, 30d up/down analyst counts, 30d upgrades/downgrades, 5-day price spike `lag_warning`, **5Y/1Y Valuation Regime (`성장 둔화 · 멀티플 재조정 주의` / `이익 고성장 · 멀티플 재평가`)**, **conservative 1Y Median PER target price reference**, and **market-relative `Idiosyncratic_Shock` status**.
    - **Contrarian Check (Anti-Fear-Bias Rule)**: Explicitly prohibits echoing negative bottom-zone headlines into mechanical hold/avoid calls; mandates a 1:1 balanced contrast between `[비관 근거: 2~3Y FCF & moat impairment logic]` and `[역발상·선반영 근거: 52W drawdown, 5Y/1Y multiple discount, and resilient EPS estimates]` in Sections ② and ⑤.
 7. **2-Tier SQLite Caching & Smart Refresh (`db_cache.py`)**:
@@ -157,11 +166,19 @@ us-value-screener/
 - **Idiosyncratic Crash Lag Buffer (`Idiosyncratic_Shock`, Zero Extra API Calls)**:
   - Compares each stock's daily bars against `^GSPC` daily bars; flags `Idiosyncratic_Shock = True` when `(5D return <= -8.0% & stock 5D - S&P 500 5D <= -6.0%p)` OR `(10D return <= -12.0% & stock 10D - S&P 500 10D <= -9.0%p)`.
   - Preserves candidate eligibility while displaying a high-contrast amber circular-dot pill **`단독 급락 · 악재 확인 우선`** (with 3~10 day analyst revision lag guidance tooltip) on `01 시그널 보드` cards and `02 종목 상세 -> 01 종합 판단`.
-- **Action Signal Tags**:
+- **Action Signal Tags (2-Tier Buy + Top 5 Watchlist) & 4-Stage Individual Hold/Sell Verdicts**:
   - `⚠️ 실적 하향 주의`: Triggered if Revenue YoY < 0 AND Operating/Net Margin YoY < 0 AND Forward EPS declining (excluded from Buy/Top 5 recommendations regardless of valuation score).
-  - `🟢 강력 분할매수 (목표 매수가 도달)`: Not flagged as warning, Quality+Valuation >= 55/80, `Close < SMA_200`, and `%B <= 0.15`.
-  - `👀 저평가 우량 Top 5 (목표 매수가 대기)`: Top 5 non-warning stocks ranked by **(Quality + Valuation score)** when not yet in `🟢`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
+  - `🟢 강력 분할매수 — 핵심 매수 구간` (`STRONG_BUY`): Not flagged as warning or `Is_Extreme_Multiple`, `Fundamental_Score >= 55.0/80`, and either:
+    1) `Close < SMA_200` AND `BB(40,2) %B <= 0.20`, OR
+    2) `(SMA_200_diff_pct <= -8.0% OR High_52W_Drawdown_Pct <= -25.0%)` AND `BB(40,2) %B <= 0.45` AND short-term chart `단기 반등 확인` (`REBOUND_CONFIRMED`) without severe EPS estimate cuts (`<= -5%`).
+  - `🔵 1차 분할매수 — 우량 주도주 눌림목` (`FIRST_BUY`): Not `STRONG_BUY`, warning, `OVERVALUED_HOT`, or `Is_Extreme_Multiple`; `Fundamental_Score >= 60.0/80`; `(-3.0% <= SMA_200_diff_pct <= +4.0% OR BB(20,2) %B <= 0.20)`; and short-term chart is NOT `하락 진행 중` (`FALLING_WAIT`) (guided at 50% of recommended budget for initial entry).
+  - `👀 저평가 우량 Top 5 (목표 매수가 대기)`: Top 5 non-warning, non-extreme-multiple quality stocks (`Fundamental_Score >= 55.0/80`) ranked by **(Quality + Valuation score)** when not yet in `STRONG_BUY` or `FIRST_BUY`, displaying exact target entry prices (`SMA 200` and `BB(40,2) Lower Band`).
   - `⚪ 보유/관망`: All remaining stocks.
+  - **4-Stage Individual Stock Hold/Sell Signal (`Sell_Signal_Code`, `Sell_Signal_Label`, `Sell_Pct_Guide`, `Sell_Reason`)**:
+    1. `SELL_FUNDAMENTAL_EXIT` (`실적 훼손 · 비중 축소/교체 50%+`): `EARNINGS_WARNING`/`VALUE_TRAP` OR (`30d/90d EPS revision <= -5.0%` & `Close < SMA_200`).
+    2. `SELL_TRIM_10_20` (`분할 익절 · 비중 축소 10~20%`): (`OVERVALUED_HOT` & `(BB(20,2) %B >= 0.85 OR Close < SMA_5)`) OR (`market_sell_mode == "DEFENSE_EARLY_10_15"` & `Close < SMA_50` & `Fundamental_Score < 55.0`).
+    3. `SELL_MINOR_5_10` (`소폭 익절 · 현금 충전 5~10% 이내`): Non-impaired stock with `(BB(20,2) %B >= 0.90 & Stock RSI(14) >= 70)` OR `(Close >= Implied FY1 Target Price & BB(20,2) %B >= 0.80)`.
+    4. `HOLD_KEEP_0` (`보유 유지 · 0% 매도`): All remaining normal hold states (suppressing pure trend-break selling during `PANIC_SELL_BLOCK_0`).
 
 ## 5. Streamlit Fintech 3-View UI Layout (`app.py`)
 - **Global UI System**:
