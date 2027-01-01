@@ -7,6 +7,7 @@ import inspect
 import os
 import sys
 import types
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -85,12 +86,14 @@ sync_project_modules_on_change()
 from config import (
     ACTION_SIGNAL_LABELS,
     DEFAULT_CATEGORY_WEIGHTS,
+    MAX_WATCHLIST_MEMO_LEN,
     TARGET_UNIVERSE_SIZE,
     VALUATION_BASELINE_CAP_FIN_PBR,
     VALUATION_BASELINE_CAP_FIN_PER,
     VALUATION_BASELINE_CAP_STD_EV_EBITDA,
     VALUATION_BASELINE_CAP_STD_PER,
     get_family_profiles,
+    normalize_ticker,
     resolve_profile,
     sanitize_profile_id,
 )
@@ -103,9 +106,11 @@ from ui_styles import (
     _tip_html,
     build_major_step_header_html,
     build_step3_sub_header_html,
+    escape_memo_html,
     format_inline_bold_html,
     render_dot_html,
     render_major_step_header,
+    render_memo_box_html,
     render_status_badge_html,
     render_step3_sub_header,
     render_symbol_html,
@@ -114,9 +119,11 @@ from ui_styles import (
 )
 from universe import build_universe, parse_custom_tickers
 from watchlist_store import (
+    get_watchlist_memos,
     get_watchlist_meta,
     init_watchlist_session,
     normalize_watchlist_tickers,
+    set_watchlist_memo_session,
     set_watchlist_session,
     toggle_watchlist_cb,
 )
@@ -345,10 +352,85 @@ if "active_view" not in st.session_state or st.session_state["active_view"] not 
     st.session_state["active_view"] = "시그널 보드"
 
 
+def resolve_default_detail_ticker(
+    scored_df: pd.DataFrame,
+    watchlist_tickers: Iterable[str] | None = None,
+) -> str:
+    """Resolve default ticker for `02 종목 상세` before any manual user selection.
+
+    Priority:
+      1) First valid ticker in active profile's `⭐ 관심종목` (`watchlist_tickers` registration order)
+      2) Highest `Total_Score` among `STRONG_BUY` (or highest `Total_Score` among `FIRST_BUY` if none)
+      3) Highest `Total_Score` across the entire universe
+    """
+    if scored_df is None or scored_df.empty or "Ticker" not in scored_df.columns:
+        return ""
+
+    if "Close" in scored_df.columns:
+        valid_df = scored_df[scored_df["Close"].notna()].copy()
+        if valid_df.empty:
+            valid_df = scored_df.copy()
+    else:
+        valid_df = scored_df.copy()
+
+    if valid_df.empty:
+        return ""
+
+    valid_set = set(valid_df["Ticker"].astype(str).tolist())
+
+    # 1순위: Active profile's `⭐ 관심종목` in registration order
+    for raw_sym in (watchlist_tickers or []):
+        if raw_sym is None:
+            continue
+        raw_s = str(raw_sym).strip()
+        if raw_s in valid_set:
+            return raw_s
+        norm_s = normalize_ticker(raw_s)
+        if norm_s and norm_s in valid_set:
+            return norm_s
+
+    if "Total_Score" in valid_df.columns:
+        ranked_df = valid_df.copy()
+        ranked_df["_score_sort"] = pd.to_numeric(ranked_df["Total_Score"], errors="coerce").fillna(-1e9)
+        sort_cols = ["_score_sort"]
+        sort_asc = [False]
+        if "Rank" in ranked_df.columns:
+            ranked_df["_rank_sort"] = pd.to_numeric(ranked_df["Rank"], errors="coerce").fillna(1e9)
+            sort_cols.append("_rank_sort")
+            sort_asc.append(True)
+        ranked_df = ranked_df.sort_values(by=sort_cols, ascending=sort_asc, kind="mergesort")
+    else:
+        ranked_df = valid_df
+
+    # 2순위: `STRONG_BUY` #1 by Total_Score -> fallback `FIRST_BUY` #1 by Total_Score
+    sb_label = ACTION_SIGNAL_LABELS["STRONG_BUY"]
+    fb_label = ACTION_SIGNAL_LABELS["FIRST_BUY"]
+    if "Action_Signal" in ranked_df.columns:
+        sig_s = ranked_df["Action_Signal"].astype(str)
+        sb_sub = ranked_df[sig_s.isin({sb_label, "STRONG_BUY"})]
+        if not sb_sub.empty:
+            return str(sb_sub.iloc[0]["Ticker"])
+        fb_sub = ranked_df[sig_s.isin({fb_label, "FIRST_BUY"})]
+        if not fb_sub.empty:
+            return str(fb_sub.iloc[0]["Ticker"])
+    elif "Bento_Bucket" in ranked_df.columns:
+        b_s = ranked_df["Bento_Bucket"].astype(str)
+        sb_sub = ranked_df[b_s == "STRONG_BUY"]
+        if not sb_sub.empty:
+            return str(sb_sub.iloc[0]["Ticker"])
+        fb_sub = ranked_df[b_s == "FIRST_BUY"]
+        if not fb_sub.empty:
+            return str(fb_sub.iloc[0]["Ticker"])
+
+    # 3순위: Overall universe #1 by Total_Score
+    return str(ranked_df.iloc[0]["Ticker"])
+
+
 def _navigate_to_ticker(sym: str) -> None:
     """1-click callback to open `종목 상세` view focused on `sym`."""
     st.session_state["selected_ticker"] = sym
     st.session_state["deep_dive_ticker_select"] = sym
+    st.session_state["_detail_ticker_manual"] = True
     st.session_state["active_view"] = "종목 상세"
     if not st.session_state.get("detail_expand_all", False):
         st.session_state["_detail_exp_nonce"] = int(st.session_state.get("_detail_exp_nonce", 0)) + 1
@@ -363,8 +445,17 @@ def _on_detail_ticker_change() -> None:
     picked = st.session_state.get("deep_dive_ticker_select")
     if picked:
         st.session_state["selected_ticker"] = picked
+        st.session_state["_detail_ticker_manual"] = True
     if not st.session_state.get("detail_expand_all", False):
         st.session_state["_detail_exp_nonce"] = int(st.session_state.get("_detail_exp_nonce", 0)) + 1
+
+
+def _on_detail_watchlist_toggle(sym: str, uid: str) -> None:
+    """Keep `02 종목 상세` focused on `sym` when toggling its star directly inside the detail summary card."""
+    st.session_state["selected_ticker"] = sym
+    st.session_state["deep_dive_ticker_select"] = sym
+    st.session_state["_detail_ticker_manual"] = True
+    toggle_watchlist_cb(sym, uid)
 
 
 def _toggle_detail_expand_all() -> None:
@@ -510,6 +601,7 @@ persistent_watchlist: list[str] = init_watchlist_session(
     user_id=active_profile_id,
 )
 persistent_wl_set: set[str] = set(persistent_watchlist)
+persistent_wl_memos: dict[str, str] = get_watchlist_memos(user_id=active_profile_id)
 watchlist_sync_meta: dict[str, Any] = get_watchlist_meta(user_id=active_profile_id)
 
 manual_custom_tickers = parse_custom_tickers(custom_tickers_input)
@@ -555,24 +647,32 @@ if tuple(user_watchlist) != prev_wl:
     if target_focus and target_focus in set(scored_df["Ticker"]):
         st.session_state["deep_dive_ticker_select"] = target_focus
         st.session_state["selected_ticker"] = target_focus
+        st.session_state["_detail_ticker_manual"] = True
     st.session_state["_last_watchlist_tuple"] = tuple(user_watchlist)
 
-# Ensure selected_ticker always points to a valid ticker in scored_df
+# Apply deferred navigation (e.g. DataFrame row click) BEFORE resolving default detail ticker
 valid_ticker_set = set(scored_df["Ticker"].tolist()) if not scored_df.empty else set()
-if valid_ticker_set:
-    if st.session_state.get("selected_ticker") not in valid_ticker_set:
-        st.session_state["selected_ticker"] = str(scored_df["Ticker"].iloc[0])
-    if st.session_state.get("deep_dive_ticker_select") not in valid_ticker_set:
-        st.session_state["deep_dive_ticker_select"] = st.session_state["selected_ticker"]
-
-# Apply deferred navigation (e.g. DataFrame row click) BEFORE rendering segmented_control
 _pending_tkr = st.session_state.pop("_pending_nav_ticker", None)
 _pending_vw = st.session_state.pop("_pending_nav_view", None)
 if _pending_tkr and _pending_tkr in valid_ticker_set:
     st.session_state["selected_ticker"] = _pending_tkr
     st.session_state["deep_dive_ticker_select"] = _pending_tkr
+    st.session_state["_detail_ticker_manual"] = True
 if _pending_vw in VIEW_OPTIONS:
     st.session_state["active_view"] = _pending_vw
+
+# Resolve default `02 종목 상세` ticker dynamically when user has not manually chosen a ticker yet
+if valid_ticker_set:
+    default_detail_tkr = resolve_default_detail_ticker(scored_df, persistent_watchlist)
+    is_manual_detail_tkr = bool(st.session_state.get("_detail_ticker_manual", False))
+    if (not is_manual_detail_tkr) or (st.session_state.get("selected_ticker") not in valid_ticker_set):
+        if st.session_state.get("selected_ticker") not in valid_ticker_set:
+            st.session_state["_detail_ticker_manual"] = False
+        chosen_default = default_detail_tkr if default_detail_tkr in valid_ticker_set else str(scored_df["Ticker"].iloc[0])
+        st.session_state["selected_ticker"] = chosen_default
+        st.session_state["deep_dive_ticker_select"] = chosen_default
+    elif st.session_state.get("deep_dive_ticker_select") not in valid_ticker_set:
+        st.session_state["deep_dive_ticker_select"] = st.session_state["selected_ticker"]
 
 if user_watchlist:
     with sidebar_watchlist_box:
@@ -916,10 +1016,13 @@ def _build_indicator_card_html(
     cid = str(card.get("id", ""))
     thresh_tip = INDICATOR_THRESHOLDS_TIP.get(cid, "")
     thresh_line = f"임계치: {thresh_tip}<br/>" if thresh_tip else ""
+    bridge_note = str(card.get("bridge_tooltip_note") or "").strip()
+    bridge_line = f"<br/>{_esc_tip(bridge_note)}" if bridge_note else ""
     tip_body = (
         f"<b>{_esc_tip(card.get('name', ''))}</b> ({_esc_tip(card.get('frequency', ''))})<br/>"
         f"{thresh_line}"
         f"원천 심볼: <b>{_esc_tip(card.get('source', '-'))}</b>"
+        f"{bridge_line}"
     )
     card_inner = _compact_html(
         f"""
@@ -1004,12 +1107,15 @@ def _render_macro_environment_zone() -> None:
             short_val = str(ic.get("display_value", "-"))
             if ik == "inflation_cross" and ic.get("cpi_yoy") is not None:
                 short_val = f"CPI {ic['cpi_yoy']:+.1f}%"
+            ic_bridge_note = str(ic.get("bridge_tooltip_note") or "").strip()
+            ic_bridge_line = f"<br/>{_esc_tip(ic_bridge_note)}" if ic_bridge_note else ""
             tip_body = (
                 f"<b>{_esc_tip(ic.get('name', short_nm))}</b> ({_esc_tip(ic.get('frequency', ''))})<br/>"
                 f"현재: <b>{_esc_tip(ic.get('display_value', '-'))}</b> ({_esc_tip(ic.get('delta_text', ''))})<br/>"
                 f"기준일: {_esc_tip(ic.get('as_of', '-'))} · 원천: {_esc_tip(ic.get('source', '-'))}<br/>"
                 f"임계치: {INDICATOR_THRESHOLDS_TIP.get(ik, '-')}<br/>"
                 f"{_esc_tip(ic.get('interpretation', ''))}"
+                f"{ic_bridge_line}"
             )
             edge_align = "left" if idx <= 1 else ("right" if idx >= len(_present_strip) - 2 else "center")
             chip_inner = (
@@ -1405,11 +1511,71 @@ def _build_stock_card_metrics_html(
     return header_left_html, metrics_and_target_html
 
 
+def _render_watchlist_memo_popover(
+    ticker: str,
+    current_memo: str,
+    key_scope: str,
+    profile_id: str,
+    stretch: bool = False,
+) -> None:
+    """Render compact `📝 Memo` `st.popover` (max 120 chars, explicit Save/Clear buttons, zero keystroke API calls)."""
+    sym = normalize_ticker(ticker)
+    uid = sanitize_profile_id(profile_id, fallback="default")
+    in_key = f"wl_memo_input_{uid}_{key_scope}_{sym}"
+    sync_key = f"_wl_memo_synced_{uid}_{key_scope}_{sym}"
+
+    if in_key not in st.session_state or st.session_state.get(sync_key) != current_memo:
+        st.session_state[in_key] = current_memo
+        st.session_state[sync_key] = current_memo
+
+    def _sync_all_memo_scopes(new_val: str) -> None:
+        for sc in ("fav", "detail"):
+            st.session_state[f"wl_memo_input_{uid}_{sc}_{sym}"] = new_val
+            st.session_state[f"_wl_memo_synced_{uid}_{sc}_{sym}"] = new_val
+
+    def _on_save_memo() -> None:
+        draft = st.session_state.get(in_key, "")
+        updated_map = set_watchlist_memo_session(sym, draft, user_id=uid)
+        _sync_all_memo_scopes(updated_map.get(sym, ""))
+
+    def _on_clear_memo() -> None:
+        set_watchlist_memo_session(sym, "", user_id=uid)
+        _sync_all_memo_scopes("")
+
+    pop_kw: dict[str, Any] = {"width": "stretch"} if stretch else {}
+    with st.popover("📝 Memo", **pop_kw):
+        st.text_input(
+            f"{sym} 관심종목 메모 (최대 {MAX_WATCHLIST_MEMO_LEN}자)",
+            key=in_key,
+            max_chars=MAX_WATCHLIST_MEMO_LEN,
+            placeholder="예: 평단 $138 보유 · $185 10% 익절 계획",
+        )
+        sv_col, clr_col = st.columns(2, gap="small")
+        with sv_col:
+            st.button(
+                "저장",
+                key=f"wl_memo_save_{uid}_{key_scope}_{sym}",
+                type="primary",
+                on_click=_on_save_memo,
+                width="stretch",
+            )
+        with clr_col:
+            st.button(
+                "지우기",
+                key=f"wl_memo_clear_{uid}_{key_scope}_{sym}",
+                type="secondary",
+                on_click=_on_clear_memo,
+                width="stretch",
+            )
+
+
 def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix: str) -> None:
     """Render an actionable pick, Top 5, persistent watchlist, or custom card with section-prefixed unique widget keys."""
     section_prefix = str(key_prefix)
     sym = str(row["Ticker"])
     is_starred = sym in persistent_wl_set
+    is_fav_tile = card_kind == "fav" and is_starred
+    fav_memo_txt = persistent_wl_memos.get(sym, "") if is_fav_tile else ""
     extra_card_badge = ""
     if card_kind == "fav":
         extra_card_badge = _render_sell_signal_badge_html(row, macro_ctx=macro_dash, align="left")
@@ -1464,22 +1630,39 @@ def _render_stock_recommendation_card(row: pd.Series, card_kind: str, key_prefix
             )
 
         _render_html(metrics_and_target_html)
+        if is_fav_tile and fav_memo_txt:
+            _render_html(render_memo_box_html(fav_memo_txt))
 
-        btn_detail_col, btn_ai_col = st.columns([1.0, 1.0], gap="small")
-        with btn_detail_col:
-            st.button(
-                "종목 상세 보기 →",
-                key=f"detail_btn_{section_prefix}_{sym}",
-                on_click=_navigate_to_ticker,
-                args=(sym,),
-                width="stretch",
-            )
-        with btn_ai_col:
-            run_ai = st.button(
-                f"🤖\u00a0 {sym} AI 심층 진단",
-                key=f"ai_btn_{section_prefix}_{sym}",
-                width="stretch",
-            )
+        with st.container(key=f"pcard_actions_{section_prefix}_{sym}"):
+            if is_fav_tile:
+                btn_detail_col, btn_ai_col, btn_memo_col = st.columns([1.02, 1.06, 0.62], gap="small")
+            else:
+                btn_detail_col, btn_ai_col = st.columns([1.0, 1.0], gap="small")
+                btn_memo_col = None
+
+            with btn_detail_col:
+                st.button(
+                    "종목 상세 보기 →",
+                    key=f"detail_btn_{section_prefix}_{sym}",
+                    on_click=_navigate_to_ticker,
+                    args=(sym,),
+                    width="stretch",
+                )
+            with btn_ai_col:
+                run_ai = st.button(
+                    f"🤖\u00a0 {sym} AI 심층 진단",
+                    key=f"ai_btn_{section_prefix}_{sym}",
+                    width="stretch",
+                )
+            if btn_memo_col is not None:
+                with btn_memo_col:
+                    _render_watchlist_memo_popover(
+                        ticker=sym,
+                        current_memo=fav_memo_txt,
+                        key_scope="fav",
+                        profile_id=active_profile_id,
+                        stretch=True,
+                    )
         if run_ai:
             with st.spinner(f"Gemini AI가 {sym} 최신 뉴스와 단기·장기 지표 및 추정치 괴리를 분석 중입니다..."):
                 card_p_df = histories_map.get(sym, {}).get("price_df", pd.DataFrame())
@@ -2304,7 +2487,12 @@ else:
 
     if st.session_state.get("deep_dive_ticker_select") not in set(ticker_options):
         fallback_t = st.session_state.get("selected_ticker")
-        st.session_state["deep_dive_ticker_select"] = fallback_t if fallback_t in set(ticker_options) else ticker_options[0]
+        default_opt = resolve_default_detail_ticker(scored_df, persistent_watchlist)
+        st.session_state["deep_dive_ticker_select"] = (
+            fallback_t
+            if fallback_t in set(ticker_options)
+            else (default_opt if default_opt in set(ticker_options) else ticker_options[0])
+        )
 
     option_labels: dict[str, str] = {}
     for _, r in scored_df.iterrows():
@@ -2576,6 +2764,8 @@ else:
             comm_cls = "auto-comm-box comm-warn" if bool(sel_row.get("Is_Earnings_Warning", False)) else "auto-comm-box"
             sel_is_starred = selected_ticker in persistent_wl_set
             det_star_state = "on" if sel_is_starred else "off"
+            sel_memo_txt = persistent_wl_memos.get(selected_ticker, "") if sel_is_starred else ""
+            det_memo_box_html = render_memo_box_html(sel_memo_txt, extra_style="margin:10px 0 2px 0;") if (sel_is_starred and sel_memo_txt) else ""
 
             sel_top5_tag = (
                 '<span class="det-tag">저평가 우량 Top 5</span>'
@@ -2621,18 +2811,33 @@ else:
                     )
                 with dh_right_col:
                     with st.container(
-                        key=f"wlstar_{det_star_state}_detail_{selected_ticker}",
+                        key=f"det_wl_bar_{selected_ticker}",
                         horizontal=True,
                         horizontal_alignment="right",
+                        vertical_alignment="center",
+                        gap="small",
                     ):
-                        st.button(
-                            "★ 관심종목" if sel_is_starred else "☆ 관심종목 추가",
-                            key=f"wl_btn_detail_{selected_ticker}",
-                            on_click=toggle_watchlist_cb,
-                            args=(selected_ticker, active_profile_id),
-                            help=f"[{active_profile_label}] 관심종목 해제" if sel_is_starred else f"[{active_profile_label}] 관심종목에 추가 (PC·모바일 영구 동기화)",
-                            width="content",
-                        )
+                        if sel_is_starred:
+                            with st.container(key=f"wlmemo_detail_{selected_ticker}"):
+                                _render_watchlist_memo_popover(
+                                    ticker=selected_ticker,
+                                    current_memo=sel_memo_txt,
+                                    key_scope="detail",
+                                    profile_id=active_profile_id,
+                                )
+                        with st.container(
+                            key=f"wlstar_{det_star_state}_detail_{selected_ticker}",
+                            horizontal=True,
+                            horizontal_alignment="right",
+                        ):
+                            st.button(
+                                "★ 관심종목" if sel_is_starred else "☆ 관심종목 추가",
+                                key=f"wl_btn_detail_{selected_ticker}",
+                                on_click=_on_detail_watchlist_toggle,
+                                args=(selected_ticker, active_profile_id),
+                                help=f"[{active_profile_label}] 관심종목 해제" if sel_is_starred else f"[{active_profile_label}] 관심종목에 추가 (PC·모바일 영구 동기화)",
+                                width="content",
+                            )
                     _render_html(
                         f"""
                         <div style="margin-top:5px;">
@@ -2647,6 +2852,7 @@ else:
 
                 _render_html(
                     f"""
+                    {det_memo_box_html}
                     <div class="snap-grid-4">{tile_price}{tile_mcap}{tile_52w}{tile_vs}</div>
                     <div class="pos-gauge-wrap">
                         <div class="pos-gauge-lbl">6단계 종목 위치 게이지</div>

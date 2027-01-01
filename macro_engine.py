@@ -47,8 +47,13 @@ from config import (
     SKEW_PARTIAL_CAP_SCALE,
     TERM_PREMIUM_21D_SURGE_WARN,
     TERM_PREMIUM_21D_YELLOW_JUMP,
+    TERM_PREMIUM_BRIDGE_DAILY_CLAMP,
+    TERM_PREMIUM_BRIDGE_LOOKBACK_DAYS,
+    TERM_PREMIUM_BRIDGE_MAX_GAP_DAYS,
+    TERM_PREMIUM_BRIDGE_MIN_OBS,
     TERM_PREMIUM_RED_MIN,
     TERM_PREMIUM_YELLOW_MIN,
+    TREASURY_CURVE_YF_TICKERS,
     TTL_DAILY_DATA,
     get_fred_api_key,
 )
@@ -56,7 +61,7 @@ from db_cache import SQLiteCacheManager, default_cache
 
 logger = logging.getLogger(__name__)
 
-MACRO_CACHE_KEY = "macro:official_3tier_v7"
+MACRO_CACHE_KEY = "macro:official_3tier_v8"
 
 RISK_BADGE_MAP: dict[str, str] = {
     "GREEN": "🟢 안정",
@@ -218,12 +223,47 @@ def _align_yf_series_map_to_gspc(raw_map: dict[str, pd.Series]) -> dict[str, pd.
     return aligned_map
 
 
+def _now_us_eastern() -> pd.Timestamp:
+    """Return current timestamp in `America/New_York`."""
+    try:
+        return pd.Timestamp.now(tz="America/New_York")
+    except Exception:
+        return pd.Timestamp(datetime.now(timezone.utc)) - pd.Timedelta(hours=5)
+
+
+def resolve_latest_completed_gspc_date(
+    gspc_series: pd.Series | None,
+    now_et: pd.Timestamp | None = None,
+) -> pd.Timestamp | None:
+    """Return the latest completed regular US trading date from `^GSPC` daily bars.
+
+    Excludes pre-market ticks ahead of `^GSPC` and any unfinished intraday bar dated `now_et.date()`
+    prior to `16:15 ET` so daily Treasury-curve Term Premium bridging uses only settled regular closes.
+    """
+    gspc_s = _normalize_daily_series(gspc_series)
+    if gspc_s.empty:
+        return None
+    eff_now = now_et if now_et is not None else _now_us_eastern()
+    if getattr(eff_now, "tzinfo", None) is not None:
+        try:
+            eff_now = eff_now.tz_convert("America/New_York")
+        except Exception:
+            pass
+    last_ts = pd.Timestamp(gspc_s.index[-1])
+    if last_ts.date() == eff_now.date() and (eff_now.hour, eff_now.minute) < (16, 15):
+        if len(gspc_s) >= 2:
+            return pd.Timestamp(gspc_s.index[-2])
+        return None
+    return last_ts
+
+
 def _fetch_yfinance_series_map() -> dict[str, pd.Series]:
-    """Batch-download 2Y daily Close series for ^MOVE, ^VIX, ^GSPC, ^SKEW aligned to ^GSPC trading dates."""
+    """Batch-download 2Y daily Close series for core macro indices + US Treasury curve (`^IRX`, `^FVX`, `^TNX`)."""
+    all_yf_tickers: list[str] = list(dict.fromkeys([*MACRO_YF_TICKERS, *TREASURY_CURVE_YF_TICKERS]))
     raw_series_map: dict[str, pd.Series] = {}
     try:
         raw = yf.download(
-            MACRO_YF_TICKERS,
+            all_yf_tickers,
             period="2y",
             group_by="ticker",
             auto_adjust=False,
@@ -236,7 +276,7 @@ def _fetch_yfinance_series_map() -> dict[str, pd.Series]:
 
     has_multi = isinstance(raw.columns, pd.MultiIndex) if raw is not None and not raw.empty else False
 
-    for sym in MACRO_YF_TICKERS:
+    for sym in all_yf_tickers:
         s = pd.Series(dtype="float64")
         try:
             if raw is not None and not raw.empty:
@@ -262,11 +302,18 @@ def _fetch_yfinance_series_map() -> dict[str, pd.Series]:
             s = pd.Series(dtype="float64")
         raw_series_map[sym] = s
 
-    return _align_yf_series_map_to_gspc(raw_series_map)
+    aligned_core = _align_yf_series_map_to_gspc({sym: raw_series_map.get(sym, pd.Series(dtype="float64")) for sym in MACRO_YF_TICKERS})
+    latest_completed_dt = resolve_latest_completed_gspc_date(raw_series_map.get("^GSPC"))
+    for y_sym in TREASURY_CURVE_YF_TICKERS:
+        y_clean = _normalize_daily_series(raw_series_map.get(y_sym))
+        if latest_completed_dt is not None and not y_clean.empty:
+            y_clean = y_clean.loc[y_clean.index <= latest_completed_dt]
+        aligned_core[y_sym] = y_clean
+    return aligned_core
 
 
 def _fetch_fred_series_map() -> dict[str, pd.Series]:
-    """Fetch 4 years of the 6 official FRED series, each isolated by try-except and ffill().dropna()."""
+    """Fetch 4 years of the 6 official FRED series, each isolated by try-except."""
     api_key = get_fred_api_key()
     series_map: dict[str, pd.Series] = {}
     if not api_key:
@@ -286,7 +333,11 @@ def _fetch_fred_series_map() -> dict[str, pd.Series]:
             if raw_s is not None and not raw_s.empty:
                 s = pd.to_numeric(raw_s, errors="coerce")
                 s.index = pd.to_datetime(s.index)
-                series_map[alias] = s.sort_index().ffill().dropna()
+                if alias == "term_premium_10y":
+                    # Preserve exact official observation dates without ffilling across trailing/holiday NaNs
+                    series_map[alias] = s.sort_index().dropna()
+                else:
+                    series_map[alias] = s.sort_index().ffill().dropna()
             else:
                 series_map[alias] = pd.Series(dtype="float64")
         except Exception as exc:
@@ -415,18 +466,203 @@ def _eval_move(s: pd.Series | None) -> dict[str, Any]:
     }
 
 
-def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
-    """3. 10-Year Term Premium (FRED: THREEFYTP10, Daily, %)."""
+def format_term_premium_bridge_note(
+    official_as_of: str,
+    official_val: float,
+    bridged_days: int,
+) -> str:
+    """Format transparent `.uv-tooltip` explanation when daily Term Premium is bridged via US Treasury yields."""
+    return (
+        f"공식 FRED 확정치({official_as_of}: {official_val:+.2f}%) 이후 최근 {int(bridged_days)}거래일은 "
+        "미국 국채 수익률 곡선(^IRX·^FVX·^TNX) 변동분으로 일별 산출된 추정치이며, "
+        "연준 주간 발표 시 확정치로 자동 교체됩니다."
+    )
+
+
+def bridge_term_premium_series(
+    tp_official: pd.Series | None,
+    irx_series: pd.Series | None,
+    fvx_series: pd.Series | None,
+    tnx_series: pd.Series | None,
+    gspc_series: pd.Series | None = None,
+    now_et: pd.Timestamp | None = None,
+) -> dict[str, Any]:
+    """Bridge FRED `THREEFYTP10` weekly publication gap (1~15 trading days) via 3-factor Treasury yield curve OLS.
+
+    - Aligns yield series strictly up to `^GSPC`'s latest completed regular trading day (`resolve_latest_completed_gspc_date`).
+    - When `1 <= missing_trading_days <= 15` after `t_official`, fits no-intercept least squares (`np.linalg.lstsq`)
+      on `(ΔTP_t, Δy_10,t, Δy_5,t, Δy_3m,t)` over the trailing 252 common observations (`>= 60` required).
+    - Clamps predicted daily changes to `[-0.25, +0.25]` %p and cumulatively extends from `THREEFYTP10[t_official]`.
+    - Automatically reverts to exact official FRED values once weekly FRED data arrives, and falls back without error
+      to `tp_official` whenever Treasury yields are unavailable or insufficient.
+    """
+    tp_clean = _normalize_daily_series(tp_official)
+    if tp_clean.empty:
+        return {
+            "series": tp_clean,
+            "is_bridged": False,
+            "bridged_days": 0,
+            "official_as_of": None,
+            "official_value": None,
+            "betas": None,
+            "bridge_tooltip_note": "",
+        }
+
+    t_official = pd.Timestamp(tp_clean.index[-1])
+    official_val = float(tp_clean.iloc[-1])
+    official_as_of = str(t_official.date())
+
+    def _fallback() -> dict[str, Any]:
+        return {
+            "series": tp_clean,
+            "is_bridged": False,
+            "bridged_days": 0,
+            "official_as_of": official_as_of,
+            "official_value": official_val,
+            "betas": None,
+            "bridge_tooltip_note": "",
+        }
+
+    try:
+        latest_completed_dt = resolve_latest_completed_gspc_date(gspc_series, now_et=now_et)
+        if latest_completed_dt is None:
+            return _fallback()
+
+        gspc_s = _normalize_daily_series(gspc_series)
+        completed_cal = gspc_s.loc[gspc_s.index <= latest_completed_dt].index
+        if completed_cal.empty:
+            return _fallback()
+
+        missing_dates = completed_cal[completed_cal > t_official]
+        n_gap = int(len(missing_dates))
+        if n_gap < 1 or n_gap > TERM_PREMIUM_BRIDGE_MAX_GAP_DAYS:
+            return _fallback()
+
+        irx_s = _normalize_daily_series(irx_series)
+        fvx_s = _normalize_daily_series(fvx_series)
+        tnx_s = _normalize_daily_series(tnx_series)
+        if irx_s.empty or fvx_s.empty or tnx_s.empty:
+            return _fallback()
+
+        irx_clip = irx_s.loc[irx_s.index <= latest_completed_dt]
+        fvx_clip = fvx_s.loc[fvx_s.index <= latest_completed_dt]
+        tnx_clip = tnx_s.loc[tnx_s.index <= latest_completed_dt]
+        if irx_clip.empty or fvx_clip.empty or tnx_clip.empty:
+            return _fallback()
+
+        # Ensure all 3 Treasury yield series have real observations past `t_official`
+        if (
+            tnx_clip.index[-1] <= t_official
+            or fvx_clip.index[-1] <= t_official
+            or irx_clip.index[-1] <= t_official
+        ):
+            return _fallback()
+
+        common_hist = (
+            pd.concat(
+                {"tp": tp_clean, "y10": tnx_clip, "y5": fvx_clip, "y3m": irx_clip},
+                axis=1,
+                join="inner",
+            )
+            .loc[:t_official]
+            .dropna()
+        )
+        hist_window = common_hist.tail(int(TERM_PREMIUM_BRIDGE_LOOKBACK_DAYS) + 1)
+        train_diffs = hist_window.diff().dropna()
+        if len(train_diffs) < int(TERM_PREMIUM_BRIDGE_MIN_OBS):
+            return _fallback()
+
+        x_mat = train_diffs[["y10", "y5", "y3m"]].to_numpy(dtype="float64")
+        y_vec = train_diffs["tp"].to_numpy(dtype="float64")
+        if not (np.all(np.isfinite(x_mat)) and np.all(np.isfinite(y_vec))):
+            return _fallback()
+
+        betas, _, _, _ = np.linalg.lstsq(x_mat, y_vec, rcond=None)
+        if betas.shape != (3,) or not np.all(np.isfinite(betas)):
+            return _fallback()
+
+        yield_df = pd.concat({"y10": tnx_clip, "y5": fvx_clip, "y3m": irx_clip}, axis=1).sort_index()
+        bridge_idx = pd.DatetimeIndex([t_official, *missing_dates]).unique().sort_values()
+        union_idx = yield_df.index.union(bridge_idx).sort_values()
+        aligned_yields = yield_df.reindex(union_idx).ffill(limit=2).reindex(bridge_idx)
+        if aligned_yields.isna().any().any():
+            return _fallback()
+
+        delta_yields = aligned_yields.diff().loc[missing_dates, ["y10", "y5", "y3m"]].to_numpy(dtype="float64")
+        if not np.all(np.isfinite(delta_yields)):
+            return _fallback()
+
+        raw_dtp = delta_yields @ betas
+        clamp_lim = float(TERM_PREMIUM_BRIDGE_DAILY_CLAMP)
+        clamped_dtp = np.clip(raw_dtp, -clamp_lim, clamp_lim)
+        projected_vals = official_val + np.cumsum(clamped_dtp)
+        projected_tail = pd.Series(projected_vals, index=missing_dates, dtype="float64")
+
+        extended = pd.concat([tp_clean.loc[:t_official], projected_tail]).sort_index()
+        extended = extended[~extended.index.duplicated(keep="last")].astype("float64")
+        note = format_term_premium_bridge_note(
+            official_as_of=official_as_of,
+            official_val=official_val,
+            bridged_days=n_gap,
+        )
+        return {
+            "series": extended,
+            "is_bridged": True,
+            "bridged_days": n_gap,
+            "official_as_of": official_as_of,
+            "official_value": official_val,
+            "betas": (float(betas[0]), float(betas[1]), float(betas[2])),
+            "bridge_tooltip_note": note,
+        }
+    except Exception as exc:
+        logger.warning("Term premium daily Treasury-curve bridge failed, falling back to official FRED: %s", exc)
+        return _fallback()
+
+
+def _eval_term_premium_10y(
+    s: pd.Series | None,
+    yf_map: dict[str, pd.Series] | None = None,
+    now_et: pd.Timestamp | None = None,
+) -> dict[str, Any]:
+    """3. 10-Year Term Premium (FRED: THREEFYTP10 + daily US Treasury yield curve bridge, %)."""
     if s is None or len(s) < 2:
         return _delayed_card("term_premium_10y", "10년물 Term Premium", "[일간]", "FRED: THREEFYTP10", group="A")
 
-    curr = float(s.iloc[-1])
-    prev = float(s.iloc[-2])
+    if isinstance(yf_map, dict):
+        bridge_res = bridge_term_premium_series(
+            tp_official=s,
+            irx_series=yf_map.get("^IRX"),
+            fvx_series=yf_map.get("^FVX"),
+            tnx_series=yf_map.get("^TNX"),
+            gspc_series=yf_map.get("^GSPC"),
+            now_et=now_et,
+        )
+        eff_s = bridge_res["series"]
+        is_bridged = bool(bridge_res.get("is_bridged", False))
+        bridged_days = int(bridge_res.get("bridged_days", 0) or 0)
+        official_as_of = bridge_res.get("official_as_of")
+        official_val = bridge_res.get("official_value")
+        bridge_note = str(bridge_res.get("bridge_tooltip_note") or "")
+    else:
+        eff_s = _normalize_daily_series(s)
+        if len(eff_s) < 2:
+            eff_s = s
+        is_bridged = False
+        bridged_days = 0
+        official_as_of = str(pd.Timestamp(eff_s.index[-1]).date())
+        official_val = float(eff_s.iloc[-1])
+        bridge_note = ""
+
+    if eff_s is None or len(eff_s) < 2:
+        return _delayed_card("term_premium_10y", "10년물 Term Premium", "[일간]", "FRED: THREEFYTP10", group="A")
+
+    curr = float(eff_s.iloc[-1])
+    prev = float(eff_s.iloc[-2])
     delta = curr - prev
-    ref_21d = float(s.iloc[-22]) if len(s) >= 22 else float(s.iloc[0])
+    ref_21d = float(eff_s.iloc[-22]) if len(eff_s) >= 22 else float(eff_s.iloc[0])
     chg_21d = curr - ref_21d
-    max_60d = float(s.tail(60).max())
-    ma_20d = float(s.tail(20).mean())
+    max_60d = float(eff_s.tail(60).max())
+    ma_20d = float(eff_s.tail(20).mean())
     is_rate_surge = bool(chg_21d >= TERM_PREMIUM_21D_SURGE_WARN)
     surge_suffix = " · 단기 금리 급등 주의" if is_rate_surge else ""
 
@@ -445,20 +681,28 @@ def _eval_term_premium_10y(s: pd.Series | None) -> dict[str, Any]:
 
     is_bottom = bool(max_60d >= 1.0 and curr <= (max_60d - 0.15) and curr < ma_20d)
     bottom_note = f"60일 최고치({max_60d:.2f}%) 통과 후 0.15%p 이상 하락 및 20일 평균({ma_20d:.2f}%) 하회" if is_bottom else ""
+    freq_tag = "[일간·실시간 보정]" if is_bridged else "[일간]"
 
     return {
         "id": "term_premium_10y",
         "group": "A",
-        "frequency": "[일간]",
+        "frequency": freq_tag,
         "name": "10년물 Term Premium",
         "source": "FRED: THREEFYTP10",
-        "as_of": str(s.index[-1].date()),
+        "as_of": str(pd.Timestamp(eff_s.index[-1]).date()),
         "value": round(curr, 3),
+        "ma_20d": round(ma_20d, 3),
+        "max_60d": round(max_60d, 3),
         "display_value": f"{curr:+.2f}%",
         "delta": round(delta, 3),
         "delta_text": _fmt_delta(delta, 2, "%p"),
         "change_21d": round(chg_21d, 3),
         "is_rate_surge_21d": is_rate_surge,
+        "is_bridged": is_bridged,
+        "bridged_days": bridged_days,
+        "official_as_of": official_as_of,
+        "official_value": round(float(official_val), 3) if official_val is not None else None,
+        "bridge_tooltip_note": bridge_note,
         "risk_level": risk,
         "display_tone": risk,
         "is_bottom_signal": is_bottom,
@@ -1829,6 +2073,7 @@ def get_macro_dashboard(
         "term_premium_10y": _safe_eval(
             _eval_term_premium_10y,
             fred_map.get("term_premium_10y"),
+            yf_map,
             fallback_card=_delayed_card("term_premium_10y", "10년물 Term Premium", "[일간]", "FRED: THREEFYTP10", "A"),
         ),
         "nfci": _safe_eval(

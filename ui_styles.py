@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import re
 from typing import Any
 
@@ -1852,7 +1853,78 @@ CUSTOM_CSS = """
     .target-item-nw {
         white-space: nowrap;
     }
+    /* Watchlist-Only Compact Personal Memo Box (.uv-memo-box) & Popover Trigger Buttons */
+    .uv-memo-box {
+        display: flex;
+        align-items: baseline;
+        gap: 8px;
+        background: rgba(241, 245, 249, 0.90);
+        background: light-dark(rgba(241, 245, 249, 0.92), rgba(30, 41, 59, 0.66));
+        border: 1px solid rgba(100, 116, 139, 0.30);
+        border: 1px solid light-dark(rgba(100, 116, 139, 0.32), rgba(148, 163, 184, 0.28));
+        border-left: 3.5px solid #0055D4;
+        border-left-color: light-dark(#0055D4, #3B82F6);
+        border-radius: 9px;
+        padding: 7px 11px;
+        margin: 0 0 10px 0;
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0);
+        box-sizing: border-box;
+        min-width: 0;
+    }
+    .uv-memo-lbl {
+        display: inline-flex;
+        align-items: center;
+        flex-shrink: 0;
+        font-family: "Plus Jakarta Sans", "Pretendard Variable", sans-serif;
+        font-size: 0.70rem;
+        font-weight: 800;
+        letter-spacing: 0.02em;
+        line-height: 1.3;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: #DBEAFE;
+        background: light-dark(#DBEAFE, rgba(59, 130, 246, 0.22));
+        border: 1px solid rgba(37, 99, 235, 0.34);
+        color: #1E3A8A;
+        color: light-dark(#1E3A8A, #93C5FD);
+        white-space: nowrap;
+    }
+    .uv-memo-body {
+        font-size: 0.81rem;
+        font-weight: 600;
+        line-height: 1.42;
+        color: #1E293B;
+        color: light-dark(#1E293B, #E2E8F0);
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+        word-break: keep-all;
+        overflow-wrap: anywhere;
+        min-width: 0;
+    }
+    [class*="st-key-wlmemo_detail_"] button {
+        min-height: 30px !important;
+        height: 30px !important;
+        padding: 2px 10px !important;
+        border-radius: 999px !important;
+        font-size: 0.78rem !important;
+        font-weight: 750 !important;
+        line-height: 1.1 !important;
+        white-space: nowrap !important;
+        background: rgba(59, 130, 246, 0.11) !important;
+        border: 1px solid rgba(37, 99, 235, 0.40) !important;
+        color: light-dark(#1E3A8A, #93C5FD) !important;
+    }
+    [class*="st-key-wlmemo_detail_"] button p {
+        font-size: 0.78rem !important;
+        font-weight: 750 !important;
+        margin: 0 !important;
+    }
+
     /* Balanced Action Buttons at Bottom of Stock Cards */
+    [class*="st-key-pcard_actions_"] button,
     [class*="st-key-pcard_"] [data-testid="stHorizontalBlock"]:last-of-type button {
         min-height: 38px;
         font-size: 13.5px !important;
@@ -1860,6 +1932,7 @@ CUSTOM_CSS = """
         border-radius: 10px !important;
         white-space: nowrap !important;
     }
+    [class*="st-key-pcard_actions_"] button p,
     [class*="st-key-pcard_"] [data-testid="stHorizontalBlock"]:last-of-type button p {
         font-size: 13.5px !important;
         font-weight: 700 !important;
@@ -2780,6 +2853,7 @@ CUSTOM_CSS = """
         }
         .uv-card,
         .macro-card,
+        .uv-memo-box,
         [class*="st-key-pcard_"],
         [class*="st-key-det_summary_card_"],
         [class*="st-key-standalone_ai_card_"],
@@ -2820,6 +2894,28 @@ def _esc_tip(text: Any) -> str:
         .replace("<", "&lt;")
         .replace(">", "&gt;")
         .replace("~", "&#126;")
+    )
+
+
+def escape_memo_html(memo_text: Any) -> str:
+    """Escape personal watchlist memo text (`html.escape` + `$` -> `&#36;`) to prevent LaTeX math & HTML breakage."""
+    cleaned = str(memo_text or "").strip()
+    if not cleaned:
+        return ""
+    return html.escape(cleaned).replace("$", "&#36;").replace("~", "&#126;")
+
+
+def render_memo_box_html(memo_text: Any, extra_style: str = "") -> str:
+    """Build compact 1~2 line `.uv-memo-box` HTML when `memo_text` is non-empty, else return empty string."""
+    safe_body = escape_memo_html(memo_text)
+    if not safe_body:
+        return ""
+    style_attr = f' style="{extra_style.strip()}"' if extra_style and extra_style.strip() else ""
+    return (
+        f'<div class="uv-memo-box"{style_attr}>'
+        f'<span class="uv-memo-lbl">Memo</span>'
+        f'<span class="uv-memo-body">{safe_body}</span>'
+        f'</div>'
     )
 
 

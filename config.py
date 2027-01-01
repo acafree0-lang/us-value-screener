@@ -97,6 +97,7 @@ DEFAULT_GITHUB_REPO: str = "acafree0-lang/us-value-screener"
 ESTIMATE_HISTORY_BRANCH: str = "data-history"
 ESTIMATE_HISTORY_CSV_RELPATH: str = "data/estimate_snapshots.csv"
 WATCHLIST_JSON_RELPATH: str = "data/watchlist.json"
+MAX_WATCHLIST_MEMO_LEN: int = 120
 
 # Built-in zero-PIN family profiles: (user_id, display_label)
 DEFAULT_FAMILY_PROFILES: list[tuple[str, str]] = [
@@ -522,6 +523,12 @@ SELL_SIGNAL_LABELS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Tier-2 + Group A yfinance standard indices (no scraping, no unofficial endpoints)
 MACRO_YF_TICKERS: list[str] = ["^MOVE", "^VIX", "^GSPC", "^SKEW"]
+TREASURY_CURVE_YF_TICKERS: list[str] = ["^IRX", "^FVX", "^TNX"]
+
+TERM_PREMIUM_BRIDGE_MAX_GAP_DAYS: int = 15
+TERM_PREMIUM_BRIDGE_LOOKBACK_DAYS: int = 252
+TERM_PREMIUM_BRIDGE_MIN_OBS: int = 60
+TERM_PREMIUM_BRIDGE_DAILY_CLAMP: float = 0.25
 
 # Tier-1 100% Official FRED API Series (6 series total across Group A & Group B)
 FRED_SERIES_IDS: dict[str, str] = {

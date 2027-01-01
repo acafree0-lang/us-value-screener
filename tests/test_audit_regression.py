@@ -689,7 +689,7 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertEqual(len(res_cleared), 4)
 
     def test_15_phase2_hy_spread_asymmetric_healing_and_nfci_thresholds(self) -> None:
-        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v7")
+        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v8")
         idx = pd.bdate_range("2026-09-01", periods=65)
 
         # 1) HY 5.8% & >= SMA20 (widening above 5.5%) -> RED
@@ -2803,6 +2803,359 @@ class TestAuditRegressions(unittest.TestCase):
         self.assertIn("소폭 익절 5&#126;10%", b_minor)
         self.assertIn("uv-sym-sell uv-sym-burgundy", b_exit)
         self.assertIn("실적 훼손 50%+", b_exit)
+
+    def test_35_watchlist_memo_per_profile_dollar_escape_and_instant_unstar_deletion(self) -> None:
+        """Verify per-profile Memo save/load, multi-`$` `&#36;` escape, 120-char cap, and instant unstar deletion."""
+        import base64
+
+        # 1) HTML & multi-dollar LaTeX guard (`$` -> `&#36;`, `<script>` -> `&lt;script&gt;`)
+        raw_memo = '  평단 $138 보유, $185 도달 시 10% 익절 <script>alert("$1")</script>  '
+        norm_memo = watchlist_store.normalize_memo_text(raw_memo)
+        self.assertEqual(norm_memo, '평단 $138 보유, $185 도달 시 10% 익절 <script>alert("$1")</script>')
+
+        escaped = ui_styles.escape_memo_html(norm_memo)
+        self.assertNotIn("$", escaped)
+        self.assertIn("&#36;138", escaped)
+        self.assertIn("&#36;185", escaped)
+        self.assertIn("&lt;script&gt;", escaped)
+        self.assertNotIn("<script>", escaped)
+
+        box_html = ui_styles.render_memo_box_html("평단 $138 보유, $185 도달 시 10% 익절")
+        self.assertIn('class="uv-memo-box"', box_html)
+        self.assertIn('class="uv-memo-lbl">Memo<', box_html)
+        self.assertIn("평단 &#36;138 보유, &#36;185 도달 시 10% 익절", box_html)
+        self.assertNotIn("$", box_html)
+        self.assertEqual(ui_styles.render_memo_box_html("   "), "")
+
+        # 120-char truncation & empty-string key removal
+        long_memo = "가" * 145
+        self.assertEqual(len(watchlist_store.normalize_memo_text(long_memo)), 120)
+        cleaned_dict = watchlist_store.normalize_watchlist_memos(
+            {"nvda": "  평단 $120  ", "msft": "   ", "AAPL": "매수 금지(리스트 외)"},
+            active_tickers=["NVDA", "MSFT"],
+        )
+        self.assertEqual(cleaned_dict, {"NVDA": "평단 $120"})
+
+        # 2) Local & GitHub Contents API (`data-history`) per-profile isolation + backward compatibility + instant deletion
+        class _FakeResp:
+            def __init__(self, status_code: int, payload: dict[str, object] | None = None, text: str = "") -> None:
+                self.status_code = status_code
+                self._payload = payload or {}
+                self.text = text
+
+            def json(self) -> dict[str, object]:
+                return dict(self._payload)
+
+        class _FakeGitHubSession:
+            def __init__(self) -> None:
+                self.files: dict[str, dict[str, object]] = {}
+                self.seq = 1
+
+            def get(self, url: str, headers: object = None, params: object = None, timeout: float = 6.0) -> _FakeResp:
+                _ = (headers, params, timeout)
+                if "/contents/" in url:
+                    rel = url.split("/contents/", 1)[1]
+                    if rel in self.files:
+                        return _FakeResp(200, self.files[rel])
+                    return _FakeResp(404, text="Not Found")
+                return _FakeResp(200, {"default_branch": "main", "permissions": {"push": True}})
+
+            def put(self, url: str, headers: object = None, json: dict[str, object] | None = None, timeout: float = 8.0) -> _FakeResp:
+                _ = (headers, timeout)
+                assert isinstance(json, dict)
+                rel = url.split("/contents/", 1)[1]
+                new_sha = f"sha_{self.seq}"
+                self.seq += 1
+                self.files[rel] = {"sha": new_sha, "content": json["content"]}
+                return _FakeResp(200, {"content": {"sha": new_sha}})
+
+        fake_gh = _FakeGitHubSession()
+        with tempfile.TemporaryDirectory(prefix="uvs_memo_prof_") as tmp:
+            t_root = pathlib.Path(tmp)
+
+            # Save memos across `default` (`본인`), `bg` (`BG`), and `sm` (`SM`)
+            watchlist_store.save_watchlist_record(
+                ["NVDA", "brk.b"],
+                memos={"nvda": "평단 $138 보유, $185 도달 시 10% 익절", "brk.b": "장기 코어 보유"},
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="default",
+                base_dir=t_root,
+            )
+            watchlist_store.save_watchlist_record(
+                ["NVDA", "TSM"],
+                memos={"NVDA": "BG 계좌 $125 매수", "TSM": "실적 발표 후 분할 진입"},
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="BG",
+                base_dir=t_root,
+            )
+
+            rec_def = watchlist_store.load_watchlist_record(
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="default",
+                base_dir=t_root,
+            )
+            rec_bg = watchlist_store.load_watchlist_record(
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="bg",
+                base_dir=t_root,
+            )
+            self.assertEqual(rec_def["tickers"], ["NVDA", "BRK-B"])
+            self.assertEqual(
+                rec_def["memos"],
+                {"NVDA": "평단 $138 보유, $185 도달 시 10% 익절", "BRK-B": "장기 코어 보유"},
+            )
+            self.assertEqual(rec_bg["memos"], {"NVDA": "BG 계좌 $125 매수", "TSM": "실적 발표 후 분할 진입"})
+
+            # Verify `scripts/collect_estimates.py` backward compatibility with new `"memos"` JSON schema
+            data_dir = t_root / "data"
+            for rel_name in ("watchlist.json", "watchlist_bg.json"):
+                raw_b64 = str(fake_gh.files[f"data/{rel_name}"]["content"])
+                (data_dir / rel_name).write_text(base64.b64decode(raw_b64).decode("utf-8"), encoding="utf-8")
+            union_syms = collect_estimates._load_sibling_watchlist_tickers(data_dir / "estimate_snapshots.csv")
+            self.assertEqual(union_syms, ["NVDA", "BRK-B", "TSM"])
+
+            # Verify instant memo deletion on unstar (star toggle OR multiselect removal) without affecting other tickers/profiles
+            toggled_list, is_added = watchlist_store.compute_toggled_watchlist(rec_def["tickers"], "NVDA")
+            self.assertFalse(is_added)
+            self.assertEqual(toggled_list, ["BRK-B"])
+            after_unstar = watchlist_store.save_watchlist_record(
+                toggled_list,
+                known_sha=rec_def["sha"],
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="default",
+                base_dir=t_root,
+            )
+            self.assertEqual(after_unstar["tickers"], ["BRK-B"])
+            self.assertNotIn("NVDA", after_unstar["memos"])
+            self.assertEqual(after_unstar["memos"], {"BRK-B": "장기 코어 보유"})
+
+            # Re-adding NVDA later must NOT resurrect its deleted memo, while BG's NVDA memo stays untouched
+            readded = watchlist_store.save_watchlist_record(
+                ["BRK-B", "NVDA"],
+                known_sha=after_unstar["sha"],
+                repo="owner/repo",
+                token="ghp_valid_test_tok",
+                session=fake_gh,
+                user_id="default",
+                base_dir=t_root,
+            )
+            self.assertNotIn("NVDA", readded["memos"])
+            self.assertEqual(
+                watchlist_store.load_watchlist_record(
+                    repo="owner/repo",
+                    token="ghp_valid_test_tok",
+                    session=fake_gh,
+                    user_id="bg",
+                    base_dir=t_root,
+                )["memos"]["NVDA"],
+                "BG 계좌 $125 매수",
+            )
+
+            # Verify shared `ai_analyst._build_analyst_prompt` never receives personal memos
+            ai_prompt = ai_analyst._build_analyst_prompt({"Ticker": "NVDA", "Company": "NVIDIA Corp", "Track": "Standard"}, [])
+            self.assertNotIn("평단 $138", ai_prompt)
+            self.assertNotIn("BG 계좌", ai_prompt)
+
+    def test_36_resolve_default_detail_ticker_three_tier_priority(self) -> None:
+        """Verify `resolve_default_detail_ticker` 3-tier priority: Watchlist #1 -> STRONG_BUY/FIRST_BUY #1 -> Universe #1."""
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        fn_node = next(
+            node
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef) and node.name == "resolve_default_detail_ticker"
+        )
+        ns: dict[str, object] = {
+            "Iterable": object,
+            "pd": pd,
+            "ACTION_SIGNAL_LABELS": config.ACTION_SIGNAL_LABELS,
+            "normalize_ticker": config.normalize_ticker,
+        }
+        exec(compile(ast.Module(body=[fn_node], type_ignores=[]), filename="app.py", mode="exec"), ns)
+        resolve_fn = ns["resolve_default_detail_ticker"]
+        assert callable(resolve_fn)
+
+        df_all_tiers = pd.DataFrame(
+            [
+                {"Ticker": "AVGO", "Total_Score": 94.0, "Rank": 1, "Close": 180.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]},
+                {"Ticker": "MSFT", "Total_Score": 91.5, "Rank": 2, "Close": 415.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["FIRST_BUY"]},
+                {"Ticker": "META", "Total_Score": 89.2, "Rank": 3, "Close": 560.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["STRONG_BUY"]},
+                {"Ticker": "GOOGL", "Total_Score": 86.0, "Rank": 4, "Close": 172.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["STRONG_BUY"]},
+                {"Ticker": "BRK-B", "Total_Score": 74.0, "Rank": 12, "Close": 452.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["HOLD"]},
+                {"Ticker": "BAD_NAN", "Total_Score": 50.0, "Rank": 70, "Close": np.nan, "Action_Signal": config.ACTION_SIGNAL_LABELS["HOLD"]},
+            ]
+        )
+
+        # 1순위: First valid ticker in active profile's watchlist (registration order, skips invalid/unpriced, normalizes `brk.b`)
+        self.assertEqual(resolve_fn(df_all_tiers, ["INVALID_XYZ", "BAD_NAN", "brk.b", "GOOGL"]), "BRK-B")
+        self.assertEqual(resolve_fn(df_all_tiers, ["goog", "BRK-B"]), "GOOGL")
+
+        # 2순위-A: Empty watchlist -> highest `Total_Score` among `STRONG_BUY` (`META` 89.2 > `GOOGL` 86.0, ahead of 94.0 Top5)
+        self.assertEqual(resolve_fn(df_all_tiers, []), "META")
+        self.assertEqual(resolve_fn(df_all_tiers, ["NOT_IN_UNIVERSE"]), "META")
+
+        # 2순위-B: Empty watchlist & no `STRONG_BUY` -> highest `Total_Score` among `FIRST_BUY` (`MSFT` 91.5 > `AMZN` 88.0)
+        df_no_sb = pd.DataFrame(
+            [
+                {"Ticker": "AVGO", "Total_Score": 94.0, "Rank": 1, "Close": 180.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]},
+                {"Ticker": "AMZN", "Total_Score": 88.0, "Rank": 3, "Close": 205.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["FIRST_BUY"]},
+                {"Ticker": "MSFT", "Total_Score": 91.5, "Rank": 2, "Close": 415.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["FIRST_BUY"]},
+            ]
+        )
+        self.assertEqual(resolve_fn(df_no_sb, []), "MSFT")
+
+        # 3순위: Empty watchlist & neither `STRONG_BUY` nor `FIRST_BUY` -> overall universe #1 by `Total_Score` (`LLY` 92.4)
+        df_hold_only = pd.DataFrame(
+            [
+                {"Ticker": "JPM", "Total_Score": 79.0, "Rank": 2, "Close": 238.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["HOLD"]},
+                {"Ticker": "LLY", "Total_Score": 92.4, "Rank": 1, "Close": 790.0, "Action_Signal": config.ACTION_SIGNAL_LABELS["WATCHLIST_TOP5"]},
+            ]
+        )
+        self.assertEqual(resolve_fn(df_hold_only, []), "LLY")
+        self.assertEqual(resolve_fn(pd.DataFrame(), ["NVDA"]), "")
+
+    def test_37_term_premium_treasury_curve_daily_bridge_official_replace_and_fallback(self) -> None:
+        """Verify `THREEFYTP10` 3-factor Treasury yield bridge, clamping, premarket exclusion, official replacement, and fallback."""
+        self.assertEqual(macro_engine.MACRO_CACHE_KEY, "macro:official_3tier_v8")
+
+        rng = np.random.default_rng(20270101)
+        n_total = 260
+        b_dates = pd.bdate_range("2025-12-26", periods=n_total)  # 260 US business days
+        gspc_s = pd.Series(np.linspace(5800.0, 6250.0, n_total), index=b_dates)
+
+        dy10 = rng.normal(0.0, 0.04, size=n_total)
+        dy5 = 0.85 * dy10 + rng.normal(0.0, 0.02, size=n_total)
+        dy3m = rng.normal(0.0, 0.015, size=n_total)
+
+        # True 3-factor sensitivity: ΔTP = 0.80 * Δy10 - 0.30 * Δy5 - 0.10 * Δy3m
+        true_betas = np.array([0.80, -0.30, -0.10], dtype="float64")
+        # Inject one extreme jump on the last completed trading day (`n_total - 1`) to test `[-0.25, +0.25]` %p clamping
+        dy10[-1] = 0.80
+        dy5[-1] = 0.10
+        dy3m[-1] = 0.00  # raw predicted ΔTP[-1] = 0.80*0.80 - 0.30*0.10 = +0.61%p -> must clamp to +0.25%p!
+
+        y10_vals = 4.20 + np.cumsum(dy10)
+        y5_vals = 4.00 + np.cumsum(dy5)
+        y3m_vals = 4.30 + np.cumsum(dy3m)
+
+        dtp_true = (np.column_stack([dy10, dy5, dy3m]) @ true_betas)
+        dtp_true[0] = 0.0
+        tp_full_vals = 0.35 + np.cumsum(dtp_true)
+
+        # Official FRED `THREEFYTP10` stops 4 trading days before latest completed `^GSPC` close
+        n_gap = 4
+        tp_official_lagged = pd.Series(tp_full_vals[:-n_gap], index=b_dates[:-n_gap])
+        t_official_str = str(b_dates[-n_gap - 1].date())
+        t_latest_str = str(b_dates[-1].date())
+        off_last_val = float(tp_official_lagged.iloc[-1])
+
+        # Append a future pre-market bar (`b_dates[-1] + 3 days`) onto Treasury yields ahead of `^GSPC` -> must be ignored!
+        premarket_dt = b_dates[-1] + pd.Timedelta(days=3)
+        tnx_with_pre = pd.Series(np.append(y10_vals, y10_vals[-1] + 0.50), index=b_dates.append(pd.DatetimeIndex([premarket_dt])))
+        fvx_with_pre = pd.Series(np.append(y5_vals, y5_vals[-1] + 0.40), index=b_dates.append(pd.DatetimeIndex([premarket_dt])))
+        irx_with_pre = pd.Series(np.append(y3m_vals, y3m_vals[-1] + 0.10), index=b_dates.append(pd.DatetimeIndex([premarket_dt])))
+
+        post_close_et = pd.Timestamp(f"{t_latest_str} 18:00:00", tz="America/New_York")
+        yf_map = {
+            "^GSPC": gspc_s,
+            "^TNX": tnx_with_pre,
+            "^FVX": fvx_with_pre,
+            "^IRX": irx_with_pre,
+        }
+
+        # 1) Daily Treasury-curve extension over 4-day FRED lag (with pre-market bar excluded & +0.25%p daily clamp enforced)
+        tp_card = macro_engine._eval_term_premium_10y(tp_official_lagged, yf_map=yf_map, now_et=post_close_et)
+        self.assertTrue(tp_card["is_bridged"])
+        self.assertEqual(tp_card["bridged_days"], n_gap)
+        self.assertEqual(tp_card["frequency"], "[일간·실시간 보정]")
+        self.assertEqual(tp_card["official_as_of"], t_official_str)
+        self.assertEqual(tp_card["as_of"], t_latest_str)
+
+        expected_changes = np.clip(dtp_true[-n_gap:], -0.25, 0.25)
+        self.assertAlmostEqual(float(expected_changes[-1]), 0.25, places=6)
+        expected_final_tp = off_last_val + float(np.sum(expected_changes))
+        self.assertAlmostEqual(float(tp_card["value"]), round(expected_final_tp, 3), places=3)
+        self.assertAlmostEqual(float(tp_card["delta"]), 0.25, places=3)
+
+        expected_note = (
+            f"공식 FRED 확정치({t_official_str}: {off_last_val:+.2f}%) 이후 최근 {n_gap}거래일은 "
+            "미국 국채 수익률 곡선(^IRX·^FVX·^TNX) 변동분으로 일별 산출된 추정치이며, "
+            "연준 주간 발표 시 확정치로 자동 교체됩니다."
+        )
+        self.assertEqual(tp_card["bridge_tooltip_note"], expected_note)
+
+        # Verify `.uv-tooltip` in `app._build_indicator_card_html` displays both `[일간·실시간 보정]` and the bridge notice
+        app_src = (ROOT / "app.py").read_text(encoding="utf-8")
+        tree = ast.parse(app_src, filename="app.py")
+        ind_nodes = [
+            node
+            for node in tree.body
+            if (
+                (isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "tone_css_map" for t in node.targets))
+                or (isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == "INDICATOR_THRESHOLDS_TIP")
+                or (isinstance(node, ast.FunctionDef) and node.name == "_build_indicator_card_html")
+            )
+        ]
+        ns_card: dict[str, object] = {
+            "Any": object,
+            "_compact_html": ui_styles._compact_html,
+            "_esc_tip": ui_styles._esc_tip,
+            "_tip_html": ui_styles._tip_html,
+            "render_dot_html": ui_styles.render_dot_html,
+            "render_status_badge_html": ui_styles.render_status_badge_html,
+        }
+        exec(compile(ast.Module(body=ind_nodes, type_ignores=[]), filename="app.py", mode="exec"), ns_card)
+        card_html = str(ns_card["_build_indicator_card_html"](tp_card))  # type: ignore[operator]
+        self.assertIn("[일간·실시간 보정]", card_html)
+        self.assertIn("미국 국채 수익률 곡선(^IRX·^FVX·^TNX) 변동분으로 일별 산출된 추정치", card_html)
+
+        # Verify intraday unfinished `^GSPC` bar (< 16:15 ET on `t_latest_str`) steps back 1 trading day (`n_gap - 1 = 3`)
+        intraday_et = pd.Timestamp(f"{t_latest_str} 10:45:00", tz="America/New_York")
+        tp_intraday = macro_engine._eval_term_premium_10y(tp_official_lagged, yf_map=yf_map, now_et=intraday_et)
+        self.assertTrue(tp_intraday["is_bridged"])
+        self.assertEqual(tp_intraday["bridged_days"], n_gap - 1)
+        self.assertEqual(tp_intraday["as_of"], str(b_dates[-2].date()))
+
+        # 2) Weekly official FRED release arrives up to `t_latest_str` -> exact official value replaces bridged estimates
+        official_updated = pd.concat(
+            [
+                tp_official_lagged,
+                pd.Series([0.51, 0.54, 0.56, 0.59], index=b_dates[-n_gap:]),
+            ]
+        )
+        tp_after_fed = macro_engine._eval_term_premium_10y(official_updated, yf_map=yf_map, now_et=post_close_et)
+        self.assertFalse(tp_after_fed["is_bridged"])
+        self.assertEqual(tp_after_fed["bridged_days"], 0)
+        self.assertEqual(tp_after_fed["frequency"], "[일간]")
+        self.assertEqual(tp_after_fed["as_of"], t_latest_str)
+        self.assertAlmostEqual(float(tp_after_fed["value"]), 0.59, places=3)
+        self.assertEqual(tp_after_fed["bridge_tooltip_note"], "")
+
+        # 3) Missing / failed Treasury yield series or >15-day gap -> safe zero-exception fallback to official latest value
+        tp_fallback_missing = macro_engine._eval_term_premium_10y(
+            tp_official_lagged,
+            yf_map={"^GSPC": gspc_s, "^TNX": pd.Series(dtype="float64")},
+            now_et=post_close_et,
+        )
+        self.assertFalse(tp_fallback_missing["is_bridged"])
+        self.assertEqual(tp_fallback_missing["frequency"], "[일간]")
+        self.assertEqual(tp_fallback_missing["as_of"], t_official_str)
+        self.assertAlmostEqual(float(tp_fallback_missing["value"]), round(off_last_val, 3), places=3)
+
+        tp_gap_20 = pd.Series(tp_full_vals[:-20], index=b_dates[:-20])
+        tp_fallback_wide_gap = macro_engine._eval_term_premium_10y(tp_gap_20, yf_map=yf_map, now_et=post_close_et)
+        self.assertFalse(tp_fallback_wide_gap["is_bridged"])
+        self.assertEqual(tp_fallback_wide_gap["as_of"], str(b_dates[-21].date()))
 
 
 if __name__ == "__main__":

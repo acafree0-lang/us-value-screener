@@ -17,7 +17,7 @@ import base64
 import json
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -27,6 +27,7 @@ import requests
 from config import (
     BASE_DIR,
     ESTIMATE_HISTORY_BRANCH,
+    MAX_WATCHLIST_MEMO_LEN,
     WATCHLIST_JSON_RELPATH,
     get_github_repo,
     get_github_token,
@@ -101,6 +102,72 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def normalize_memo_text(raw_text: Any, max_len: int = MAX_WATCHLIST_MEMO_LEN) -> str:
+    """Trim whitespace, collapse linebreaks, and cap watchlist memo text at `max_len` (120) characters."""
+    if raw_text is None:
+        return ""
+    collapsed = re.sub(r"[\r\n\t]+", " ", str(raw_text)).strip()
+    if not collapsed:
+        return ""
+    limit = max(1, int(max_len))
+    return collapsed[:limit].strip()
+
+
+def normalize_watchlist_memos(
+    raw_memos: Mapping[str, Any] | None,
+    active_tickers: Iterable[str] | str | None = None,
+    max_len: int = MAX_WATCHLIST_MEMO_LEN,
+) -> dict[str, str]:
+    """Normalize `{TICKER: memo}` dictionary, stripping empty memos and any ticker absent from `active_tickers`."""
+    if not isinstance(raw_memos, Mapping):
+        return {}
+
+    allowed_order: list[str] | None = (
+        normalize_watchlist_tickers(active_tickers) if active_tickers is not None else None
+    )
+    allowed_set: set[str] | None = set(allowed_order) if allowed_order is not None else None
+
+    cleaned_map: dict[str, str] = {}
+    for raw_key, raw_val in raw_memos.items():
+        if raw_key is None:
+            continue
+        norm_sym = normalize_ticker(str(raw_key))
+        if not norm_sym or not _VALID_TICKER_RE.fullmatch(norm_sym):
+            continue
+        if allowed_set is not None and norm_sym not in allowed_set:
+            continue
+        memo_val = normalize_memo_text(raw_val, max_len=max_len)
+        if memo_val:
+            cleaned_map[norm_sym] = memo_val
+        else:
+            cleaned_map.pop(norm_sym, None)
+
+    if allowed_order is not None:
+        return {sym: cleaned_map[sym] for sym in allowed_order if sym in cleaned_map}
+    return cleaned_map
+
+
+def update_watchlist_memo(
+    current_tickers: Iterable[str] | str | None,
+    current_memos: Mapping[str, Any] | None,
+    ticker: str,
+    memo_text: Any,
+) -> dict[str, str]:
+    """Pure helper updating or deleting `ticker`'s memo while strictly pruning keys not in `current_tickers`."""
+    norm_tickers = normalize_watchlist_tickers(current_tickers)
+    base_memos = normalize_watchlist_memos(current_memos, active_tickers=norm_tickers)
+    sym = normalize_ticker(ticker)
+    if not sym or sym not in set(norm_tickers):
+        return base_memos
+
+    clean_txt = normalize_memo_text(memo_text)
+    if clean_txt:
+        base_memos[sym] = clean_txt
+    else:
+        base_memos.pop(sym, None)
+    return normalize_watchlist_memos(base_memos, active_tickers=norm_tickers)
+
+
 # ---------------------------------------------------------------------------
 # 2. Local File Fallback (`data/local_watchlist*.json`)
 # ---------------------------------------------------------------------------
@@ -112,19 +179,22 @@ def _read_local_watchlist(
     _, _, default_loc = resolve_watchlist_paths(user_id=user_id, base_dir=base_dir)
     target = local_path or default_loc
     if not target.exists():
-        return {"tickers": [], "updated_at": None}
+        return {"tickers": [], "memos": {}, "updated_at": None}
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
+            tickers = normalize_watchlist_tickers(raw.get("tickers", []))
+            raw_memos = raw.get("memos") if isinstance(raw.get("memos"), Mapping) else None
             return {
-                "tickers": normalize_watchlist_tickers(raw.get("tickers", [])),
+                "tickers": tickers,
+                "memos": normalize_watchlist_memos(raw_memos, active_tickers=tickers),
                 "updated_at": raw.get("updated_at"),
             }
         if isinstance(raw, list):
-            return {"tickers": normalize_watchlist_tickers(raw), "updated_at": None}
+            return {"tickers": normalize_watchlist_tickers(raw), "memos": {}, "updated_at": None}
     except Exception as exc:
         logger.debug("Local watchlist read skipped (%s): %s", target, exc)
-    return {"tickers": [], "updated_at": None}
+    return {"tickers": [], "memos": {}, "updated_at": None}
 
 
 def _write_local_watchlist(
@@ -133,12 +203,14 @@ def _write_local_watchlist(
     local_path: Path | None = None,
     user_id: str = "default",
     base_dir: Path | None = None,
+    memos: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     _, _, default_loc = resolve_watchlist_paths(user_id=user_id, base_dir=base_dir)
     target = local_path or default_loc
     norm_list = normalize_watchlist_tickers(tickers)
+    norm_memos = normalize_watchlist_memos(memos, active_tickers=norm_list)
     ts = updated_at or _utc_now_iso()
-    payload = {"tickers": norm_list, "updated_at": ts}
+    payload = {"tickers": norm_list, "memos": norm_memos, "updated_at": ts}
     try:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -192,23 +264,27 @@ def _fetch_remote_watchlist_file(
         decoded = base64.b64decode(raw_b64).decode("utf-8") if raw_b64 else "{}"
         parsed = json.loads(decoded)
         tickers = normalize_watchlist_tickers(parsed.get("tickers", []) if isinstance(parsed, dict) else parsed)
+        raw_memos = parsed.get("memos") if isinstance(parsed, dict) and isinstance(parsed.get("memos"), Mapping) else None
+        memos = normalize_watchlist_memos(raw_memos, active_tickers=tickers)
         updated_at = parsed.get("updated_at") if isinstance(parsed, dict) else None
         return {
             "status": 200,
             "exists": True,
             "sha": sha,
             "tickers": tickers,
+            "memos": memos,
             "updated_at": updated_at,
         }
 
     if resp.status_code == 404:
-        return {"status": 404, "exists": False, "sha": None, "tickers": [], "updated_at": None}
+        return {"status": 404, "exists": False, "sha": None, "tickers": [], "memos": {}, "updated_at": None}
 
     return {
         "status": resp.status_code,
         "exists": False,
         "sha": None,
         "tickers": [],
+        "memos": {},
         "updated_at": None,
         "error": resp.text[:240],
     }
@@ -303,6 +379,7 @@ def load_watchlist_record(
             "user_id": uid,
             "remote_path": eff_remote_path,
             "tickers": loc["tickers"],
+            "memos": loc["memos"],
             "updated_at": loc["updated_at"],
             "sha": None,
             "sync_mode": "local",
@@ -326,11 +403,13 @@ def load_watchlist_record(
                 local_path=eff_local_path,
                 user_id=uid,
                 base_dir=base_dir,
+                memos=rem.get("memos"),
             )
             res = {
                 "user_id": uid,
                 "remote_path": eff_remote_path,
                 "tickers": rem["tickers"],
+                "memos": rem.get("memos", {}),
                 "updated_at": rem.get("updated_at"),
                 "sha": rem.get("sha"),
                 "sync_mode": "github",
@@ -346,6 +425,7 @@ def load_watchlist_record(
                 "user_id": uid,
                 "remote_path": eff_remote_path,
                 "tickers": loc["tickers"],
+                "memos": loc["memos"],
                 "updated_at": loc["updated_at"],
                 "sha": None,
                 "sync_mode": "local",
@@ -362,6 +442,7 @@ def load_watchlist_record(
                 "user_id": uid,
                 "remote_path": eff_remote_path,
                 "tickers": loc["tickers"],
+                "memos": loc["memos"],
                 "updated_at": loc["updated_at"],
                 "sha": None,
                 "sync_mode": "github",
@@ -378,6 +459,7 @@ def load_watchlist_record(
         "user_id": uid,
         "remote_path": eff_remote_path,
         "tickers": loc["tickers"],
+        "memos": loc["memos"],
         "updated_at": loc["updated_at"],
         "sha": None,
         "sync_mode": "local",
@@ -397,13 +479,20 @@ def save_watchlist_record(
     session: Any = None,
     user_id: str = "default",
     base_dir: Path | None = None,
+    memos: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Persist normalized profile watchlist to GitHub `data-history` (`data/watchlist[_<uid>].json`)."""
+    """Persist normalized profile watchlist & active-only memos to GitHub `data-history` (`data/watchlist[_<uid>].json`)."""
     uid, eff_remote_path, default_loc = resolve_watchlist_paths(user_id=user_id, base_dir=base_dir)
     eff_local_path = local_path or default_loc
     commit_msg = format_watchlist_commit_message(uid)
 
     norm_tickers = normalize_watchlist_tickers(tickers)
+    if memos is None:
+        existing_loc = _read_local_watchlist(local_path=eff_local_path, user_id=uid, base_dir=base_dir)
+        norm_memos = normalize_watchlist_memos(existing_loc.get("memos"), active_tickers=norm_tickers)
+    else:
+        norm_memos = normalize_watchlist_memos(memos, active_tickers=norm_tickers)
+
     now_ts = _utc_now_iso()
     _write_local_watchlist(
         norm_tickers,
@@ -411,6 +500,7 @@ def save_watchlist_record(
         local_path=eff_local_path,
         user_id=uid,
         base_dir=base_dir,
+        memos=norm_memos,
     )
 
     eff_repo = (repo if repo is not None else get_github_repo()).strip()
@@ -421,6 +511,7 @@ def save_watchlist_record(
             "user_id": uid,
             "remote_path": eff_remote_path,
             "tickers": norm_tickers,
+            "memos": norm_memos,
             "updated_at": now_ts,
             "sha": None,
             "sync_mode": "local",
@@ -433,7 +524,10 @@ def save_watchlist_record(
     http = session or requests
     url = f"{GITHUB_API_BASE}/repos/{eff_repo}/contents/{eff_remote_path}"
     headers = _github_headers(eff_token)
-    json_bytes = (json.dumps({"tickers": norm_tickers, "updated_at": now_ts}, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    json_bytes = (
+        json.dumps({"tickers": norm_tickers, "memos": norm_memos, "updated_at": now_ts}, ensure_ascii=False, indent=2)
+        + "\n"
+    ).encode("utf-8")
     b64_content = base64.b64encode(json_bytes).decode("ascii")
 
     def _put_once(sha_to_use: str | None) -> Any:
@@ -460,6 +554,7 @@ def save_watchlist_record(
                     "user_id": uid,
                     "remote_path": eff_remote_path,
                     "tickers": norm_tickers,
+                    "memos": norm_memos,
                     "updated_at": now_ts,
                     "sha": None,
                     "sync_mode": "local",
@@ -470,11 +565,12 @@ def save_watchlist_record(
                 return res
             if probe["status"] == 200:
                 curr_sha = probe.get("sha")
-                if probe.get("tickers") == norm_tickers:
+                if probe.get("tickers") == norm_tickers and probe.get("memos", {}) == norm_memos:
                     res = {
                         "user_id": uid,
                         "remote_path": eff_remote_path,
                         "tickers": norm_tickers,
+                        "memos": norm_memos,
                         "updated_at": probe.get("updated_at") or now_ts,
                         "sha": curr_sha,
                         "sync_mode": "github",
@@ -516,6 +612,7 @@ def save_watchlist_record(
                 "user_id": uid,
                 "remote_path": eff_remote_path,
                 "tickers": norm_tickers,
+                "memos": norm_memos,
                 "updated_at": now_ts,
                 "sha": new_sha,
                 "sync_mode": "github",
@@ -538,6 +635,7 @@ def save_watchlist_record(
         "user_id": uid,
         "remote_path": eff_remote_path,
         "tickers": norm_tickers,
+        "memos": norm_memos,
         "updated_at": now_ts,
         "sha": None,
         "sync_mode": "local",
@@ -612,6 +710,7 @@ def init_watchlist_session(force_refresh: bool = False, user_id: str = "default"
         clear_watchlist_cache()
         rec = load_watchlist_record(user_id=uid)
         st.session_state["watchlist"] = list(rec["tickers"])
+        st.session_state["watchlist_memos"] = dict(rec.get("memos") or {})
         st.session_state["watchlist_meta"] = rec
         st.session_state.pop("wl_quick_editor_ms", None)
         st.session_state.pop(f"wl_quick_editor_ms_{uid}", None)
@@ -622,12 +721,37 @@ def init_watchlist_session(force_refresh: bool = False, user_id: str = "default"
         has_tok = bool(get_github_token())
         rec = _cached_load_watchlist_record(repo, has_tok, uid)
         st.session_state["watchlist"] = list(rec["tickers"])
+        st.session_state["watchlist_memos"] = dict(rec.get("memos") or {})
         st.session_state["watchlist_meta"] = rec
         if profile_switched:
             st.session_state.pop("wl_quick_editor_ms", None)
             st.session_state.pop(f"wl_quick_editor_ms_{uid}", None)
+    elif "watchlist_memos" not in st.session_state:
+        meta_memos = curr_meta.get("memos") if isinstance(curr_meta, dict) else None
+        st.session_state["watchlist_memos"] = normalize_watchlist_memos(
+            meta_memos if isinstance(meta_memos, Mapping) else None,
+            active_tickers=st.session_state.get("watchlist", []),
+        )
 
     return list(st.session_state.get("watchlist", []))
+
+
+def get_watchlist_memos(user_id: str | None = None) -> dict[str, str]:
+    """Return normalized `{TICKER: memo}` dictionary for the active profile's current watchlist."""
+    import streamlit as st
+
+    target_uid = sanitize_profile_id(
+        user_id if user_id is not None else st.session_state.get("active_profile_id", "default"),
+        fallback="default",
+    )
+    meta = st.session_state.get("watchlist_meta")
+    active_list = st.session_state.get("watchlist", [])
+    if isinstance(meta, dict) and meta.get("user_id", "default") == target_uid:
+        raw_memos = st.session_state.get("watchlist_memos")
+        if not isinstance(raw_memos, Mapping):
+            raw_memos = meta.get("memos") if isinstance(meta.get("memos"), Mapping) else {}
+        return normalize_watchlist_memos(raw_memos, active_tickers=active_list)
+    return {}
 
 
 def get_watchlist_meta(user_id: str | None = None) -> dict[str, Any]:
@@ -652,11 +776,32 @@ def get_watchlist_meta(user_id: str | None = None) -> dict[str, Any]:
     return fallback
 
 
+def _purge_stale_memo_widget_keys(uid: str, active_tickers: Iterable[str]) -> None:
+    """Remove session-state memo input drafts for tickers removed from `uid`'s watchlist."""
+    import streamlit as st
+
+    active_set = set(normalize_watchlist_tickers(active_tickers))
+    prefixes = (f"wl_memo_input_{uid}_", f"_wl_memo_synced_{uid}_")
+    stale_keys: list[str] = []
+    for sk in list(st.session_state.keys()):
+        sk_str = str(sk)
+        for pfx in prefixes:
+            if sk_str.startswith(pfx):
+                rest = sk_str[len(pfx) :]
+                if "_" in rest:
+                    _, sym_part = rest.split("_", 1)
+                    if sym_part not in active_set:
+                        stale_keys.append(sk_str)
+    for sk_del in stale_keys:
+        st.session_state.pop(sk_del, None)
+
+
 def set_watchlist_session(
     new_tickers: Iterable[str] | str | None,
     user_id: str | None = None,
+    memos: Mapping[str, Any] | None = None,
 ) -> list[str]:
-    """Immediately update `st.session_state['watchlist']`, persist to GitHub/local for `user_id`, and clear cache."""
+    """Immediately update `st.session_state['watchlist']` & `['watchlist_memos']`, persist for `user_id`, and clear cache."""
     import streamlit as st
 
     uid = sanitize_profile_id(
@@ -671,17 +816,55 @@ def set_watchlist_session(
     known_sha = prev_meta.get("sha") if same_user else None
     prev_reason = str(prev_meta.get("reason", "")) if same_user else ""
 
+    if memos is not None:
+        eff_memos: Mapping[str, Any] | None = normalize_watchlist_memos(memos, active_tickers=norm_list)
+    elif same_user:
+        sess_memos = st.session_state.get("watchlist_memos")
+        if not isinstance(sess_memos, Mapping):
+            sess_memos = prev_meta.get("memos") if isinstance(prev_meta.get("memos"), Mapping) else None
+        eff_memos = (
+            normalize_watchlist_memos(sess_memos, active_tickers=norm_list)
+            if isinstance(sess_memos, Mapping)
+            else None
+        )
+    else:
+        eff_memos = None
+
     st.session_state["watchlist"] = list(norm_list)
+    if isinstance(eff_memos, Mapping):
+        st.session_state["watchlist_memos"] = dict(eff_memos)
+    _purge_stale_memo_widget_keys(uid, norm_list)
+
     if prev_reason in ("missing_token", "bad_credentials", "permission_denied"):
-        rec = save_watchlist_record(norm_list, token="", user_id=uid)
+        rec = save_watchlist_record(norm_list, token="", user_id=uid, memos=eff_memos)
         rec["reason"] = prev_reason
         rec["status_caption"] = format_sync_status_caption(rec)
     else:
-        rec = save_watchlist_record(norm_list, known_sha=known_sha, user_id=uid)
+        rec = save_watchlist_record(norm_list, known_sha=known_sha, user_id=uid, memos=eff_memos)
     st.session_state["watchlist"] = list(rec["tickers"])
+    st.session_state["watchlist_memos"] = dict(rec.get("memos") or {})
     st.session_state["watchlist_meta"] = rec
     clear_watchlist_cache()
     return list(rec["tickers"])
+
+
+def set_watchlist_memo_session(
+    ticker: str,
+    memo_text: Any,
+    user_id: str | None = None,
+) -> dict[str, str]:
+    """Update or clear `ticker`'s memo for `user_id` (only when `ticker` is in active watchlist) and sync storage."""
+    import streamlit as st
+
+    uid = sanitize_profile_id(
+        user_id if user_id is not None else st.session_state.get("active_profile_id", "default"),
+        fallback="default",
+    )
+    curr_tickers = normalize_watchlist_tickers(st.session_state.get("watchlist", []))
+    curr_memos = get_watchlist_memos(user_id=uid)
+    updated_memos = update_watchlist_memo(curr_tickers, curr_memos, ticker, memo_text)
+    set_watchlist_session(curr_tickers, user_id=uid, memos=updated_memos)
+    return dict(st.session_state.get("watchlist_memos") or {})
 
 
 def toggle_watchlist_cb(ticker: str, user_id: str | None = None) -> None:
