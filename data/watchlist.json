@@ -1,7 +1,9 @@
 {
   "tickers": [
     "MSFT",
-    "GOOGL"
+    "GOOGL",
+    "UBER",
+    "CDNS"
   ],
-  "updated_at": "2027-01-01T00:00:31Z"
+  "updated_at": "2027-01-01T00:04:51Z"
 }
